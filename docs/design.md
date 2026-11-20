@@ -42,14 +42,31 @@ cycle.
   `immutable`.
 - Accept the head from any source (CDN, beacon API, gossip); it is verified
   anyway.
+- **Never go backwards:** reject a head whose slot is older than the last
+  one the client accepted, so a stale mirror can't roll a client back
+  inside a sync-committee period.
+- **Refuse an old checkpoint:** reject a checkpoint older than the
+  weak-subjectivity period.
+- **Serve the browser client from its own domain**, not a shared one like
+  `storage.googleapis.com`.
 - Known future work: Gloas (EIP-7732) changes where `state_root` comes
   from, so the head proof path needs an update then.
 
 ## 3. Tile format and the tiling rule
 
 **A tile** is an RLP list of raw MPT nodes: the tile's root node first,
-then whole breadth-first levels under it, each in nibble order. Nodes under
-32 bytes stay embedded in their parent, as in the trie.
+then whole levels under it. Nodes under 32 bytes stay embedded in their
+parent, as in the trie.
+
+**A level** is one hop between hashed nodes, so every origin (geth, reth or
+anything else) produces byte-identical tiles:
+
+- Level 0 is R. Level n+1 is every hashed child reference of level n's
+  nodes: a branch's hashed children, an extension's hashed child.
+- An extension is one hop, however many nibbles it skips.
+- Embedded nodes (under 32 bytes) add nothing: a hash reference is 33
+  bytes, so an embedded node never contains one.
+- Within a level, nodes are in path order (parent order, then nibble).
 
 **The rule** (one parameter, depends only on the subtree's contents, so
 every origin builds identical bytes for the same hash):
@@ -73,7 +90,10 @@ tiles.
   from 8.7 KB to 15 KB, which every account read pays (*measured*). The
   plain rule stays.
 - Identical storage tries (many copies of one proxy) share a hash, so they
-  share tiles for free.
+  share tiles: in the client's cache always, and at the CDN once its cache
+  key is the hash alone (section 6). About half of contracts with storage
+  share their storage root with another (*measured*: 6,878 contracts, 3,362
+  distinct roots).
 
 Resulting shape on mainnet (*measured*):
 
@@ -102,8 +122,8 @@ compress, but don't plan around it.
   let an origin that stores the trie by position find the nodes without a
   hash → node index. (The prototype builds tiles exactly this way, from
   csl-eth's position-keyed tables.)
-- Every tile URL is `immutable`, one-year `max-age`. 404s are `no-store`,
-  so a request that beats the origin to a block doesn't stay broken.
+- Every tile URL is `immutable`, one-year `max-age`. For 404s, see
+  section 6.
 
 ## 5. The origin
 
@@ -122,18 +142,51 @@ compress, but don't plan around it.
   level until it overflows B, about 30 node reads per tile. Trivial from a
   node's database.
 - **A recent-roots window** of ~300–500 blocks, longer than geth's default
-  128, so it keeps the nodes overwritten in that window: ~2.7 MB per block,
-  ~1.4 GB for 500 blocks (*measured*). Older roots return 404.
+  128. A database keyed by path holds only the newest node at each path, so
+  a tile for a root a few blocks old can need nodes that have since been
+  overwritten or deleted (a branch collapsing deletes nodes). The rule:
+  - The origin keeps a **buffer of every node overwritten or deleted in
+    the window, keyed by hash** (`keccak(node) → rlp`).
+  - For each node the builder needs, given its path and expected hash: look
+    the path up in the live database and check the hash; if it's missing or
+    differs, look the hash up in the buffer.
+  - Then every node reachable from any root in the window is found. Size:
+    ~2.7 MB per block, ~1.4 GB for 500 blocks (*measured*). Roots older
+    than the window return 404.
 - **Untrusted.** Several origins, run by anyone, can sit behind one CDN.
 
 ## 6. The CDN edge
 
-- Immutable cache, a shield location in front of the origins, failover
-  across the origin pool (retrying another origin on a 404 may need an
-  edge function).
-- **Check before caching:** keccak the first node against the URL's hash,
-  and confirm every other node is referenced by a node already in the
-  tile. A bad origin can't fill the cache with garbage.
+- Immutable cache and a shield location in front of the origins. An edge
+  function (Cloudflare Worker or similar) does the failover and checks
+  below.
+- **Cache key is the hash alone.** Requests keep `<owner>` and `<prefix>`
+  so a miss can be forwarded to an origin that finds nodes by position,
+  but the cache key is `/v1/a/<hash>` or `/v1/s/<hash>`. A tile's bytes
+  depend only on its hash, so identical storage tries share one cache
+  entry.
+- **Check before caching:**
+  - The first node's keccak equals the URL's hash.
+  - Every other node is referenced by a node already in the tile.
+  - **Not truncated:** a hashed trie node is at most ~532 bytes (16 × 33-
+    byte hashes plus RLP overhead). Count the hashed child references of
+    the tile's last level that aren't in the tile. If there are any, and
+    `tile bytes + missing × 532 ≤ B`, the next level must have fit, so the
+    origin cut the tile short: reject it and try another origin.
+  - Code: the body's keccak equals the code hash.
+- **What the checks can't catch.** The truncation check catches gross
+  truncation, such as a 1-node tile, which would turn a 4-tile read into
+  8 for everyone. It can't catch subtle truncation, such as a bottom tile
+  missing its last level of small leaves; that costs some reads one extra
+  tile for as long as the tile stays cached. The answer is operational: a
+  CDN operator puts only origins they trust behind their CDN, and clients
+  spread reads across several CDNs (section 7). No check can make a
+  client accept a wrong answer: the client verifies every node itself.
+- **404s.** On a 404, the edge tries the other origins first: one origin
+  may be a second behind the head. Only if every origin returns 404 does
+  the edge return one, cached for at most 2 s, so it stays shorter than a
+  block. Rate-limit clients that keep getting 404s: an honest client only
+  asks for hashes a verified parent committed to, so it rarely sees one.
 - Nothing is ever invalidated: a new block means new URLs.
 
 ## 7. The client
@@ -199,7 +252,7 @@ calls for it.
    multiple sources.
 3. **Node plugin** (geth path storage is easier; reth needs node
    rebuilding) with on-demand building and the recent-roots window.
-4. **CDN:** edge checking, origin pool, shield, short 404 caching. Measure
+4. **CDN:** edge function (hash cache key, checks, origin failover, 404s), shield. Measure
    real latency here.
 5. **`eth_call`** with batched fetching.
 6. **Later, historical state:** store **changed nodes per block** (~2.7 MB
