@@ -17,9 +17,9 @@ cacheable enough, anyone can run it and incentives stop mattering.
 ## 1. The pieces
 
 ```
-Light client ──GET──▶ CDN edge ──miss──▶ origin pool (nodes + tile plugin)
-     │                  (immutable cache,      (any node; untrusted;
-     │                   checks tile hash)       recent-roots window)
+Light client ──GET──▶ CDN edge ──miss──▶ origin pool (reth + tile server)
+     │                  (immutable cache,      (anyone's; clients trust none;
+     │                   checks tile hash)       recent roots)
      └── head: CDN /head/* or a beacon node or p2p gossip (verified either way)
 ```
 
@@ -32,11 +32,11 @@ imports the block; the client starts its walk at the newest verified root.
 Nothing is expired or invalidated, and nothing waits on a publishing
 cycle.
 
-## 2. The head (reuse csl-eth's)
+## 2. The head
 
-- Reuse `crates/head` and the head part of `browser/light/verify.ts`:
-  bootstrap → period updates → optimistic/finality update, at least 342 of
-  512 signatures, ending in the execution `state_root`.
+- `crates/head`, on `helios-consensus-core`'s light-client checks:
+  bootstrap → period updates → finality update, at least 342 of 512
+  signatures, ending in the execution `state_root`. No optimistic tier yet.
 - Cache headers: `head/optimistic` and `head/finality` get a short
   `max-age` plus `stale-while-revalidate`. Bootstrap and period updates are
   `immutable`.
@@ -54,8 +54,8 @@ cycle.
 
 ## 3. Tile format and the tiling rule
 
-**A tile** is an RLP list of raw MPT nodes: the tile's root node first,
-then whole levels under it. Nodes under 32 bytes stay embedded in their
+**A tile** is an RLP list of byte strings, each one raw MPT node: the
+tile's root node first, then whole levels under it. Nodes under 32 bytes stay embedded in their
 parent, as in the trie.
 
 **A level** is one hop between hashed nodes, so every origin (geth, reth or
@@ -116,44 +116,95 @@ compress, but don't plan around it.
 /v1/a/<prefix>/<hash>            account tile
 /v1/s/<owner>/<prefix>/<hash>    storage tile  (owner = keccak(address))
 /v1/c/<code_hash>                bytecode
+/v1/h/<block_hash>               RLP header (the replay client walks parentHash)
 ```
 
+- **Encoding.** Hashes are 64 lowercase hex characters, no `0x`.
+  `<prefix>` is the tile root's position, one lowercase hex character per
+  nibble, or `-` for the empty prefix (the trie root).
 - `<hash>` makes a URL trustworthy and permanent. `<owner>` and `<prefix>`
   let an origin that stores the trie by position find the nodes without a
   hash → node index. (The prototype builds tiles exactly this way, from
   csl-eth's position-keyed tables.)
+- **`?block=<block_hash>`**, the hash of the verified block the client is
+  reading under, is a hint for the origin: which block's state to build
+  from (section 5). Reth finds a block by hash directly. It is forwarded on
+  a miss but is not part of the CDN's cache key, so tiles are still shared
+  across blocks. A wrong hint can't produce a wrong tile (the build fails
+  its hash check), but it can produce a 404, so 404s must never be cached
+  or shared under the hash-only key (section 6).
 - Every tile URL is `immutable`, one-year `max-age`. For 404s, see
   section 6.
 
 ## 5. The origin
 
-- **A plugin on a node** reads the node's own trie database by position
-  and builds tiles **only when they are requested**. Building every
-  changed tile would be ~16 MB per block, over 100 GB a day (*measured*).
-  On demand, the per-block hot set is the root tile plus at most 256
-  depth-2 tiles (≤ ~2.3 MB), built once and then served by the CDN; the
-  tiles below them mostly survive for minutes or more.
-  - Geth (path-based storage) keeps full nodes by path plus ~128 recent
-    blocks of changes in memory.
-  - Reth stores branch nodes compactly by path and leaves as hashed state,
-    so its plugin has to rebuild RLP nodes. More work, done once.
-  - Both from memory; checking them is the first job of the node plugin.
-- **Building a tile reads a little past it:** the rule reads into the next
-  level until it overflows B, about 30 node reads per tile. Trivial from a
-  node's database.
-- **A recent-roots window** of ~300–500 blocks, longer than geth's default
-  128. A database keyed by path holds only the newest node at each path, so
-  a tile for a root a few blocks old can need nodes that have since been
-  overwritten or deleted (a branch collapsing deletes nodes). The rule:
-  - The origin keeps a **buffer of every node overwritten or deleted in
-    the window, keyed by hash** (`keccak(node) → rlp`).
-  - For each node the builder needs, given its path and expected hash: look
-    the path up in the live database and check the hash; if it's missing or
-    differs, look the hash up in the buffer.
-  - Then every node reachable from any root in the window is found. Size:
-    ~2.7 MB per block, ~1.4 GB for 500 blocks (*measured*). Roots older
-    than the window return 404.
-- **Untrusted.** Several origins, run by anyone, can sit behind one CDN.
+**`reth --minimal` plus a tile server in the same process.** Reth keeps
+what a recent root needs; the origin adds no store of its own.
+
+- **What reth stores** (read from reth v2.11.0's source): branch nodes in
+  a compact form by path (`AccountsTrie`, `StoragesTrie`), and accounts and
+  slots by hashed key (`HashedAccounts`, `HashedStorages`). Extensions,
+  leaves and bottom branches aren't stored; they are rebuilt from the
+  hashed state when needed. So the origin doesn't read tables: it asks
+  reth's proof code (`multiproof_v2`), which returns every node by path
+  for any set of target keys; the origin re-encodes them (v2 folds an
+  extension into the branch below it, so the two are split back).
+- **Building a tile:** level by level, with one proof target per
+  node in the level (its path padded with zeros). Every node on the way to
+  a target comes back, so the level's nodes are in the result; the tile
+  rule (section 3) then picks whole levels as usual. Two shortcuts keep
+  the work near the tile's own size:
+  - A level that can't fit even if every node were 32 bytes (the smallest
+    hashed node) isn't read. Upper account tiles stop after two levels
+    without touching the 256 nodes below them.
+  - The rest are read 16 references at a time, stopping as soon as the
+    level overflows.
+- **Recent roots, no buffer.** Reth can open its state as of any block
+  whose changesets it still keeps (`overlay_builder` / the overlay state
+  provider): up to about 10,000 blocks under `--minimal`. The URL's
+  `?block=` hint names the block. This replaces the buffer of overwritten
+  nodes earlier versions of this spec planned. But reth gets there by
+  reverting the state, which costs ~33 ms per block back the first time
+  a block is asked for (1.6 s at 50, 3 s at 100, 9 s at 256; *measured*,
+  mainnet on an M-series Mac). Reth then keeps the reverted trie, and
+  every further tile at that block takes under 1 ms. The proof must ask
+  for exact reverted nodes (v2 with masks): without them reth recomputes
+  every subtree the revert touched on each call (~0.2 s per call at 10
+  blocks back, ~0.9 s at 100 with v1). So the origin:
+  - keeps each recently used block's state for 30 s;
+  - serves only a short window by default (256 blocks, configurable),
+    and 404s older hints at once;
+  - limits how many builds run at a time (its worker pool).
+- **In-process, not a second process.** Reth holds its newest ~50–80
+  blocks in memory before writing them to disk, so only code inside the
+  node sees the head. The tile server runs as a task in a custom reth node
+  binary (reth's node builder), with an HTTP listener.
+- **Lazy only.** Building every changed tile would be ~16 MB per block,
+  over 100 GB a day (*measured*). On demand, the per-block hot set is the
+  root tile plus at most 256 depth-2 tiles (≤ ~2.3 MB), built once and then
+  served by the CDN.
+- **Following the head without a beacon node.** A small driver feeds reth
+  the head `crates/head` verifies: it fetches the block's
+  execution payload from any beacon API, checks it against the verified
+  block hash, and calls `newPayload` then `forkchoiceUpdated` on reth's
+  Engine API. (`forkchoiceUpdated` alone also works, since reth then fetches
+  the block from peers, but peers learn new blocks only from their own
+  beacon nodes, so that lags.) Gaps over 32 blocks switch reth to its
+  batch sync.
+- **Where it runs.** Mainnet state under `--minimal` is ~270–300 GB on
+  disk. A home machine behind Cloudflare Tunnel, or a small dedicated
+  server (Hetzner AX41 class), not a cloud VM with network disks.
+- **Without a node.** An origin can also follow the chain without
+  executing: hold the state, fetch each block's changed nodes from snap
+  peers (as csl-eth's tracker does) or apply block access lists once
+  Glamsterdam ships, and check the new state root. Not the first build.
+- **Never exposed directly.** The tile server listens on localhost and
+  is reached only through the CDN (e.g. Cloudflare Tunnel). Its worker
+  pool bounds concurrent builds but not slow or idle connections, which
+  the CDN absorbs.
+- **Trust.** Clients trust no origin and no CDN: every node is checked.
+  A CDN operator chooses which origins to put behind their CDN, since a
+  bad origin can still slow reads (section 6).
 
 ## 6. The CDN edge
 
@@ -185,7 +236,10 @@ compress, but don't plan around it.
 - **404s.** On a 404, the edge tries the other origins first: one origin
   may be a second behind the head. Only if every origin returns 404 does
   the edge return one, cached for at most 2 s, so it stays shorter than a
-  block. Rate-limit clients that keep getting 404s: an honest client only
+  block. A 404 depends on the `?block=` hint, so it is cached (and merged
+  with other in-flight requests) only under the full URL, never under
+  the hash-only key: otherwise one request with a bad hint would block
+  every honest client asking for the same tile. Rate-limit clients that keep getting 404s: an honest client only
   asks for hashes a verified parent committed to, so it rarely sees one.
 - Nothing is ever invalidated: a new block means new URLs.
 
@@ -237,9 +291,9 @@ calls for it.
 
 ## 9. What carries over from csl-eth
 
-- **Keep:** `crates/head`, the trie walk and node checks in `crates/trie`,
-  the client's sans-IO round driver, the wasm build and Web Worker
-  fetching, the head and trie parts of `verify.ts`, the measurement
+- **Keep as ideas, not dependencies:** the light-client head (now nydus's
+  own `crates/head`), the trie walk and node checks, the client's sans-IO
+  round driver, the wasm build and Web Worker fetching, the measurement
   approach, the infra setup.
 - **Drop for state:** `csl-run`, `pgm`, the store's layers, hints and
   owner index, the tracker's merges, rolling merge.
@@ -250,8 +304,12 @@ calls for it.
    `tiles`, `crates/tiles`); the measurements below come from it.
 2. **Client:** tile fetching in the trie walk, tile cache, batching,
    multiple sources.
-3. **Node plugin** (geth path storage is easier; reth needs node
-   rebuilding) with on-demand building and the recent-roots window.
+3. **Origin:** a custom reth node with the tile server in process
+   (section 5). First a replay demo: reth synced to a block B and left
+   there serves the roots just before B, so the demo plays ~100 recorded
+   mainnet blocks forward in real time with no node running live. The replayed blocks are verified from one verified head newer
+   than them (`crates/head`), then by `parentHash` back down
+   (~820 B per header, as csl-eth's history reads do).
 4. **CDN:** edge function (hash cache key, checks, origin failover, 404s), shield. Measure
    real latency here.
 5. **`eth_call`** with batched fetching.
@@ -261,15 +319,27 @@ calls for it.
 
 ## Open decisions
 
-- The recent-roots window size.
 - Whether measured latency calls for the proof endpoint (section 8).
-- Geth or reth for the first plugin.
 - CDN terms and edge-function limits (keccak speed, retry on 404).
 
 ## Measurements
 
-All from csl-eth's `tiles` branch, `crates/tiles` (`tiles read`, `tiles
-stats`, `tiles churn`).
+Mostly from csl-eth's `tiles` branch, `crates/tiles` (`tiles read`,
+`tiles stats`, `tiles churn`); the origin numbers are from this repo.
+
+- **Origin:** `nydus-node` on a `reth --minimal` mainnet datadir at block
+  26,458,237, read with `nydus-read` over localhost. Cold reads match the
+  prototype's tile counts and bytes exactly (vitalik.eth 4 tiles / 30 KB,
+  USDT slot 1 8 tiles / 57 KB, WETH slot 0 7 tiles / 61 KB, an absent
+  address 4 tiles / 32 KB), in 4–10 ms per key at the head. Every result
+  verified to the header's state root.
+- **Replay demo:** `nydus-demo` over blocks 26,460,750..=26,460,850 from
+  a finality update for 26,460,850 (512/512 signatures). The 101 headers
+  verify by `parentHash` in 36 ms. Four keys, three of them hot (a Uniswap
+  v3 pool's `slot0`, a v2 pair's reserves, a builder's balance), cost a
+  warm client 12.6 tiles / 98 KB per block on average. The first block on
+  a fresh origin takes ~40 s (reth computes the window's trie changesets
+  once); the rest 0.01–3.6 s, under one slot.
 
 - **Reads:** cold reads of six keys against csl-eth's `full/` export
   (all of mainnet at block 26,422,083, state root `0x6ff1…7cde`), tiles
