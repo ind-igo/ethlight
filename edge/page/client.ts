@@ -249,11 +249,12 @@ export class Client {
     if (acct.kind !== "present") throw new Error("unreachable");
     const [nonce, balance, storageRoot] = items(acct.value).map((x) => x.body);
     const bal = int(balance);
-    if (!slot) return { value: `${bal} wei, nonce ${int(nonce)}`, balance: bal, raw: bal, seen, steps, owner };
+    const sRoot = hex(storageRoot);
+    if (!slot) return { value: `${bal} wei, nonce ${int(nonce)}`, balance: bal, raw: bal, storageRoot: sRoot, seen, steps, owner };
     const k = nibbles(unhex(keccak(unhex(slot.replace(/^0x/, "").padStart(64, "0")))));
-    const s = await this.read(hex(storageRoot), k, "s", (at, h) => `/v1/s/${owner}/${prefix(at)}/${h}?block=${b.hash}`, seen, steps);
+    const s = await this.read(sRoot, k, "s", (at, h) => `/v1/s/${owner}/${prefix(at)}/${h}?block=${b.hash}`, seen, steps);
     // The leaf holds the slot's value RLP-encoded.
     const v = s.kind === "present" ? int(item(s.value, 0).body) : 0n;
-    return { value: `0x${v.toString(16)}`, raw: v, seen, steps, owner, slotKey: k };
+    return { value: `0x${v.toString(16)}`, raw: v, storageRoot: sRoot, seen, steps, owner, slotKey: k };
   }
 }
