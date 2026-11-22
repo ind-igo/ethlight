@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ethlight</title>
+<meta name="description" content="Ethereum state for light clients, served as hash-named tiles through a CDN and checked in your browser.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fragment+Mono&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --ground: #eef0ea;
+    --surface: #e5e8e0;
+    --ink: #14305c;
+    --muted: #4c6186;
+    --rule: rgba(20, 48, 92, 0.16);
+    --edge: #2c67ad;
+    --origin: #b06a12;
+    --local: #227a5e;
+    --serif: "Newsreader", Georgia, serif;
+    --mono: "Fragment Mono", ui-monospace, monospace;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ground: #122c55;
+      --surface: #0e2447;
+      --ink: #eaf0f6;
+      --muted: #a3b6d0;
+      --rule: rgba(234, 240, 246, 0.14);
+      --edge: #4aa3ee;
+      --origin: #db9327;
+      --local: #47c49a;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--ground); }
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--ink);
+    font: 400 1.125rem/1.55 var(--serif);
+    font-optical-sizing: auto;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
+  code, .tick { font-family: var(--mono); }
+  :focus-visible { outline: 2px solid var(--edge); outline-offset: 3px; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 0 20px; }
+
+  header.top { display: flex; justify-content: space-between; align-items: baseline; padding: 28px 0 0; }
+  .mark { font-size: 2.6rem; font-style: italic; letter-spacing: -0.02em; line-height: 1; margin: 0; font-weight: 400; }
+  header.top a { color: var(--muted); font-size: 1rem; }
+
+  .lede { font-size: 1.42rem; line-height: 1.35; max-width: 40ch; margin: 16px 0 32px; }
+
+  .plate { display: grid; grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr); gap: 44px; align-items: start; }
+  figure { margin: 0; position: relative; }
+  #sun { display: block; width: 100%; aspect-ratio: 1; }
+  figcaption { font-style: italic; color: var(--muted); font-size: 0.96rem; line-height: 1.5; margin-top: 10px; max-width: 56ch; }
+  .legend {
+    display: flex; flex-wrap: wrap; gap: 6px 16px;
+    font-style: normal; font-size: 0.9rem; color: var(--ink);
+    margin-bottom: 8px;
+  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { display: inline-block; width: 0.72em; height: 0.72em; border-radius: 50%; flex: none; }
+  .swatch.local { background: color-mix(in srgb, var(--local) 28%, transparent); border: 1.5px solid var(--local); }
+
+  #sun-tip, #tip {
+    position: absolute; pointer-events: none; background: var(--ground); border: 1px solid var(--rule);
+    padding: 8px 12px; font-size: 0.86rem; line-height: 1.45; border-radius: 6px; width: 224px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16); z-index: 10; font-style: normal;
+  }
+  #sun-tip code { font-size: 0.78rem; color: var(--muted); }
+  .tip-src.local { color: var(--local); }
+  .tip-src.edge { color: var(--edge); }
+  .tip-src.origin { color: var(--origin); }
+
+  .block { display: grid; grid-template-columns: auto 1fr; column-gap: 16px; align-items: baseline; }
+  #number { font-size: 3.1rem; line-height: 1; font-weight: 400; letter-spacing: -0.02em; margin: 0; font-variant-numeric: tabular-nums; }
+  .block .meta { color: var(--muted); font-size: 0.92rem; line-height: 1.4; }
+  .block code { font-size: 0.8rem; }
+  #root-hash { color: var(--local); }
+
+  .controls { display: flex; gap: 8px; align-items: center; margin: 16px 0 8px; }
+  button {
+    font: inherit; font-size: 0.95rem; color: var(--ink); background: transparent;
+    border: 1px solid var(--rule); border-radius: 999px; padding: 4px 13px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--ink); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  #play { background: var(--ink); color: var(--ground); border-color: var(--ink); min-width: 5.2em; }
+  input[type=range] { flex: 1; accent-color: var(--edge); min-width: 0; }
+  #status { color: var(--muted); font-size: 0.92rem; margin: 0 0 18px; min-height: 1.4em; }
+
+  h2 { font-weight: 500; font-size: 1.1rem; margin: 0 0 6px; display: flex; justify-content: space-between; align-items: baseline; }
+  h2 .hint { font-weight: 400; font-size: 0.85rem; color: var(--muted); font-style: italic; }
+  ol { list-style: none; margin: 0; padding: 0; }
+
+  #keys li {
+    padding: 10px 6px; margin: 0 -6px; border-top: 1px solid var(--rule);
+    border-radius: 4px; cursor: pointer;
+    transition: background-color 140ms ease, opacity 140ms ease;
+  }
+  #keys li:hover, #keys li.active { background: var(--surface); }
+  #keys li.pinned { box-shadow: inset 3px 0 0 var(--ink); padding-left: 11px; }
+  #keys li.dimmed { opacity: 0.55; }
+  #keys li.changed .value { animation: flash 900ms ease-out; }
+  @keyframes flash {
+    0% { color: var(--edge); }
+    100% { color: var(--ink); }
+  }
+  .k-top { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+  #keys .name { font-weight: 500; }
+  #keys .sub { color: var(--muted); font-size: 0.86rem; font-style: italic; margin-left: 4px; }
+  .val-col { text-align: right; flex-shrink: 0; }
+  #keys .value { display: block; font-variant-numeric: tabular-nums; line-height: 1.25; }
+  #keys .delta { display: block; font-family: var(--mono); font-size: 0.75rem; color: var(--muted); min-height: 1.1em; }
+  #keys .delta.is-changed { color: var(--edge); }
+  .k-bot { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 6px; }
+  .walk { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 0.8rem; }
+  .pills { display: inline-flex; align-items: center; gap: 3px; }
+  .walk-sep { color: var(--muted); opacity: 0.45; font-size: 0.75rem; margin: 0 2px; }
+  .pill {
+    font-family: var(--mono); font-size: 0.72rem; line-height: 1; padding: 3px 5px;
+    border-radius: 3px; cursor: default;
+  }
+  .pill.local {
+    color: var(--local);
+    background: color-mix(in srgb, var(--local) 12%, transparent);
+    border: 1px solid color-mix(in srgb, var(--local) 55%, transparent);
+  }
+  .pill.edge {
+    color: var(--ground); background: var(--edge); border: 1px solid var(--edge);
+  }
+  .pill.edge.shared {
+    color: var(--edge);
+    background: color-mix(in srgb, var(--edge) 14%, transparent);
+    border: 1px dashed var(--edge);
+  }
+  .pill.origin {
+    color: var(--ground); background: var(--origin); border: 1px solid var(--origin);
+  }
+  .pill.origin.shared {
+    color: var(--origin);
+    background: color-mix(in srgb, var(--origin) 14%, transparent);
+    border: 1px dashed var(--origin);
+  }
+  .walk-sum { color: var(--muted); font-style: italic; font-size: 0.84rem; }
+  #keys .drop { font-size: 0.8rem; padding: 1px 9px; flex: none; }
+  #keys li.bad .walk { color: var(--origin); }
+
+  .keys-foot { display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--rule); padding-top: 10px; margin-bottom: 18px; }
+
+  .totals-grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px;
+    border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule);
+    padding: 10px 0; margin-bottom: 8px;
+  }
+  .t-cell { display: flex; flex-direction: column; }
+  .t-label { font-size: 0.8rem; color: var(--muted); display: flex; align-items: center; gap: 5px; }
+  .t-val { font-size: 1.35rem; line-height: 1.2; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .t-sub { font-family: var(--mono); font-size: 0.74rem; color: var(--muted); }
+  #totals-note { color: var(--muted); font-size: 0.88rem; margin: 0 0 22px; }
+
+  #log li {
+    display: grid; grid-template-columns: 10.2em 1fr auto 3.2em 3.6em; gap: 8px; font-size: 0.88rem;
+    padding: 3px 4px 3px 10px; border-left: 3px solid var(--edge); border-radius: 0 3px 3px 0;
+  }
+  #log li:hover { background: var(--surface); }
+  #log li.origin { border-left-color: var(--origin); }
+  #log code, #log .sz { font-family: var(--mono); font-size: 0.76rem; color: var(--muted); align-self: center; }
+  #log .sz { text-align: right; font-variant-numeric: tabular-nums; }
+  #log .src-lbl { font-size: 0.82rem; color: var(--muted); text-align: right; }
+  #log .ms { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--mono); font-size: 0.78rem; align-self: center; }
+  #log .where { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 0.78rem; align-self: center; }
+
+  section.load, section.how { max-width: 840px; margin: 88px 0 0; }
+  section h3 { font-size: 2rem; font-weight: 400; letter-spacing: -0.01em; line-height: 1.15; margin: 0 0 14px; }
+  section p { max-width: 66ch; }
+  #load-charts { position: relative; margin-top: 28px; }
+  #phases { display: flex; margin-left: 44px; color: var(--muted); font-size: 0.95rem; font-style: italic; }
+  #phases span { padding-left: 6px; border-left: 1px solid var(--rule); }
+  .chart-title { font-size: 1rem; margin: 18px 0 4px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+  .chart-title .swatch { margin: 0; }
+  svg { display: block; overflow: visible; }
+  svg .grid { stroke: var(--rule); }
+  svg .phase { stroke: var(--rule); stroke-dasharray: 2 3; }
+  svg .tick { fill: var(--muted); font-size: 11px; }
+  svg .avg { fill: var(--ink); font-size: 13px; font-family: var(--serif); }
+  svg .bar-edge { fill: var(--edge); }
+  svg .bar-origin { fill: var(--origin); }
+  svg .ceiling { fill: none; stroke: var(--ink); stroke-width: 1.5; stroke-dasharray: 4 3; }
+  svg .hit { fill: transparent; }
+  svg .hit:hover, svg .hit.active { fill: var(--rule); }
+  .dash { display: inline-block; width: 1.4em; border-top: 1.5px dashed var(--ink); vertical-align: 0.1em; }
+  details { margin-top: 22px; font-size: 1rem; overflow-x: auto; }
+  summary { cursor: pointer; color: var(--muted); }
+  table { border-collapse: collapse; margin-top: 10px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 4px 12px; border-bottom: 1px solid var(--rule); }
+  th { font-weight: 500; }
+  th:first-child, td:first-child { text-align: left; padding-left: 0; }
+
+  .how dl { display: grid; grid-template-columns: 11em 1fr; gap: 10px 24px; margin: 20px 0 0; }
+  .how dt { font-style: italic; }
+  .how dd { margin: 0; }
+  footer { color: var(--muted); font-size: 0.95rem; padding: 72px 0 40px; }
+
+  @media (max-width: 860px) {
+    .plate { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+    .lede { font-size: 1.25rem; }
+    #number { font-size: 2.5rem; }
+    .how dl { grid-template-columns: 1fr; gap: 2px; }
+    .how dd { margin-bottom: 12px; }
+    #log li { grid-template-columns: 6.5em 1fr auto 3.4em; }
+    #log code { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <h1 class="mark">ethlight</h1>
+    <a href="https://github.com/ind-igo/ethlight">Source on GitHub</a>
+  </header>
+  <p class="lede">Ethereum state, served as hash-named Merkle tiles through a CDN—reused locally when unchanged, and verified in your browser against the chain.</p>
+
+  <div class="plate">
+    <figure>
+      <canvas id="sun" role="img" aria-label="The state trie as a disk. Inner rings show the account trie from root to depth 6; outer fans show contract storage. Each tile lights up by whether it was reused from browser memory, served from the CDN edge cache, or fetched from the origin."></canvas>
+      <div id="sun-tip" hidden></div>
+      <figcaption>
+        <div class="legend">
+          <span class="legend-item"><span class="swatch local"></span>Browser cache (0 B)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--edge)"></span>CDN edge cache</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--origin)"></span>Origin</span>
+        </div>
+        Inner rings are the account trie (<code>root → d6</code>, first nibble <code>0–f</code>); the dashed divider separates contract storage fanned outside each contract's account.
+        The faint grey print is the 500-key load-test footprint. Hover or click any ring or key to inspect its verified walk.
+      </figcaption>
+    </figure>
+
+    <div>
+      <div class="block">
+        <p id="number">…</p>
+        <div class="meta">
+          <span id="when"></span> · <code id="hash"></code><br>
+          <code id="root-hash"></code>
+        </div>
+      </div>
+      <div class="controls">
+        <button id="play" disabled>Play</button>
+        <button id="prev" disabled aria-label="Previous block">Back</button>
+        <button id="next" disabled aria-label="Next block">Forward</button>
+        <input id="scrub" type="range" min="0" max="100" value="0" disabled aria-label="Block">
+      </div>
+      <p id="status" role="status">Loading…</p>
+
+      <h2>What this page is reading <span class="hint">hover or click a row to focus</span></h2>
+      <ol id="keys"></ol>
+      <div class="keys-foot">
+        <button id="add" disabled>Read another account</button>
+      </div>
+
+      <div class="totals-grid" aria-label="Session cache totals">
+        <div class="t-cell">
+          <span class="t-label"><span class="swatch local"></span>Browser cache</span>
+          <span class="t-val" id="t-local">0</span>
+          <span class="t-sub" id="t-local-sub">0 B</span>
+        </div>
+        <div class="t-cell">
+          <span class="t-label"><span class="swatch" style="background:var(--edge)"></span>CDN edge</span>
+          <span class="t-val" id="t-edge">0</span>
+          <span class="t-sub" id="t-edge-sub">0 B</span>
+        </div>
+        <div class="t-cell">
+          <span class="t-label"><span class="swatch" style="background:var(--origin)"></span>Origin</span>
+          <span class="t-val" id="t-origin">0</span>
+          <span class="t-sub" id="t-origin-sub">0 B</span>
+        </div>
+      </div>
+      <p id="totals-note"></p>
+
+      <h2>Latest network tiles</h2>
+      <ol id="log" aria-live="off"></ol>
+    </div>
+  </div>
+
+  <section class="load">
+    <h3>Origin load hits a ceiling, even at 1,000 readers</h3>
+    <p>
+      Simulated cold readers replayed the same 101 blocks, each reading three keys per block.
+      Scaling from 10 to 1,000 readers multiplied total requests a hundredfold (166 to 16,736 per block),
+      while requests reaching the origin leveled off at the dashed ceiling: the ~380 tiles that actually changed
+      each block. Once a changed tile is built once, the CDN serves everyone else—at 1,000 readers, the cache
+      answered 97.7% of requests, and adding more readers only pushes that closer to 100%.
+    </p>
+    <div id="load-charts">
+      <div id="phases" aria-hidden="true"></div>
+      <p class="chart-title" id="requests-title"><span class="swatch" style="background:var(--edge)"></span>Requests readers made, per block</p>
+      <div id="requests"></div>
+      <p class="chart-title" id="origin-title"><span class="swatch" style="background:var(--origin)"></span>Requests reaching the origin per block, vs. <span class="dash"></span>tiles that changed</p>
+      <div id="origin"></div>
+      <div id="tip" hidden></div>
+    </div>
+    <details>
+      <summary>Show as a table</summary>
+      <table>
+        <thead><tr><th>Readers</th><th>Requests per block</th><th>Reached the origin</th><th>Tiles changed</th><th>Served by the cache</th></tr></thead>
+        <tbody id="table"></tbody>
+      </table>
+      <p>Averages per block, leaving out the first three blocks of each phase while the cache fills.</p>
+    </details>
+  </section>
+
+  <section class="how">
+    <h3>What the page trusts</h3>
+    <dl>
+      <dt>One block hash</dt>
+      <dd>Block 26,460,850, which the beacon chain finalized with 512 of 512 sync-committee signatures. The command-line client checks those signatures; this page takes that one hash as given.</dd>
+      <dt>Nothing else</dt>
+      <dd>Each header must hash to its name and link to the next by parent hash. Each tile's root node must hash to the name in its URL, and every trie node is used only under its own hash, starting from the block's state root.</dd>
+      <dt>The origin</dt>
+      <dd>Here it's a recording of a reth node's answers, stored in a bucket, so the demo runs without a node. The URLs are the same either way, and the client doesn't trust whatever serves them.</dd>
+    </dl>
+  </section>
+
+  <footer>
+    The load test ran from one Cloudflare location, counting cache status as the edge reported it.
+  </footer>
+</div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

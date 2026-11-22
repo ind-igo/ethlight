@@ -1,0 +1,19 @@
+{
+  "name": "ethlight-edge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "page": "bun build page/main.ts --outfile public/app.js --minify --target browser",
+    "deploy": "bun run page && alchemy deploy",
+    "destroy": "alchemy destroy"
+  },
+  "dependencies": {
+    "@alchemy.run/cloudflare": "2.0.0-beta.87",
+    "@cloudflare/workers-types": "^5.20261121.1",
+    "@effect/platform-bun": "^4.1.5",
+    "@effect/platform-node": "^4.1.5",
+    "@noble/hashes": "^2.4.0",
+    "alchemy": "2.0.0-beta.87",
+    "effect": "^4.1.5"
+  }
+}
