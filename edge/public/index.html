@@ -362,7 +362,7 @@
     <h3>What the page trusts</h3>
     <dl>
       <dt>One beacon checkpoint</dt>
-      <dd>Mainnet finalized beacon root <code>0x1d68d8…f7e5</code> (slot 15,700,640). On load, your browser fetches the recorded light-client proof (<code>/head/*</code>) from the CDN and runs <code>helios-consensus-core</code> in WebAssembly to verify the sync-committee Merkle proof and all 512 of 512 BLS12-381 signatures, deriving finalized block 26,460,850 itself.</dd>
+      <dd>Mainnet finalized beacon root <code>0x1d68d8…f7e5</code> (slot 15,700,640). On load, your browser fetches the recorded light-client proof (<code>/head/*</code>) from the CDN and verifies the SSZ sync-committee Merkle proof and all 512 of 512 BLS12-381 signatures in pure TypeScript (<code>@noble/curves</code>), deriving finalized block 26,460,850 itself.</dd>
       <dt>Nothing else</dt>
       <dd>The head header must match the beacon-verified block hash, number, timestamp, and state root; every earlier header must hash to its name and link down by parent hash. Each tile's root node must hash to the name in its URL, and every trie node is used only under its own keccak hash.</dd>
       <dt>The origin</dt>

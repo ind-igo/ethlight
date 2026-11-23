@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tile", "crates/origin", "crates/node", "crates/read", "crates/demo", "crates/head", "crates/head-wasm"]
+members = ["crates/tile", "crates/origin", "crates/node", "crates/read", "crates/demo", "crates/head"]
 
 [workspace.package]
 edition = "2024"
@@ -10,14 +10,6 @@ license = "MIT OR Apache-2.0"
 alloy-primitives = { version = "1.7", default-features = false, features = ["std", "rlp"] }
 alloy-rlp = { version = "0.3.17", default-features = false, features = ["std"] }
 alloy-trie = { version = "0.9.9", default-features = false, features = ["std", "ethereum"] }
-
-[profile.wasm]
-inherits = "release"
-opt-level = "s"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = true
 
 # reth v2.11.0's own patches (its Cargo.toml), which do not reach dependents:
 # without them reth-primitives-traits comes from crates.io and does not build.
