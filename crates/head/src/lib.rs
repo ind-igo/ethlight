@@ -56,44 +56,63 @@ pub struct Head {
     pub participants: u64,
     /// Unix time at the end of the slot the finality update was signed in.
     pub signed_at: u64,
+    /// Beacon slot of the finalized header.
+    pub slot: u64,
+    /// Beacon slot of the bootstrap checkpoint header.
+    pub checkpoint_slot: u64,
 }
 
 fn data<T: DeserializeOwned>(mut v: serde_json::Value, what: &str) -> Result<T, String> {
     serde_json::from_value(v["data"].take()).map_err(|e| format!("{what}: {e}"))
 }
 
-fn load(dir: &Path, name: &str) -> Result<serde_json::Value, String> {
-    let bytes = std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
-    serde_json::from_slice(&bytes).map_err(|e| format!("{name}: {e}"))
+fn parse(bytes: &[u8], name: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_slice(bytes).map_err(|e| format!("{name}: {e}"))
 }
 
-/// Verify the recording in `dir` from `checkpoint`: the bootstrap proves the
-/// checkpoint's committee, each update hands over to the next, and the
-/// finality update is signed by the committee of its period.
-pub fn verify(dir: &Path, checkpoint: B256) -> Result<Head, String> {
+fn load(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Verify recorded beacon light-client JSON bytes from `checkpoint` without
+/// filesystem access (usable both natively and in WebAssembly).
+pub fn verify_bytes(
+    checkpoint: B256,
+    bootstrap_json: &[u8],
+    updates_json: &[u8],
+    finality_json: &[u8],
+) -> Result<Head, String> {
     let forks = forks();
-    let bootstrap: Bootstrap<Spec> = data(load(dir, "bootstrap.json")?, "bootstrap")?;
+    let bootstrap: Bootstrap<Spec> = data(parse(bootstrap_json, "bootstrap.json")?, "bootstrap")?;
     verify_bootstrap::<Spec>(&bootstrap, checkpoint, &forks).map_err(|e| format!("bootstrap: {e}"))?;
     let mut store = LightClientStore::<Spec>::default();
     apply_bootstrap::<Spec>(&mut store, &bootstrap);
-    let first = calc_sync_period::<Spec>(bootstrap.header().beacon().slot);
+    let checkpoint_slot = bootstrap.header().beacon().slot;
+    let first = calc_sync_period::<Spec>(checkpoint_slot);
 
-    let finality: FinalityUpdate<Spec> = data(load(dir, "finality.json")?, "finality")?;
+    let finality: FinalityUpdate<Spec> = data(parse(finality_json, "finality.json")?, "finality")?;
     let sig_slot = *finality.signature_slot();
     let signed = calc_sync_period::<Spec>(sig_slot);
+    if signed < first {
+        return Err(format!("finality: signature period {signed} is before checkpoint period {first}"));
+    }
     // Judged as of the slot after signing, when it was fresh.
-    let now_slot = sig_slot + 1;
+    let now_slot = sig_slot.checked_add(1).ok_or("finality: signature slot overflow")?;
 
-    let serde_json::Value::Array(updates) = load(dir, "updates.json")? else {
+    let serde_json::Value::Array(updates) = parse(updates_json, "updates.json")? else {
         return Err("updates.json: not a list".into());
     };
     let mut updates = updates.into_iter();
-    for period in first..signed.max(first) {
+    for period in first..signed {
         let v = updates.next().ok_or(format!("updates.json: no update for period {period}"))?;
         let u: Update<Spec> = data(v, "update")?;
         let attested = calc_sync_period::<Spec>(u.attested_header().beacon().slot);
         if attested != period {
             return Err(format!("update for period {period} attests period {attested}"));
+        }
+        let u_bits = get_bits::<Spec>(&u.sync_aggregate().sync_committee_bits);
+        if u_bits * 3 < 512 * 2 {
+            return Err(format!("update {period}: {u_bits} of 512 signed, under two thirds"));
         }
         verify_update::<Spec>(&u, now_slot, &store, GENESIS_ROOT, &forks)
             .map_err(|e| format!("update {period}: {e}"))?;
@@ -111,7 +130,7 @@ pub fn verify(dir: &Path, checkpoint: B256) -> Result<Head, String> {
     let header = finality.finalized_header();
     // Helios reads slot 0 as "no finalized header" and checks none of its proofs.
     let slot = header.beacon().slot;
-    if slot == 0 || slot < bootstrap.header().beacon().slot {
+    if slot == 0 || slot < checkpoint_slot {
         return Err(format!("finality: slot {slot} is before the checkpoint"));
     }
     let exec = header.execution().map_err(|_| "finality: no execution payload")?;
@@ -122,15 +141,29 @@ pub fn verify(dir: &Path, checkpoint: B256) -> Result<Head, String> {
         timestamp: *exec.timestamp(),
         participants,
         signed_at: GENESIS_TIME + now_slot * 12,
+        slot,
+        checkpoint_slot,
     })
 }
 
+/// Verify the recording in `dir` from `checkpoint`: the bootstrap proves the
+/// checkpoint's committee, each update hands over to the next, and the
+/// finality update is signed by the committee of its period.
+pub fn verify(dir: &Path, checkpoint: B256) -> Result<Head, String> {
+    let bootstrap = load(dir, "bootstrap.json")?;
+    let updates = load(dir, "updates.json")?;
+    let finality = load(dir, "finality.json")?;
+    verify_bytes(checkpoint, &bootstrap, &updates, &finality)
+}
+
+#[cfg(feature = "record")]
 fn get(agent: &ureq::Agent, url: &str) -> Result<serde_json::Value, String> {
     let mut res = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
     let bytes = res.body_mut().read_to_vec().map_err(|e| format!("{url}: {e}"))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("{url}: {e}"))
 }
 
+#[cfg(feature = "record")]
 fn save(dir: &Path, name: &str, v: &serde_json::Value) -> Result<(), String> {
     std::fs::write(dir.join(name), v.to_string()).map_err(|e| format!("{name}: {e}"))
 }
@@ -138,6 +171,7 @@ fn save(dir: &Path, name: &str, v: &serde_json::Value) -> Result<(), String> {
 /// Record a head from a beacon node into `dir`, returning the checkpoint:
 /// the node's current finalized checkpoint, taken on trust. Pin your own
 /// for anything but a demo.
+#[cfg(feature = "record")]
 pub fn record(beacon: &str, dir: &Path) -> Result<B256, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(true).build().into();
     let beacon = beacon.trim_end_matches('/');
@@ -181,22 +215,37 @@ mod tests {
         assert_eq!(h.hash, fixed_bytes!("1a3af4310056f7f82d94e70ea593d6971752c676a94555faff4394e6998a7339"));
         assert_eq!(h.state_root, fixed_bytes!("f051ece36f51c97966793af115402506cf1a20c1f652f303b4d1095000271af3"));
         assert_eq!(h.participants, 512);
+        assert_eq!(h.slot, 15_700_704);
+        assert_eq!(h.checkpoint_slot, 15_700_640);
     }
 
     #[test]
-    fn rejects_another_checkpoint_or_a_changed_state_root() {
-        assert!(verify(&fixture(), B256::repeat_byte(1)).is_err());
-        let dir = std::env::temp_dir().join(format!("nydus-head-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for f in ["bootstrap.json", "updates.json", "finality.json"] {
-            std::fs::copy(fixture().join(f), dir.join(f)).unwrap();
-        }
-        let s = std::fs::read_to_string(dir.join("finality.json")).unwrap();
-        let s = s.replace("f051ece36f51c97966793af115402506cf1a20c1f652f303b4d1095000271af3",
-            "f051ece36f51c97966793af115402506cf1a20c1f652f303b4d1095000271af4");
-        std::fs::write(dir.join("finality.json"), s).unwrap();
-        let r = verify(&dir, CHECKPOINT);
-        std::fs::remove_dir_all(&dir).unwrap();
+    fn rejects_tampered_checkpoint_signature_or_state_root() {
+        let boot = std::fs::read(fixture().join("bootstrap.json")).unwrap();
+        let upd = std::fs::read(fixture().join("updates.json")).unwrap();
+        let fin = std::fs::read(fixture().join("finality.json")).unwrap();
+
+        // Wrong checkpoint
+        assert!(verify_bytes(B256::repeat_byte(1), &boot, &upd, &fin).is_err());
+
+        // Tampered state_root in finality
+        let fin_str = String::from_utf8(fin.clone()).unwrap();
+        let bad_root = fin_str.replace(
+            "f051ece36f51c97966793af115402506cf1a20c1f652f303b4d1095000271af3",
+            "f051ece36f51c97966793af115402506cf1a20c1f652f303b4d1095000271af4",
+        );
+        let r = verify_bytes(CHECKPOINT, &boot, &upd, bad_root.as_bytes());
         assert!(r.as_ref().is_err_and(|e| e.starts_with("finality:")), "{r:?}");
+
+        // Tampered BLS aggregate signature in finality
+        let bad_sig = fin_str.replace("0x89df6dad", "0x89df6dae");
+        let r = verify_bytes(CHECKPOINT, &boot, &upd, bad_sig.as_bytes());
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("finality:")), "{r:?}");
+
+        // Tampered sync committee pubkey in bootstrap
+        let boot_str = String::from_utf8(boot.clone()).unwrap();
+        let bad_boot = boot_str.replace("0xb7266a98", "0xb7266a99");
+        let r = verify_bytes(CHECKPOINT, bad_boot.as_bytes(), &upd, &fin);
+        assert!(r.as_ref().is_err_and(|e| e.starts_with("bootstrap:")), "{r:?}");
     }
 }

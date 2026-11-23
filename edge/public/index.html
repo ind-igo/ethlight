@@ -361,10 +361,10 @@
   <section class="how">
     <h3>What the page trusts</h3>
     <dl>
-      <dt>One block hash</dt>
-      <dd>Block 26,460,850, which the beacon chain finalized with 512 of 512 sync-committee signatures. The command-line client checks those signatures; this page takes that one hash as given.</dd>
+      <dt>One beacon checkpoint</dt>
+      <dd>Mainnet finalized beacon root <code>0x1d68d8…f7e5</code> (slot 15,700,640). On load, your browser fetches the recorded light-client proof (<code>/head/*</code>) from the CDN and runs <code>helios-consensus-core</code> in WebAssembly to verify the sync-committee Merkle proof and all 512 of 512 BLS12-381 signatures, deriving finalized block 26,460,850 itself.</dd>
       <dt>Nothing else</dt>
-      <dd>Each header must hash to its name and link to the next by parent hash. Each tile's root node must hash to the name in its URL, and every trie node is used only under its own hash, starting from the block's state root.</dd>
+      <dd>The head header must match the beacon-verified block hash, number, timestamp, and state root; every earlier header must hash to its name and link down by parent hash. Each tile's root node must hash to the name in its URL, and every trie node is used only under its own keccak hash.</dd>
       <dt>The origin</dt>
       <dd>Here it's a recording of a reth node's answers, stored in a bucket, so the demo runs without a node. The URLs are the same either way, and the client doesn't trust whatever serves them.</dd>
     </dl>

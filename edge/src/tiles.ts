@@ -13,6 +13,25 @@ const YEAR = 31536000;
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (request.method === "GET" && /^\/head\/(bootstrap|updates|finality)\.json$/.test(url.pathname)) {
+      const t = Date.now();
+      const immutable = !url.pathname.endsWith("/finality.json");
+      const ttl = immutable ? YEAR : 60;
+      const res = await fetch(env.ORIGIN + url.pathname, {
+        cf: { cacheEverything: true, cacheTtlByStatus: { "200-299": ttl, "404": 10, "500-599": 0 } },
+      });
+      const cache = res.headers.get("cf-cache-status") ?? "NONE";
+      const headers: Record<string, string> = {
+        "access-control-allow-origin": "*",
+        "access-control-expose-headers": "x-ethlight-cache, x-ethlight-ms",
+        "x-ethlight-cache": cache,
+      };
+      if (!res.ok) return new Response(null, { status: res.status === 404 ? 404 : 502, headers });
+      headers["content-type"] = "application/json; charset=utf-8";
+      headers["cache-control"] = immutable ? `public, max-age=${YEAR}, immutable` : "public, max-age=60, stale-while-revalidate=300";
+      headers["x-ethlight-ms"] = String(Date.now() - t);
+      return new Response(res.body, { headers });
+    }
     const m = url.pathname.match(/^\/v1\/(a|s|h|c)\/(?:.*\/)?([0-9a-f]{64})$/);
     if (request.method !== "GET" || !m) return new Response("not found\n", { status: 404 });
     const t = Date.now();

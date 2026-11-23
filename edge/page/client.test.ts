@@ -2,6 +2,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { chain, Client, header, keccak, tile, unhex } from "./client.ts";
+import { verifyHead } from "./head.ts";
 
 const dir = process.env.ETHLIGHT_CAPTURE;
 const data = JSON.parse(readFileSync(new URL("../public/data.json", import.meta.url), "utf8"));
@@ -33,4 +34,33 @@ test.skipIf(!dir)("refuses a changed header or tile", () => {
 
 test("keccak matches a known vector", () => {
   expect(keccak(unhex(""))).toBe("c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470");
+});
+
+test("verifies the recorded beacon head in WebAssembly and rejects tampering", async () => {
+  const wasm = new Uint8Array(readFileSync(new URL("../public/head.wasm", import.meta.url)));
+  const fixture = (p: string) => new Uint8Array(readFileSync(new URL(`../../crates/head/tests/data/${p.split("/").at(-1)}`, import.meta.url)));
+  const checkpoint = "1d68d87a9d6cb312fd980bfc7c61491b4750145f0b2b69b051808269a2d4f7e5";
+  const head = await verifyHead(checkpoint, async (p) => ({ body: fixture(p), cache: "FIXTURE" }), wasm);
+  expect(head.number).toBe(26460850);
+  expect(head.hash).toBe("1a3af4310056f7f82d94e70ea593d6971752c676a94555faff4394e6998a7339");
+  expect(head.stateRoot).toBe("f051ece36f51c97966793af115402506cf1a20c1f652f303b4d1095000271af3");
+  expect(head.participants).toBe(512);
+
+  // Wrong checkpoint must fail
+  await expect(verifyHead("11".repeat(32), async (p) => ({ body: fixture(p), cache: "FIXTURE" }), wasm)).rejects.toThrow(/bootstrap:/);
+
+  // Tampered BLS signature must fail
+  await expect(
+    verifyHead(
+      checkpoint,
+      async (p) => {
+        let body = fixture(p);
+        if (p.endsWith("finality.json")) {
+          body = new TextEncoder().encode(new TextDecoder().decode(body).replace("0x89df6dad", "0x89df6dae"));
+        }
+        return { body, cache: "FIXTURE" };
+      },
+      wasm,
+    ),
+  ).rejects.toThrow(/finality:/);
 });

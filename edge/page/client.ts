@@ -55,15 +55,25 @@ export function header(bytes: Uint8Array, hash: string): Block {
   return { number: Number(int(f[8])), hash, parent: hex(f[0]), stateRoot: hex(f[3]), timestamp: Number(int(f[11])) };
 }
 
+export type HeadAnchor = string | { hash: string; stateRoot: string; number: number; timestamp: number };
+
 /** Checks `hashes` (oldest first) as a parent-linked chain ending at `head`,
- *  fetching each header. Returns the blocks, oldest first. */
-export async function chain(hashes: string[], head: string, get: (h: string) => Promise<Uint8Array>, each = () => {}): Promise<Block[]> {
-  if (hashes.at(-1) !== head) throw new Error("the block list does not end at the pinned head");
+ *  fetching each header. When `head` is a beacon-verified head object, also
+ *  checks that the head header's stateRoot, number, and timestamp match it. */
+export async function chain(hashes: string[], head: HeadAnchor, get: (h: string) => Promise<Uint8Array>, each = () => {}): Promise<Block[]> {
+  const headHash = typeof head === "string" ? head : head.hash;
+  if (hashes.at(-1) !== headHash) throw new Error("the block list does not end at the verified head");
   const blocks = await Promise.all(hashes.map(async (h) => {
     const b = header(await get(h), h);
     each();
     return b;
   }));
+  const tip = blocks.at(-1)!;
+  if (typeof head !== "string") {
+    if (tip.stateRoot !== head.stateRoot) throw new Error("the head header's stateRoot differs from the beacon-verified one");
+    if (tip.number !== head.number) throw new Error("the head header's block number differs from the beacon-verified one");
+    if (tip.timestamp !== head.timestamp) throw new Error("the head header's timestamp differs from the beacon-verified one");
+  }
   for (let i = 1; i < blocks.length; i++)
     if (blocks[i].parent !== blocks[i - 1].hash) throw new Error(`block ${blocks[i].number}'s parent isn't ${blocks[i - 1].number}`);
   return blocks;

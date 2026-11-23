@@ -3,6 +3,13 @@
 // see browser vs. CDN vs. origin caching block by block, plus the load test.
 
 import { chain, Client, keccak, type Block, type Fetched, type Step, nibbles, prefix, unhex } from "./client.ts";
+import { verifyHead } from "./head.ts";
+
+/** The single trust anchor: a mainnet finalized beacon checkpoint block root
+ *  (slot 15,700,640). Everything after this is checked cryptographically in
+ *  the browser (BLS12-381 sync-committee signatures, SSZ proofs, RLP header
+ *  parentHash chain, and keccak-verified Merkle tiles). */
+const CHECKPOINT = "1d68d87a9d6cb312fd980bfc7c61491b4750145f0b2b69b051808269a2d4f7e5";
 
 type Data = {
   head: string;
@@ -1187,12 +1194,16 @@ async function start() {
     redraw();
   });
 
-  $("status").textContent = `Checking ${data.hashes.length} block headers back from the pinned head…`;
+  $("status").textContent = `Verifying beacon head from checkpoint ${short(CHECKPOINT)} (512 BLS signatures)…`;
+  const head = await verifyHead(CHECKPOINT, get);
+  $("status").textContent = `Beacon head verified (${head.participants}/512 signatures in ${Math.round(head.ms)} ms) → checking ${data.hashes.length} block headers…`;
   let got = 0;
-  blocks = await chain(data.hashes, data.head, async (h) => (await get(`/v1/h/${h}`)).body, () => {
-    $("status").textContent = `Checking block headers back from the pinned head: ${++got} of ${data.hashes.length}.`;
+  blocks = await chain(data.hashes, head, async (h) => (await get(`/v1/h/${h}`)).body, () => {
+    $("status").textContent = `Beacon head ${fmt(head.number)} verified (${head.participants}/512 BLS) → checking headers: ${++got} of ${data.hashes.length}.`;
   });
-  $("status").textContent = `${blocks.length} headers verified by parentHash up to the beacon-finalized head.`;
+  const msNote = Math.round(head.ms) >= 1 ? ` in ${Math.round(head.ms)} ms` : "";
+  $("status").textContent =
+    `Verified in browser: ${head.participants}/512 BLS signatures${msNote} → block ${fmt(head.number)} → ${blocks.length} headers by parentHash.`;
 
   const scrub = $<HTMLInputElement>("scrub");
   scrub.max = String(blocks.length - 1);
