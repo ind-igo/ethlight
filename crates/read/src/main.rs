@@ -1,4 +1,4 @@
-//! `nydus-read <base-url> <block-hash> <address[:slot]>...`
+//! `ethlight-read <base-url> <block-hash> <address[:slot]>...`
 //!
 //! Reads each account (and slot) cold, through tiles from `base-url`, and
 //! prints what it cost: tiles (= dependent rounds), bytes and time. The
@@ -8,7 +8,7 @@
 use alloy_primitives::{keccak256, Address, B256, U256};
 use alloy_rlp::Decodable;
 use alloy_trie::{Nibbles, TrieAccount};
-use nydus_tile::{read, Cache, Outcome, MAX_TILE};
+use ethlight_tile::{read, Cache, Outcome, MAX_TILE};
 use std::{io::Read as _, time::Instant};
 
 fn prefix(p: &Nibbles) -> String {
@@ -45,7 +45,7 @@ struct Cost {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let [_, base, block, keys @ ..] = &args[..] else {
-        eprintln!("usage: nydus-read <base-url> <block-hash> <address[:slot]>...");
+        eprintln!("usage: ethlight-read <base-url> <block-hash> <address[:slot]>...");
         std::process::exit(2);
     };
     let base = base.trim_end_matches('/');

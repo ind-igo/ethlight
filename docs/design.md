@@ -1,14 +1,37 @@
-# Nydus: current-state design
+# ethlight: current-state design
 
-Status: design, nothing built. Successor to csl-eth's state side
+Status: the tile format, the reth origin and a mainnet replay demo are
+built (see the README); the CDN edge and browser client are not. Successor to csl-eth's state side
 (`../csl-eth`), which reads state through a learned index over sorted page
-runs. Nydus replaces that with Merkle tiles named by hash. The numbers
+runs. ethlight replaces that with Merkle tiles named by hash. The numbers
 marked *measured* come from a prototype on csl-eth's `tiles` branch
 (`crates/tiles`), run against mainnet; see "Measurements" at the end.
 
 **The design in one line:** beacon head → state root → tiles named by
 hash, served by a CDN from origins that hold the state. The client is a
 hash-checking trie walk.
+
+**What it is, and isn't.** ethlight is not an export: nothing dumps the state
+into files and publishes them, as csl-eth's producer does. It is a URL
+scheme. Every tile is named by its hash, so its bytes never change, so any
+CDN can cache it forever, and the client checks every byte anyway. Whatever
+answers those URLs is an origin, and an origin can sit on anything that
+yields trie nodes:
+
+- **A full node** (built): reth with the tile server in process reads its
+  own trie, ~1 ms a tile, any recent block in its window (section 5).
+- **Plain RPC:** `eth_getProof`, which every client serves, returns the
+  nodes on a key's path, absent keys included. A tile needs whole levels,
+  so one takes many proofs (an estimated 16–256), slow and rate-limited,
+  and only for blocks the RPC still proves (often ~128 back). The RPC need
+  not be trusted: the client checks every node.
+- **Anything else that hands out nodes:** a node's snap protocol, or a
+  recording, such as a bucket holding the exact responses an origin gave
+  for a fixed set of reads.
+
+Static files appear only as cache contents or as such a recording. In
+code, `crates/origin` builds tiles from any source that answers "these
+trie nodes, by path"; reth is the one implemented.
 
 **Why:** verifiability is the point, not the bucket. Portal and LES died
 on incentives (who stores and serves state). If serving is cheap and
@@ -287,18 +310,77 @@ root-to-leaf path in one round: `eth_getProof` as a cacheable GET
 cache, trading origin load for latency. The tiling rule can't cut rounds
 further (two trie levels per tile is fixed by branch size), so this is the
 only lever on rounds. Build tiles first; add this only if measured latency
-calls for it.
+calls for it. Note that this endpoint gives up the ~25-account bucket
+anonymity of tiles and puts exact hashed keys in the URL, so private
+clients (section 9) shouldn't use it.
 
-## 9. What carries over from csl-eth
+## 9. Optional: read privacy (potential add-ons)
 
-- **Keep as ideas, not dependencies:** the light-client head (now nydus's
+ethlight separates **integrity** (fully solved by the beacon head and
+keccak-checked tiles) from **privacy** (purely a retrieval problem). Any
+relay, proxy, or PIR backend added here is trusted *only* for privacy,
+never for soundness: a compromised relay cannot forge state.
+
+**Baseline today.** One depth-6 account tile bundles ~25 random
+`keccak(address)` neighbors, and CDN cache hits never reach the origin.
+What still leaks to the CDN edge is: (a) **cross-tile intersection** across
+a wallet's reads (account tile + USDC slot + WETH slot quickly narrow to
+one user), (b) `<owner>` (`keccak(contract)`) in `/v1/s/<owner>/...` paths,
+and (c) IP and connection correlation across a 4-tile walk.
+
+Because mainnet churn is tiny (~510 accounts, ~2.7 MB of changed trie nodes
+per block, `0.003%` of depth-6 tiles), read privacy splits cleanly into
+**warm/ongoing reads** and **rare cold reads**:
+
+- **Warm reads via per-block state diffs (zero PIR, 100% CDN-cached).**
+  Publish an immutable `/v1/diff/<block_hash>` holding the block's changed
+  trie nodes (~2.7 MB/block—the same stream planned for historical state in
+  section 11). A warm wallet that already caches its own tiles pulls the
+  public diff from the CDN and updates locally: zero leakage of which
+  accounts or slots it watches, zero per-user server CPU, and full CDN
+  caching.
+- **Cold reads via OHTTP + multi-CDN splitting + sticky decoys (100%
+  CDN-cached).**
+  - **Oblivious HTTP (RFC 9458):** stateless immutable GETs sit cleanly
+    behind an OHTTP relay (~1 extra hop, works in browsers via `fetch`), so
+    the relay sees the client's IP and the CDN sees the tile URL, never
+    both.
+  - **Multi-CDN splitting (section 7):** spread a wallet's account tile,
+    each contract's storage tiles, or individual trie levels across
+    independent CDNs so no single operator can run cross-tile intersection.
+  - **Hide `<owner>`/`<prefix>` on hits:** serve hash-only paths
+    (`/v1/t/<hash>`) on cache hits—or pass position hints only inside an
+    OHTTP body or on a miss retry—so cache hits don't expose
+    `keccak(contract)` in plaintext URLs.
+  - **Sticky sibling decoys:** fetching `k` extra depth-6 tiles (~4.1 KB
+    each) widens bucket anonymity at a one-time cold cost. Decoy indices
+    must be **deterministic per wallet** across blocks, not freshly
+    randomized per read, or repeated blocks intersect them away.
+- **Cryptographic cold-read backends (only if single-server guarantees are
+  needed).** Stateless PIR (`InsPIRe`, `SimplePIR`, 2-server `DPF-PIR`)
+  hits the `Ω(N)` full-database-scan lower bound on every query and breaks
+  CDN caching, so it should not replace the CDN—only serve as an optional
+  cold-miss backend (where ethlight's nibble prefixes already act as direct
+  integer indices with no cuckoo table, 4–8 KB tiles fit RLWE ciphertexts
+  cleanly, depth 0–2 stay on the plain CDN, and keccak authenticates
+  answers for free). Two alternatives avoid per-query full-state scans:
+  - **Attested TEE tile proxy:** an enclave batches and mixes tile fetches
+    against the CDN/origin—trusted only for privacy, never for integrity.
+  - **Client-preprocessing PIR (`Plinko`):** sublinear online queries and
+    `Õ(1)` updates driven by the same ~2.7 MB/block diff, trading a
+    one-time full-DB stream and local hints (suited to persistent
+    desktop/mobile wallets rather than cold browser tabs).
+
+## 10. What carries over from csl-eth
+
+- **Keep as ideas, not dependencies:** the light-client head (now ethlight's
   own `crates/head`), the trie walk and node checks, the client's sans-IO
   round driver, the wasm build and Web Worker fetching, the measurement
   approach, the infra setup.
 - **Drop for state:** `csl-run`, `pgm`, the store's layers, hints and
   owner index, the tracker's merges, rolling merge.
 
-## 10. Build order
+## 11. Build order
 
 1. ~~Prototype origin on csl-eth's `full/` export~~ — done (csl-eth branch
    `tiles`, `crates/tiles`); the measurements below come from it.
@@ -327,13 +409,13 @@ calls for it.
 Mostly from csl-eth's `tiles` branch, `crates/tiles` (`tiles read`,
 `tiles stats`, `tiles churn`); the origin numbers are from this repo.
 
-- **Origin:** `nydus-node` on a `reth --minimal` mainnet datadir at block
-  26,458,237, read with `nydus-read` over localhost. Cold reads match the
+- **Origin:** `ethlight-node` on a `reth --minimal` mainnet datadir at block
+  26,458,237, read with `ethlight-read` over localhost. Cold reads match the
   prototype's tile counts and bytes exactly (vitalik.eth 4 tiles / 30 KB,
   USDT slot 1 8 tiles / 57 KB, WETH slot 0 7 tiles / 61 KB, an absent
   address 4 tiles / 32 KB), in 4–10 ms per key at the head. Every result
   verified to the header's state root.
-- **Replay demo:** `nydus-demo` over blocks 26,460,750..=26,460,850 from
+- **Replay demo:** `ethlight-demo` over blocks 26,460,750..=26,460,850 from
   a finality update for 26,460,850 (512/512 signatures). The 101 headers
   verify by `parentHash` in 36 ms. Four keys, three of them hot (a Uniswap
   v3 pool's `slot0`, a v2 pair's reserves, a builder's balance), cost a

@@ -3211,6 +3211,71 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethlight-demo"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-trie",
+ "ethlight-head",
+ "ethlight-tile",
+ "ureq",
+]
+
+[[package]]
+name = "ethlight-head"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "helios-consensus-core",
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "ethlight-node"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "ethlight-origin",
+ "reth-ethereum",
+ "tiny_http",
+]
+
+[[package]]
+name = "ethlight-origin"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-trie",
+ "ethlight-tile",
+ "reth-ethereum",
+ "reth-stages-types",
+]
+
+[[package]]
+name = "ethlight-read"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-trie",
+ "ethlight-tile",
+ "ureq",
+]
+
+[[package]]
+name = "ethlight-tile"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-trie",
+]
+
+[[package]]
 name = "evm2"
 version = "0.1.0"
 source = "git+https://github.com/DaniPopes/evm2?rev=66687c18b34d3bdbb899f5eb7605070615c03475#66687c18b34d3bdbb899f5eb7605070615c03475"
@@ -5626,71 +5691,6 @@ dependencies = [
  "ruint",
  "serde",
  "smallvec",
-]
-
-[[package]]
-name = "nydus-demo"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "alloy-rlp",
- "alloy-trie",
- "nydus-head",
- "nydus-tile",
- "ureq",
-]
-
-[[package]]
-name = "nydus-head"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "helios-consensus-core",
- "serde",
- "serde_json",
- "ureq",
-]
-
-[[package]]
-name = "nydus-node"
-version = "0.1.0"
-dependencies = [
- "clap",
- "nydus-origin",
- "reth-ethereum",
- "tiny_http",
-]
-
-[[package]]
-name = "nydus-origin"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "alloy-rlp",
- "alloy-trie",
- "nydus-tile",
- "reth-ethereum",
- "reth-stages-types",
-]
-
-[[package]]
-name = "nydus-read"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "alloy-rlp",
- "alloy-trie",
- "nydus-tile",
- "ureq",
-]
-
-[[package]]
-name = "nydus-tile"
-version = "0.1.0"
-dependencies = [
- "alloy-primitives",
- "alloy-rlp",
- "alloy-trie",
 ]
 
 [[package]]

@@ -1,8 +1,19 @@
-# Nydus
+# ethlight
 
 Verified Ethereum state for light clients, served as Merkle tiles named by
 hash. Any CDN can cache them and any node can produce them; the client
 checks every byte against a beacon-verified state root.
+
+The name: light clients, and [Sunlight](https://sunlight.dev), the
+Certificate Transparency log whose static, hash-addressed tiles inspired
+this design.
+
+ethlight is a URL scheme, not an export: nothing dumps the state into files.
+Tiles are named by hash, so they never change and cache forever; whatever
+answers the URLs is an origin. That can be a full node (built: reth with
+the tile server in process), an RPC through `eth_getProof` (slow: many
+proofs per tile), or a recording of an origin's responses in a bucket.
+The client trusts none of them.
 
 Design: [docs/design.md](docs/design.md). Status: the origin and a replay
 demo run against mainnet; no CDN edge or browser client yet.
@@ -11,10 +22,10 @@ demo run against mainnet; no CDN edge or browser client yet.
 |---|---|
 | `crates/tile` | Tile build, edge check, and reads through tiles |
 | `crates/origin` | The tile server over any reth state provider |
-| `crates/node` | `nydus-node`: reth with the tile server in process |
-| `crates/read` | `nydus-read`: cold reads, with what each one cost |
+| `crates/node` | `ethlight-node`: reth with the tile server in process |
+| `crates/read` | `ethlight-read`: cold reads, with what each one cost |
 | `crates/head` | The finalized head from recorded light-client objects, verified offline |
-| `crates/demo` | `nydus-demo`: replay recent blocks from a verified head |
+| `crates/demo` | `ethlight-demo`: replay recent blocks from a verified head |
 
 ## Replay demo
 
@@ -23,13 +34,13 @@ verified to a beacon-signed head.
 
 ```sh
 # 1. Record a verified head from a beacon node: finalized block F.
-nydus-demo record https://lodestar-mainnet.chainsafe.io demo
+ethlight-demo record https://lodestar-mainnet.chainsafe.io demo
 # 2. Sync reth --minimal to exactly F, then stop.
 reth node --chain mainnet --datadir data --minimal --debug.tip <F hash> --debug.terminate
 # 3. Serve tiles from the frozen node (no consensus client: it stays at F).
-nydus-node node --chain mainnet --datadir data --minimal
+ethlight-node node --chain mainnet --datadir data --minimal
 # 4. Verify F, walk 100 blocks down by parentHash, replay one per 12 s.
-nydus-demo http://127.0.0.1:8547 demo <checkpoint> \
+ethlight-demo http://127.0.0.1:8547 demo <checkpoint> \
   0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045 \
   0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2:0
 ```

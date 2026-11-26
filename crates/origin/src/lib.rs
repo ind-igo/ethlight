@@ -1,4 +1,4 @@
-//! The Nydus origin (`docs/design.md` §5): tiles built from reth's state.
+//! The ethlight origin (`docs/design.md` §5): tiles built from reth's state.
 //!
 //! Reth stores only some branch nodes, in compact form, so [`RethSource`]
 //! doesn't read its tables. It asks reth's proof code instead,
@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use nydus_tile::{build, BuildError, Ref, Source, MAX_TILE};
+use ethlight_tile::{build, BuildError, Ref, Source, MAX_TILE};
 use reth_ethereum::{
     provider::ProviderResult,
     storage::{BytecodeReader, HeaderProvider, StateProofProvider, StateProviderBox, StateProviderFactory},

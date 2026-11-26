@@ -1,12 +1,12 @@
 [package]
-name = "nydus-node"
+name = "ethlight-node"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Reth's Ethereum node with the Nydus tile server in-process"
+description = "Reth's Ethereum node with the ethlight tile server in-process"
 
 [dependencies]
-nydus-origin = { path = "../origin" }
+ethlight-origin = { path = "../origin" }
 clap = { version = "4", features = ["derive"] }
 tiny_http = "0.12"
 # No jit, gmp or js-tracer: jit needs LLVM 23.

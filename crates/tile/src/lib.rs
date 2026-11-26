@@ -1,4 +1,4 @@
-//! Nydus tiles (`docs/design.md` §3, §6, §7).
+//! ethlight tiles (`docs/design.md` §3, §6, §7).
 //!
 //! A tile is an RLP list of raw trie nodes: the tile's root, then whole
 //! levels under it, as many as fit in `max` bytes of node data. A level is
