@@ -133,6 +133,10 @@ pub struct SubtreeBlob {
     pub nodes: Vec<Bytes>,
 }
 
+/// Default upper bound on decompressed subtree blob size (4 MiB) to guard
+/// against corrupted/malicious zstd decompression bombs.
+pub const MAX_SUBTREE_RAW_BYTES: usize = 4 * 1024 * 1024;
+
 impl SubtreeBlob {
     pub fn new(root_hash: B256, nodes: Vec<Bytes>) -> Self {
         Self { root_hash, nodes }
@@ -149,11 +153,39 @@ impl SubtreeBlob {
             .map_err(|e| format!("zstd encode subtree: {e}"))
     }
 
-    /// Decompress and decode, verifying the version byte and that the first node
-    /// (when non-empty) hashes to `root_hash`.
+    /// Decompress and decode with a bounded decompression limit (`MAX_SUBTREE_RAW_BYTES`),
+    /// verifying the version byte and that the first node hashes to `root_hash`.
+    /// Rejects empty node lists.
     pub fn decode_zstd(compressed: &[u8]) -> Result<Self, String> {
-        let raw = zstd::stream::decode_all(Cursor::new(compressed))
+        Self::decode_zstd_bounded(compressed, None, MAX_SUBTREE_RAW_BYTES)
+    }
+
+    /// Decompress and decode with an explicit `expected_root` hash check and
+    /// `max_raw_bytes` cap against decompression bombs.
+    pub fn decode_zstd_checked(
+        compressed: &[u8],
+        expected_root: B256,
+        max_raw_bytes: usize,
+    ) -> Result<Self, String> {
+        Self::decode_zstd_bounded(compressed, Some(expected_root), max_raw_bytes)
+    }
+
+    fn decode_zstd_bounded(
+        compressed: &[u8],
+        expected_root: Option<B256>,
+        max_raw_bytes: usize,
+    ) -> Result<Self, String> {
+        use std::io::Read as _;
+        let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
+            .map_err(|e| format!("zstd decoder init: {e}"))?;
+        let mut raw = Vec::new();
+        let mut limited = (&mut decoder).take((max_raw_bytes as u64).saturating_add(1));
+        limited
+            .read_to_end(&mut raw)
             .map_err(|e| format!("zstd decode subtree: {e}"))?;
+        if raw.len() > max_raw_bytes {
+            return Err(format!("subtree blob exceeds max raw size {max_raw_bytes} bytes"));
+        }
         if raw.len() < 33 {
             return Err(format!("subtree blob truncated ({} bytes)", raw.len()));
         }
@@ -161,15 +193,23 @@ impl SubtreeBlob {
             return Err(format!("unsupported subtree blob version {}", raw[0]));
         }
         let root_hash = B256::from_slice(&raw[1..33]);
-        let nodes: Vec<Bytes> = alloy_rlp::decode_exact(&raw[33..])
-            .map_err(|e| format!("subtree blob rlp: {e}"))?;
-        if let Some(first) = nodes.first() {
-            let actual = keccak256(first);
-            if actual != root_hash {
+        if let Some(exp) = expected_root {
+            if root_hash != exp {
                 return Err(format!(
-                    "subtree blob root mismatch: first node hashes to {actual}, header says {root_hash}"
+                    "subtree blob root_hash mismatch: got {root_hash:#x}, expected {exp:#x}"
                 ));
             }
+        }
+        let nodes: Vec<Bytes> = alloy_rlp::decode_exact(&raw[33..])
+            .map_err(|e| format!("subtree blob rlp: {e}"))?;
+        let Some(first) = nodes.first() else {
+            return Err("subtree blob has empty node list".into());
+        };
+        let actual = keccak256(first);
+        if actual != root_hash {
+            return Err(format!(
+                "subtree blob root mismatch: first node hashes to {actual}, header says {root_hash}"
+            ));
         }
         Ok(Self { root_hash, nodes })
     }

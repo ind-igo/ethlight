@@ -401,6 +401,10 @@ fn compute_requests_hash(reqs: &ExecutionRequestsJson) -> Result<B256, String> {
 /// carried a payload envelope, `Ok(None)` when the slot had no payload (404 /
 /// withheld), or `Err(...)` on transport failure.
 /// `fetch_parent_root(root)` returns the `parent_root` of that beacon block.
+///
+/// If an envelope claims `payload.block_hash == expected_el_hash` (or
+/// `beacon_block_root != root`) and fails verification, that error is returned
+/// immediately instead of being swallowed and masked as "not found".
 pub fn resolve_gloas_envelope_with(
     start_beacon_root: B256,
     expected_el_hash: B256,
@@ -411,8 +415,26 @@ pub fn resolve_gloas_envelope_with(
     let mut root = start_beacon_root;
     for step in 0..=max_walk {
         if let Some(bytes) = fetch_envelope(root)? {
-            if let Ok(verified) = verify_gloas_envelope(&bytes, expected_el_hash) {
-                return Ok(verified);
+            match verify_gloas_envelope(&bytes, expected_el_hash) {
+                Ok(verified) => {
+                    if verified.beacon_block_root != root {
+                        return Err(format!(
+                            "envelope beacon_block_root {:#x} != fetched root {root:#x}",
+                            verified.beacon_block_root
+                        ));
+                    }
+                    return Ok(verified);
+                }
+                Err(err) => {
+                    // Only keep walking if this envelope belongs to a *different*
+                    // execution block hash (e.g., an unrelated payload); if it
+                    // claims `expected_el_hash` and failed verification (e.g. a
+                    // tampered BAL or header reconstruction mismatch), surface
+                    // the error immediately.
+                    if claims_block_hash(&bytes, expected_el_hash) {
+                        return Err(err);
+                    }
+                }
             }
         }
         if step == max_walk {
@@ -423,6 +445,16 @@ pub fn resolve_gloas_envelope_with(
     Err(format!(
         "gloas envelope for el_hash {expected_el_hash:#x} not found within {max_walk} beacon ancestors of {start_beacon_root:#x}"
     ))
+}
+
+fn claims_block_hash(envelope_json: &[u8], expected: B256) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(envelope_json) else {
+        return false;
+    };
+    v["data"]["message"]["payload"]["block_hash"]
+        .as_str()
+        .and_then(|s| s.parse::<B256>().ok())
+        == Some(expected)
 }
 
 fn parse_bytes(s: &str, name: &str) -> Result<Vec<u8>, String> {

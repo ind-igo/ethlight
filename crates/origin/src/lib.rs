@@ -137,12 +137,12 @@ where
             if h == KECCAK256_EMPTY {
                 return Ok(Some(Vec::new()));
             }
-            let code = provider.latest().and_then(|s| s.bytecode_by_hash(&h)).map_err(|_| 500u16)?;
+            let code = provider.latest().and_then(|s| s.bytecode_by_hash(&h)).map_err(|_| 503u16)?;
             Ok(code.map(|c| c.original_bytes().to_vec()).filter(|c| keccak256(c) == h))
         }
         ["h", h] => {
             let h = hash(h)?;
-            let header = provider.header(h).map_err(|_| 500u16)?;
+            let header = provider.header(h).map_err(|_| 503u16)?;
             Ok(header.map(|x| alloy_rlp::encode(&x)).filter(|b| keccak256(b) == h))
         }
         _ => Err(400),
@@ -190,7 +190,7 @@ fn recent_state<P: StateProviderFactory>(provider: &P, block: B256) -> Result<Op
         return Ok(Some(s.clone()));
     }
     // Opening is cheap: the reverted trie is built lazily, on the first proof.
-    let Some(state) = state_at(provider, block, WINDOW).map_err(|_| 500u16)? else { return Ok(None) };
+    let Some(state) = state_at(provider, block, WINDOW).map_err(|_| 503u16)? else { return Ok(None) };
     let state = Arc::new(Mutex::new(state));
     if states.len() == MAX_STATES {
         states.remove(0);

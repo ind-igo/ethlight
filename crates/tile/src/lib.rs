@@ -130,7 +130,13 @@ pub fn build(src: &impl Source, at: Nibbles, root: B256, max: usize) -> Result<T
         let mut add = 0;
         for chunk in level.chunks(CHUNK) {
             let ns = src.nodes(chunk)?;
-            assert_eq!(ns.len(), chunk.len(), "a source answers every reference");
+            if ns.len() != chunk.len() {
+                return Err(BuildError::Backend(format!(
+                    "source returned {} nodes for {} references",
+                    ns.len(),
+                    chunk.len()
+                )));
+            }
             for ((p, h), n) in chunk.iter().zip(ns) {
                 let n = n.filter(|n| keccak256(n) == *h).ok_or(BuildError::Missing(*p, *h))?;
                 add += n.len();

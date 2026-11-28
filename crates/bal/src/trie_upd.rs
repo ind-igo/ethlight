@@ -132,9 +132,19 @@ pub fn parse_bal(raw_bal: &[u8]) -> Result<BlockAccessList, TrieError> {
 /// Coalesce a decoded BAL into final post-block writes per account by taking the
 /// entry with the **highest `block_access_index`** for each field and slot
 /// (handling system indices `0` and `n+1`, and skipping pure read-only accounts).
-pub fn coalesce_bal(bal: &[AccountChanges]) -> Vec<CoalescedAccount> {
+///
+/// Rejects duplicate account addresses or duplicate slot keys within an account
+/// (violating EIP-7928 uniqueness) so writes can never be silently dropped.
+pub fn coalesce_bal(bal: &[AccountChanges]) -> Result<Vec<CoalescedAccount>, TrieError> {
+    let mut seen_addrs = std::collections::HashSet::with_capacity(bal.len());
     let mut out = Vec::with_capacity(bal.len());
     for acc in bal {
+        if !seen_addrs.insert(acc.address) {
+            return Err(TrieError::Decode(format!(
+                "duplicate address {} in BAL",
+                acc.address
+            )));
+        }
         if !acc.has_changes() {
             continue;
         }
@@ -154,8 +164,15 @@ pub fn coalesce_bal(bal: &[AccountChanges]) -> Vec<CoalescedAccount> {
             .max_by_key(|c| c.block_access_index)
             .map(|c| (c.code_hash(), c.new_code().clone()));
 
+        let mut seen_slots = std::collections::HashSet::with_capacity(acc.storage_changes.len());
         let mut storage = Vec::with_capacity(acc.storage_changes.len());
         for sc in &acc.storage_changes {
+            if !seen_slots.insert(sc.slot) {
+                return Err(TrieError::Decode(format!(
+                    "duplicate slot {:#x} for account {} in BAL",
+                    sc.slot, acc.address
+                )));
+            }
             if let Some(last) = sc.changes.iter().max_by_key(|c| c.block_access_index) {
                 let hashed_slot = keccak256(B256::from(sc.slot));
                 storage.push((sc.slot, hashed_slot, last.new_value));
@@ -175,7 +192,7 @@ pub fn coalesce_bal(bal: &[AccountChanges]) -> Vec<CoalescedAccount> {
             storage,
         });
     }
-    out
+    Ok(out)
 }
 
 /// Read a single leaf value from a trie, hash-checking every hashed node along
@@ -239,7 +256,7 @@ pub fn apply_parsed_bal(
     old_state_root: B256,
     bal: &[AccountChanges],
 ) -> Result<BlockTransition, TrieError> {
-    let coalesced = coalesce_bal(bal);
+    let coalesced = coalesce_bal(bal)?;
     if coalesced.is_empty() {
         return Ok(BlockTransition { new_state_root: old_state_root, ..Default::default() });
     }
@@ -362,6 +379,14 @@ pub fn update_trie(
 ) -> Result<TrieDelta, TrieError> {
     if mutations.is_empty() {
         return Ok(TrieDelta { new_root: old_root, ..Default::default() });
+    }
+    // All keys in a fixed-length MPT must have the same non-zero nibble length
+    // (64 nibbles for Ethereum account/storage tries; short fixed lengths in tests).
+    let expected_len = mutations[0].0.len();
+    if expected_len == 0 || mutations.iter().any(|(k, _)| k.len() != expected_len) {
+        return Err(TrieError::Decode(format!(
+            "update_trie requires uniform non-zero key lengths (expected {expected_len})"
+        )));
     }
     // Deduplicate and sort mutations by full key path (last write wins).
     let mut map: BTreeMap<Nibbles, Option<Vec<u8>>> = BTreeMap::new();
@@ -585,12 +610,10 @@ impl<R: TrieNodeReader> UpdateCtx<'_, R> {
                 let updated_child: NodeOut = if matching.is_empty() {
                     NodeOut::Unchanged(ext.child.clone())
                 } else {
-                    let (child_node, child_old_hash) = self.load_rlp_node(&child_path, &ext.child)?;
+                    let (child_node, child_old_hash) = self.load_or_written(&child_path, &ext.child)?;
                     let res = self.update_existing(&child_path, child_node, child_old_hash, &matching)?;
                     if !matches!(res, NodeOut::Unchanged(_)) {
-                        if let Some(h) = child_old_hash {
-                            self.deleted.push((child_path, h));
-                        }
+                        self.unwrite_or_delete(&child_path, child_old_hash);
                     }
                     res
                 };
@@ -714,7 +737,7 @@ impl<R: TrieNodeReader> UpdateCtx<'_, R> {
                         None => self.build_fresh(&child_path, group),
                         Some(existing_ref) => {
                             let (child_node, child_old_hash) =
-                                self.load_rlp_node(&child_path, &existing_ref)?;
+                                self.load_or_written(&child_path, &existing_ref)?;
                             let res = self.update_existing(
                                 &child_path,
                                 child_node,
@@ -722,9 +745,7 @@ impl<R: TrieNodeReader> UpdateCtx<'_, R> {
                                 group,
                             )?;
                             if !matches!(res, NodeOut::Unchanged(_)) {
-                                if let Some(h) = child_old_hash {
-                                    self.deleted.push((child_path, h));
-                                }
+                                self.unwrite_or_delete(&child_path, child_old_hash);
                             }
                             res
                         }
@@ -1344,7 +1365,7 @@ mod tests {
 
         let bal = parse_bal(&verified.raw_bal).unwrap();
         assert!(!bal.is_empty(), "real Sepolia block 12,229,182 BAL should be non-empty");
-        let coalesced = coalesce_bal(&bal);
+        let coalesced = coalesce_bal(&bal).unwrap();
         assert!(!coalesced.is_empty());
 
         // Apply against an empty MemState to smoke-test full real-BAL MPT construction
@@ -1366,5 +1387,93 @@ mod tests {
             .unwrap();
             assert!(matches!(out, Outcome::Present(_)), "account {owner:#x} missing from trie");
         }
+    }
+
+    #[test]
+    fn regression_extension_split_with_deeper_diverging_key_in_same_batch() {
+        // Exact P0 reproducer from m1-reviewer:
+        // Initial trie has long extension `abcd` -> branch {1..., 2...}.
+        // Single batch inserts `1...` (diverges at depth 0) AND `ab7...` (diverges at depth 2)
+        // AND `abc9...` (diverges at depth 3) AND deletes `abcd1...`!
+        let mk = |hex_prefix: &str| {
+            let mut full = hex_prefix.to_owned();
+            while full.len() < 64 {
+                full.push('0');
+            }
+            let bytes = alloy_primitives::hex::decode(full).unwrap();
+            Nibbles::unpack(&bytes)
+        };
+        let k_init1 = mk("abcd1");
+        let k_init2 = mk("abcd2");
+        let mut trie = MemTrie::new();
+        let mut truth = BTreeMap::from([
+            (k_init1, vec![0x11; 40]),
+            (k_init2, vec![0x22; 40]),
+        ]);
+        trie.apply(truth.iter().map(|(k, v)| (*k, Some(v.clone()))).collect()).unwrap();
+
+        let k_div0 = mk("1");
+        let k_div2 = mk("ab7");
+        let k_div3 = mk("abc9");
+        truth.insert(k_div0, vec![0x33; 40]);
+        truth.insert(k_div2, vec![0x44; 40]);
+        truth.insert(k_div3, vec![0x55; 40]);
+        trie.apply(vec![
+            (k_div0, Some(vec![0x33; 40])),
+            (k_div2, Some(vec![0x44; 40])),
+            (k_div3, Some(vec![0x55; 40])),
+        ])
+        .unwrap();
+        let (exp_root, exp_nodes) = ref_root_and_nodes(&truth);
+        assert_eq!(trie.root, exp_root);
+        assert_eq!(trie.nodes, exp_nodes);
+
+        // Also test prefix-clustered differential fuzz (long shared prefixes: 2/4/6/8 nibbles).
+        let mut rng = Rng(0x7928_cafe_u64);
+        let prefixes = [
+            "aaaa", "aaaa", "aabb", "aabc", "abcd", "abcd", "abcdef", "abcdef", "0000", "0001",
+            "1111", "ffff",
+        ];
+        let mut key_pool = Vec::new();
+        for p in prefixes {
+            for suffix in 0..12u8 {
+                key_pool.push(mk(&format!("{p}{suffix:02x}")));
+            }
+        }
+        let mut trie2 = MemTrie::new();
+        let mut truth2 = BTreeMap::new();
+        for r in 0..400 {
+            let n_ops = (rng.next() % 14) as usize + 1;
+            let mut batch = Vec::with_capacity(n_ops);
+            for _ in 0..n_ops {
+                let k = key_pool[(rng.next() as usize) % key_pool.len()];
+                if rng.next() % 10 < 4 {
+                    truth2.remove(&k);
+                    batch.push((k, None));
+                } else {
+                    let v = vec![(rng.next() & 0xff) as u8; 1 + (rng.next() % 48) as usize];
+                    truth2.insert(k, v.clone());
+                    batch.push((k, Some(v)));
+                }
+            }
+            trie2.apply(batch).unwrap();
+            let (er, en) = ref_root_and_nodes(&truth2);
+            assert_eq!(trie2.root, er, "clustered fuzz root mismatch round {r}");
+            assert_eq!(trie2.nodes, en, "clustered fuzz node mismatch round {r}");
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_bal_addresses_and_mixed_key_lengths() {
+        let a = Address::repeat_byte(0x11);
+        let dup_bal = vec![AccountChanges::new(a), AccountChanges::new(a)];
+        assert!(coalesce_bal(&dup_bal).is_err());
+
+        let trie = MemTrie::new();
+        let mixed = vec![
+            (Nibbles::from_nibbles([1, 2]), Some(vec![1])),
+            (Nibbles::from_nibbles([1, 2, 3]), Some(vec![2])),
+        ];
+        assert!(matches!(update_trie(&trie, EMPTY_ROOT_HASH, mixed), Err(TrieError::Decode(_))));
     }
 }

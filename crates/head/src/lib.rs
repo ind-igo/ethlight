@@ -306,9 +306,10 @@ impl HeadState {
             &self.forks,
         )
         .map_err(|e| format!("update: {e}"))?;
-        apply_update::<Spec>(&mut self.store, &u);
-
-        let fin = extract_execution_ref(&self.store.finalized_header, &self.forks)?;
+        let mut next_store = self.store.clone();
+        apply_update::<Spec>(&mut next_store, &u);
+        let fin = extract_execution_ref(&next_store.finalized_header, &self.forks)?;
+        self.store = next_store;
         if fin.beacon_slot > self.finalized.beacon_slot {
             self.finalized = fin;
         }
@@ -460,8 +461,10 @@ impl HeadState {
 
         let attested_header = opt.attested_header();
         let exec = extract_execution_ref(&attested_header, &self.forks)?;
+        // Validate slot monotonicity BEFORE mutating Helios's store.
+        let adv = self.advance_optimistic(exec, participants, sig_slot)?;
         apply_optimistic_update::<Spec>(&mut self.store, &opt);
-        self.advance_optimistic(exec, participants, sig_slot)
+        Ok(adv)
     }
 
     fn advance_optimistic(
@@ -990,8 +993,9 @@ mod tests {
         let expected_el =
             fixed_bytes!("ab69c0558650b131d4739624f96ed4b7f60b5c71f3ee32e3e44404cf6a11f134");
 
-        // Chain: r3 (empty) -> r2 (tampered envelope) -> r1 (empty) -> r0 (real carrying envelope).
-        let r0 = B256::repeat_byte(0x10);
+        // Chain: r3 (empty) -> r2 (unrelated envelope) -> r1 (empty) -> r0 (real carrying envelope).
+        // r0 must match the envelope's `beacon_block_root`.
+        let r0 = fixed_bytes!("b6bbbc1e7e59918c1a2d8b6db57c286d5d40dc5eb645892ffb580ed3ec2a033d");
         let r1 = B256::repeat_byte(0x11);
         let r2 = B256::repeat_byte(0x12);
         let r3 = B256::repeat_byte(0x13);

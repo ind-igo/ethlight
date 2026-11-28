@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct OriginConfig {
     pub nvme: NvmeConfig,
     pub packs: PacksConfig,
@@ -35,10 +35,54 @@ impl OriginConfig {
         cfg.nvme.cold_stor_lru_gib = 2.0;
         cfg
     }
+
+    /// Validate all runtime knobs, catching invalid thresholds before startup.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.nvme.pin_budget_gib.is_finite() || self.nvme.pin_budget_gib < 0.0 {
+            return Err("nvme.pin_budget_gib must be finite and >= 0".into());
+        }
+        if !self.nvme.acct_lru_gib.is_finite() || self.nvme.acct_lru_gib < 0.0 {
+            return Err("nvme.acct_lru_gib must be finite and >= 0".into());
+        }
+        if !self.nvme.cold_stor_lru_gib.is_finite() || self.nvme.cold_stor_lru_gib < 0.0 {
+            return Err("nvme.cold_stor_lru_gib must be finite and >= 0".into());
+        }
+        if self.nvme.pin_ewma_half_life_blocks == 0 {
+            return Err("nvme.pin_ewma_half_life_blocks must be > 0".into());
+        }
+        if !self.nvme.pin_hysteresis.is_finite() || self.nvme.pin_hysteresis < 1.0 {
+            return Err("nvme.pin_hysteresis must be finite and >= 1.0".into());
+        }
+        if self.nvme.pin_max_concurrent_jobs == 0 {
+            return Err("nvme.pin_max_concurrent_jobs must be > 0".into());
+        }
+        if self.packs.epoch_flush_blocks == 0 {
+            return Err("packs.epoch_flush_blocks must be > 0".into());
+        }
+        if self.packs.checkpoint_every_epochs == 0 {
+            return Err("packs.checkpoint_every_epochs must be > 0".into());
+        }
+        if !self.packs.gc_live_ratio.is_finite()
+            || self.packs.gc_live_ratio <= 0.0
+            || self.packs.gc_live_ratio >= 1.0
+        {
+            return Err("packs.gc_live_ratio must be in (0, 1)".into());
+        }
+        if self.s3.max_in_flight == 0 {
+            return Err("s3.max_in_flight must be > 0".into());
+        }
+        if self.state.retention_blocks < self.packs.epoch_flush_blocks {
+            return Err("state.retention_blocks must be >= packs.epoch_flush_blocks".into());
+        }
+        if self.state.unfinalized_spill_blocks == 0 {
+            return Err("state.unfinalized_spill_blocks must be > 0".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct NvmeConfig {
     /// Local NVMe budget for Pareto-pinned hot contracts (GiB). `0.0` disables pinning.
     pub pin_budget_gib: f64,
@@ -71,7 +115,7 @@ impl Default for NvmeConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PacksConfig {
     /// Finalized blocks coalesced per immutable S3 epoch pack.
     pub epoch_flush_blocks: u64,
@@ -101,7 +145,7 @@ impl Default for PacksConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct S3Config {
     /// Max concurrent S3 range GETs during BAL prefetch and tile fills.
     pub max_in_flight: usize,
@@ -116,7 +160,7 @@ impl Default for S3Config {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct StateConfig {
     /// Recent finalized/intermediate node retention window in RAM (blocks).
     pub retention_blocks: u64,
