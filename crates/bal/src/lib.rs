@@ -1,11 +1,14 @@
 //! `ethlight-bal`: execution-free EIP-7928 BAL origin and storage engine
 //! (`docs/origin-spec.md`).
 
+pub mod bootstrap;
 pub mod codec;
 pub mod config;
 pub mod http;
+pub mod ingest;
 pub mod nvme;
 pub mod packs;
+pub mod s3;
 pub mod state;
 pub mod store;
 pub mod tiered;

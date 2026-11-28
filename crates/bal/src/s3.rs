@@ -1,0 +1,1725 @@
+//! AWS SigV4 S3-compatible HTTP [`ObjectStore`] client (`docs/origin-spec.md` §5.1).
+//!
+//! Zero-SDK implementation built directly on `ureq` + `hmac` + `sha2`, targeting
+//! Cloudflare R2, Hetzner Object Storage, Google Cloud Storage (S3 interop),
+//! MinIO, and Amazon S3.
+
+use crate::store::{ObjectBytes, ObjectStore, StoreError};
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+use tracing::{debug, warn};
+use url::Url;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// SHA-256 hex digest of an empty byte slice (`""`).
+pub const EMPTY_PAYLOAD_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// AWS service identifier for S3-compatible endpoints.
+pub const S3_SERVICE: &str = "s3";
+
+/// Maximum body size accepted by `get_object` (4 GiB, matching `PackPtr` 32-bit offsets).
+const MAX_OBJECT_BODY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Maximum error response body bytes read for diagnostic messages.
+const MAX_ERROR_SNIPPET_BYTES: u64 = 512;
+
+/// Default base backoff delay for transient retry attempts.
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
+
+/// Maximum per-attempt backoff delay.
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+/// Default per-request HTTP timeout in seconds.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+
+/// Default retry count for transient `429`/`5xx`/transport failures.
+pub const DEFAULT_MAX_RETRIES: usize = 3;
+
+/// Configuration for [`S3ObjectStore`].
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct S3ClientConfig {
+    /// S3 endpoint URL (e.g., `https://<account>.r2.cloudflarestorage.com`,
+    /// `https://nbg1.your-objectstorage.com`, `https://storage.googleapis.com`,
+    /// `http://127.0.0.1:9000`).
+    pub endpoint: String,
+    /// Target bucket name.
+    pub bucket: String,
+    /// SigV4 region (e.g., `"auto"` for R2, `"us-east-1"`, `"eu-central"`).
+    pub region: String,
+    /// AWS/S3 access key ID.
+    pub access_key_id: String,
+    /// AWS/S3 secret access key (redacted in `Debug`).
+    pub secret_access_key: String,
+    /// Optional STS / temporary session token (`x-amz-security-token`, redacted in `Debug`).
+    pub session_token: Option<String>,
+    /// Optional key namespace prefix; leading/trailing `/` are normalized automatically.
+    pub prefix: String,
+    /// Use path-style URLs (`endpoint/bucket/key`, default `true` — works with R2,
+    /// Hetzner, GCS S3-interop, MinIO). Set `false` for virtual-hosted-style
+    /// (`bucket.endpoint/key`).
+    pub path_style: bool,
+    /// HTTP request timeout in seconds (default `30`).
+    pub timeout_secs: u64,
+    /// Maximum retries on transient `429`/`5xx`/transport failures (default `3`).
+    pub max_retries: usize,
+}
+
+impl Default for S3ClientConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            bucket: String::new(),
+            region: "us-east-1".to_owned(),
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+            session_token: None,
+            prefix: String::new(),
+            path_style: true,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            max_retries: DEFAULT_MAX_RETRIES,
+        }
+    }
+}
+
+impl fmt::Debug for S3ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3ClientConfig")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field("session_token", &self.session_token.as_ref().map(|_| "<redacted>"))
+            .field("prefix", &self.prefix)
+            .field("path_style", &self.path_style)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
+}
+
+impl S3ClientConfig {
+    /// Construct a new [`S3ClientConfig`] with production defaults (`path_style = true`,
+    /// `timeout_secs = 30`, `max_retries = 3`).
+    pub fn new(
+        endpoint: impl Into<String>,
+        bucket: impl Into<String>,
+        region: impl Into<String>,
+        access_key_id: impl Into<String>,
+        secret_access_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            bucket: bucket.into(),
+            region: region.into(),
+            access_key_id: access_key_id.into(),
+            secret_access_key: secret_access_key.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_session_token(mut self, token: impl Into<String>) -> Self {
+        self.session_token = Some(token.into());
+        self
+    }
+
+    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.prefix = prefix.into();
+        self
+    }
+
+    pub fn with_path_style(mut self, path_style: bool) -> Self {
+        self.path_style = path_style;
+        self
+    }
+
+    pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.timeout_secs = timeout_secs;
+        self
+    }
+
+    pub fn with_max_retries(mut self, max_retries: usize) -> Self {
+        self.max_retries = max_retries;
+        self
+    }
+
+    /// Load S3 client configuration from environment variables.
+    ///
+    /// Recognized variables (in priority order):
+    /// - Endpoint: `ETHLIGHT_S3_ENDPOINT`, `S3_ENDPOINT`, `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`
+    /// - Bucket: `ETHLIGHT_S3_BUCKET`, `S3_BUCKET`
+    /// - Region: `ETHLIGHT_S3_REGION`, `S3_REGION`, `AWS_REGION`, `AWS_DEFAULT_REGION` (default `"us-east-1"`)
+    /// - Access key: `ETHLIGHT_S3_ACCESS_KEY_ID`, `S3_ACCESS_KEY_ID`, `AWS_ACCESS_KEY_ID`
+    /// - Secret key: `ETHLIGHT_S3_SECRET_ACCESS_KEY`, `S3_SECRET_ACCESS_KEY`, `AWS_SECRET_ACCESS_KEY`
+    /// - Session token (optional): `ETHLIGHT_S3_SESSION_TOKEN`, `S3_SESSION_TOKEN`, `AWS_SESSION_TOKEN`
+    /// - Prefix (optional): `ETHLIGHT_S3_PREFIX`, `S3_PREFIX`
+    /// - Path style (optional bool): `ETHLIGHT_S3_PATH_STYLE`, `S3_PATH_STYLE` (default `true`)
+    /// - Timeout secs (optional u64): `ETHLIGHT_S3_TIMEOUT_SECS`, `S3_TIMEOUT_SECS` (default `30`)
+    /// - Max retries (optional usize): `ETHLIGHT_S3_MAX_RETRIES`, `S3_MAX_RETRIES` (default `3`)
+    pub fn from_env() -> Result<Self, StoreError> {
+        Self::from_env_with(|k| std::env::var(k).ok())
+    }
+
+    /// Testable variant of [`Self::from_env`] accepting a custom lookup function.
+    pub fn from_env_with<F>(get: F) -> Result<Self, StoreError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let first_non_empty = |keys: &[&str]| -> Option<String> {
+            keys.iter()
+                .find_map(|k| get(k).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+        };
+
+        let endpoint = first_non_empty(&[
+            "ETHLIGHT_S3_ENDPOINT",
+            "S3_ENDPOINT",
+            "AWS_ENDPOINT_URL_S3",
+            "AWS_ENDPOINT_URL",
+        ])
+        .ok_or_else(|| StoreError::Backend("missing S3 endpoint env var (ETHLIGHT_S3_ENDPOINT / S3_ENDPOINT)".into()))?;
+
+        let bucket = first_non_empty(&["ETHLIGHT_S3_BUCKET", "S3_BUCKET"])
+            .ok_or_else(|| StoreError::Backend("missing S3 bucket env var (ETHLIGHT_S3_BUCKET / S3_BUCKET)".into()))?;
+
+        let region = first_non_empty(&[
+            "ETHLIGHT_S3_REGION",
+            "S3_REGION",
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+        ])
+        .unwrap_or_else(|| "us-east-1".to_owned());
+
+        let access_key_id = first_non_empty(&[
+            "ETHLIGHT_S3_ACCESS_KEY_ID",
+            "S3_ACCESS_KEY_ID",
+            "AWS_ACCESS_KEY_ID",
+        ])
+        .ok_or_else(|| {
+            StoreError::Backend("missing S3 access key env var (ETHLIGHT_S3_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID)".into())
+        })?;
+
+        let secret_access_key = first_non_empty(&[
+            "ETHLIGHT_S3_SECRET_ACCESS_KEY",
+            "S3_SECRET_ACCESS_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+        ])
+        .ok_or_else(|| {
+            StoreError::Backend(
+                "missing S3 secret key env var (ETHLIGHT_S3_SECRET_ACCESS_KEY / AWS_SECRET_ACCESS_KEY)".into(),
+            )
+        })?;
+
+        let session_token = first_non_empty(&[
+            "ETHLIGHT_S3_SESSION_TOKEN",
+            "S3_SESSION_TOKEN",
+            "AWS_SESSION_TOKEN",
+        ]);
+
+        let prefix = first_non_empty(&["ETHLIGHT_S3_PREFIX", "S3_PREFIX"]).unwrap_or_default();
+
+        let path_style = match first_non_empty(&["ETHLIGHT_S3_PATH_STYLE", "S3_PATH_STYLE"]) {
+            Some(v) => parse_env_bool(&v)?,
+            None => true,
+        };
+
+        let timeout_secs = match first_non_empty(&["ETHLIGHT_S3_TIMEOUT_SECS", "S3_TIMEOUT_SECS"]) {
+            Some(v) => v.parse::<u64>().map_err(|e| {
+                StoreError::Backend(format!("invalid S3 timeout_secs '{v}': {e}"))
+            })?,
+            None => DEFAULT_TIMEOUT_SECS,
+        };
+
+        let max_retries = match first_non_empty(&["ETHLIGHT_S3_MAX_RETRIES", "S3_MAX_RETRIES"]) {
+            Some(v) => v.parse::<usize>().map_err(|e| {
+                StoreError::Backend(format!("invalid S3 max_retries '{v}': {e}"))
+            })?,
+            None => DEFAULT_MAX_RETRIES,
+        };
+
+        let cfg = Self {
+            endpoint,
+            bucket,
+            region,
+            access_key_id,
+            secret_access_key,
+            session_token,
+            prefix,
+            path_style,
+            timeout_secs,
+            max_retries,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate configuration parameters before opening an HTTP client.
+    pub fn validate(&self) -> Result<(), StoreError> {
+        let parsed = Url::parse(&self.endpoint)
+            .map_err(|e| StoreError::Backend(format!("invalid S3 endpoint '{}': {e}", self.endpoint)))?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            other => {
+                return Err(StoreError::Backend(format!(
+                    "unsupported S3 endpoint scheme '{other}' (expected http or https)"
+                )));
+            }
+        }
+        if parsed.host_str().is_none() {
+            return Err(StoreError::Backend(format!(
+                "S3 endpoint '{}' is missing a host",
+                self.endpoint
+            )));
+        }
+        if self.bucket.is_empty() || self.bucket.contains('/') {
+            return Err(StoreError::Backend(format!(
+                "invalid S3 bucket name '{}'",
+                self.bucket
+            )));
+        }
+        if self.region.is_empty() {
+            return Err(StoreError::Backend("S3 region must not be empty".into()));
+        }
+        if self.access_key_id.is_empty() {
+            return Err(StoreError::Backend("S3 access_key_id must not be empty".into()));
+        }
+        if self.secret_access_key.is_empty() {
+            return Err(StoreError::Backend("S3 secret_access_key must not be empty".into()));
+        }
+        if self.timeout_secs == 0 {
+            return Err(StoreError::Backend("S3 timeout_secs must be > 0".into()));
+        }
+        Ok(())
+    }
+}
+
+fn parse_env_bool(raw: &str) -> Result<bool, StoreError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(StoreError::Backend(format!("invalid boolean env value '{raw}'"))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AWS Signature Version 4 (pure, deterministic, testable)
+// ---------------------------------------------------------------------------
+
+/// Compute lowercase hex SHA-256 of `data`.
+pub fn sha256_hex(data: &[u8]) -> String {
+    if data.is_empty() {
+        return EMPTY_PAYLOAD_SHA256.to_owned();
+    }
+    hex::encode(Sha256::digest(data))
+}
+
+/// AWS SigV4 RFC 3986 percent-encoding.
+///
+/// Leaves unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) intact.
+/// When `encode_slash` is `false`, `'/'` is also preserved (for canonical URI paths).
+/// All other bytes are encoded as uppercase `%XX`.
+pub fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~')
+            || (!encode_slash && b == b'/');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Encode a canonical URI path (leading `'/'` enforced, `'/'` preserved).
+pub fn encode_canonical_uri(path: &str) -> String {
+    if path.is_empty() {
+        return "/".to_owned();
+    }
+    let encoded = aws_uri_encode(path, false);
+    if encoded.starts_with('/') {
+        encoded
+    } else {
+        format!("/{encoded}")
+    }
+}
+
+/// Encode and lexicographically sort query parameters per AWS SigV4.
+pub fn encode_canonical_query(query: &[(&str, &str)]) -> String {
+    if query.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(String, String)> = query
+        .iter()
+        .map(|(k, v)| (aws_uri_encode(k, true), aws_uri_encode(v, true)))
+        .collect();
+    pairs.sort();
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Trim leading/trailing whitespace and collapse internal runs of whitespace to a single space.
+fn normalize_header_value(val: &str) -> String {
+    val.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac =
+        HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any length");
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
+/// Output of [`sign_request`], containing both the outgoing HTTP headers and
+/// intermediate canonical artifacts for deterministic verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedRequest {
+    pub canonical_uri: String,
+    pub canonical_query: String,
+    pub canonical_request: String,
+    pub string_to_sign: String,
+    pub signed_headers: String,
+    pub signature: String,
+    pub authorization: String,
+    pub amz_date: String,
+    pub payload_sha256: String,
+    /// Headers to attach to the outgoing HTTP request (excludes `host`, which HTTP
+    /// clients derive from the request URL; includes `authorization`, `x-amz-date`,
+    /// `x-amz-content-sha256`, and all caller-supplied extra headers).
+    pub headers: Vec<(String, String)>,
+}
+
+/// Pure, deterministic AWS Signature Version 4 request signer.
+///
+/// - `method`: HTTP method (e.g., `"GET"`, `"PUT"`, `"HEAD"`, `"DELETE"`).
+/// - `path`: Unencoded absolute path (e.g., `"/bucket/packs/00000001.pack"` or `"/test$file.text"`).
+/// - `query`: Unencoded query key/value pairs.
+/// - `host`: Canonical `Host` header value (including `:port` if non-default).
+/// - `headers`: Additional headers to sign (e.g., `range`, `if-match`, `if-none-match`,
+///   `x-amz-security-token`). Automatically adds `host`, `x-amz-date`, and `x-amz-content-sha256`.
+/// - `payload_sha256`: Lowercase hex SHA-256 of the request body (`EMPTY_PAYLOAD_SHA256` if empty).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_request(
+    method: &str,
+    path: &str,
+    query: &[(&str, &str)],
+    host: &str,
+    headers: &[(&str, &str)],
+    payload_sha256: &str,
+    timestamp: DateTime<Utc>,
+    region: &str,
+    service: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+) -> SignedRequest {
+    let method_upper = method.to_ascii_uppercase();
+    let canonical_uri = encode_canonical_uri(path);
+    let canonical_query = encode_canonical_query(query);
+    let amz_date = timestamp.format("%Y%m%dT%H%M%SZ").to_string();
+    let date_stamp = timestamp.format("%Y%m%d").to_string();
+
+    let mut header_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in headers {
+        let name = k.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        header_map
+            .entry(name)
+            .or_default()
+            .push(normalize_header_value(v));
+    }
+
+    // Ensure required SigV4 headers are single-valued and authoritative.
+    header_map.insert("host".to_owned(), vec![normalize_header_value(host)]);
+    header_map.insert("x-amz-date".to_owned(), vec![amz_date.clone()]);
+    header_map.insert(
+        "x-amz-content-sha256".to_owned(),
+        vec![payload_sha256.to_owned()],
+    );
+
+    let mut canonical_headers = String::new();
+    let mut signed_header_names = Vec::with_capacity(header_map.len());
+    for (name, values) in &header_map {
+        canonical_headers.push_str(name);
+        canonical_headers.push(':');
+        canonical_headers.push_str(&values.join(","));
+        canonical_headers.push('\n');
+        signed_header_names.push(name.as_str());
+    }
+    let signed_headers = signed_header_names.join(";");
+
+    let canonical_request = format!(
+        "{method_upper}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha256}"
+    );
+
+    let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let canonical_request_hash = sha256_hex(canonical_request.as_bytes());
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_hash}"
+    );
+
+    let k_secret = format!("AWS4{secret_access_key}");
+    let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key_id}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+
+    let mut out_headers = Vec::with_capacity(header_map.len());
+    for (name, values) in header_map {
+        if name == "host" {
+            continue;
+        }
+        out_headers.push((name, values.join(",")));
+    }
+    out_headers.push(("authorization".to_owned(), authorization.clone()));
+
+    SignedRequest {
+        canonical_uri,
+        canonical_query,
+        canonical_request,
+        string_to_sign,
+        signed_headers,
+        signature,
+        authorization,
+        amz_date,
+        payload_sha256: payload_sha256.to_owned(),
+        headers: out_headers,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key prefix normalization, URL construction, and Range header helpers
+// ---------------------------------------------------------------------------
+
+/// Normalize an optional namespace prefix by trimming all leading and trailing `/`.
+pub fn normalize_prefix(prefix: &str) -> String {
+    prefix.trim_matches('/').to_owned()
+}
+
+/// Join a namespace prefix (normalized automatically) with an object key, returning an
+/// error if the resulting object key is empty.
+pub fn resolve_object_key(prefix: &str, key: &str) -> Result<String, StoreError> {
+    let norm_prefix = prefix.trim_matches('/');
+    let trimmed_key = key.trim_start_matches('/');
+    if trimmed_key.is_empty() {
+        return Err(StoreError::Backend("object key must not be empty".into()));
+    }
+    if norm_prefix.is_empty() {
+        Ok(trimmed_key.to_owned())
+    } else {
+        Ok(format!("{norm_prefix}/{trimmed_key}"))
+    }
+}
+
+/// Resolved request target for an S3 object operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTarget {
+    /// Raw (unencoded) path passed into [`sign_request`].
+    pub raw_path: String,
+    /// Canonical percent-encoded path (matches `SignedRequest::canonical_uri`).
+    pub canonical_uri: String,
+    /// Canonical `Host` header value (includes `:port` only if non-default for scheme).
+    pub host: String,
+    /// Full HTTP/HTTPS request URL ready for `ureq`.
+    pub url: String,
+}
+
+/// Construct the S3 request URL, `Host` header, and raw/canonical path for `key`.
+pub fn build_target(
+    endpoint: &Url,
+    bucket: &str,
+    normalized_prefix: &str,
+    path_style: bool,
+    key: &str,
+) -> Result<ResolvedTarget, StoreError> {
+    let full_key = resolve_object_key(normalized_prefix, key)?;
+    let scheme = endpoint.scheme();
+    let raw_host = endpoint
+        .host_str()
+        .ok_or_else(|| StoreError::Backend("S3 endpoint is missing a host".into()))?;
+    let base_path = endpoint.path().trim_end_matches('/');
+
+    let (host_name, raw_path) = if path_style {
+        (raw_host.to_owned(), format!("{base_path}/{bucket}/{full_key}"))
+    } else {
+        (format!("{bucket}.{raw_host}"), format!("{base_path}/{full_key}"))
+    };
+
+    // `Url::port()` returns `None` when the port is the scheme default (80/443),
+    // and `Some(p)` only for non-default ports — matching SigV4 `Host` rules.
+    let host = match endpoint.port() {
+        Some(port) => format!("{host_name}:{port}"),
+        None => host_name,
+    };
+
+    let canonical_uri = encode_canonical_uri(&raw_path);
+    let url = format!("{scheme}://{host}{canonical_uri}");
+
+    Ok(ResolvedTarget {
+        raw_path,
+        canonical_uri,
+        host,
+        url,
+    })
+}
+
+/// Format an inclusive HTTP `Range: bytes=start-end` header for `offset..offset + len`,
+/// rejecting `len == 0` or `u64` / `usize` overflow.
+pub fn format_range_header(offset: u64, len: u64) -> Result<String, StoreError> {
+    if len == 0 {
+        return Err(StoreError::Backend("range length must be > 0".into()));
+    }
+    let _ = usize::try_from(len).map_err(|_| {
+        StoreError::Backend(format!("range length {len} exceeds platform usize"))
+    })?;
+    let end = offset.checked_add(len - 1).ok_or_else(|| {
+        StoreError::Backend(format!(
+            "byte range overflow: offset={offset}, len={len}"
+        ))
+    })?;
+    Ok(format!("bytes={offset}-{end}"))
+}
+
+// ---------------------------------------------------------------------------
+// HTTP status / retry classification
+// ---------------------------------------------------------------------------
+
+/// High-level operation type for HTTP status code mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum S3Op {
+    Get,
+    GetRange,
+    Put,
+    PutConditional,
+    Delete,
+    Head,
+}
+
+/// Decision produced by inspecting an HTTP status code for an [`S3Op`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusDisposition {
+    /// Request succeeded.
+    Ok,
+    /// Transient HTTP failure (`429`, `408`, `5xx`); retry if attempts remain.
+    Retryable(String),
+    /// Terminal non-retryable error.
+    Fatal(StoreError),
+}
+
+/// Returns `true` for HTTP status codes that warrant bounded exponential retry.
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 429 || status == 408 || (500..=599).contains(&status)
+}
+
+/// Map an HTTP status code for a given [`S3Op`] into a [`StatusDisposition`].
+pub fn classify_http_status(
+    op: S3Op,
+    key: &str,
+    status: u16,
+    snippet: &str,
+) -> StatusDisposition {
+    let detail = if snippet.is_empty() {
+        format!("HTTP {status} for {key}")
+    } else {
+        format!("HTTP {status} for {key}: {snippet}")
+    };
+
+    match op {
+        S3Op::Get => match status {
+            200 => StatusDisposition::Ok,
+            404 => StatusDisposition::Fatal(StoreError::NotFound(key.to_owned())),
+            s if is_retryable_status(s) => StatusDisposition::Retryable(detail),
+            _ => StatusDisposition::Fatal(StoreError::Backend(detail)),
+        },
+        S3Op::GetRange => match status {
+            206 => StatusDisposition::Ok,
+            200 => StatusDisposition::Fatal(StoreError::Backend(format!(
+                "server returned 200 OK instead of 206 Partial Content for range GET on {key}"
+            ))),
+            404 => StatusDisposition::Fatal(StoreError::NotFound(key.to_owned())),
+            416 => StatusDisposition::Fatal(StoreError::Backend(format!(
+                "range not satisfiable (HTTP 416) for {key}"
+            ))),
+            s if is_retryable_status(s) => StatusDisposition::Retryable(detail),
+            _ => StatusDisposition::Fatal(StoreError::Backend(detail)),
+        },
+        S3Op::Put => match status {
+            200 | 201 | 204 => StatusDisposition::Ok,
+            s if is_retryable_status(s) => StatusDisposition::Retryable(detail),
+            _ => StatusDisposition::Fatal(StoreError::Backend(detail)),
+        },
+        S3Op::PutConditional => match status {
+            200 | 201 | 204 => StatusDisposition::Ok,
+            // Never retry or swallow CAS fencing rejections!
+            412 | 409 => StatusDisposition::Fatal(StoreError::PreconditionFailed(detail)),
+            s if is_retryable_status(s) => StatusDisposition::Retryable(detail),
+            _ => StatusDisposition::Fatal(StoreError::Backend(detail)),
+        },
+        S3Op::Delete => match status {
+            200 | 204 | 404 => StatusDisposition::Ok,
+            s if is_retryable_status(s) => StatusDisposition::Retryable(detail),
+            _ => StatusDisposition::Fatal(StoreError::Backend(detail)),
+        },
+        S3Op::Head => match status {
+            200 => StatusDisposition::Ok,
+            404 => StatusDisposition::Fatal(StoreError::NotFound(key.to_owned())),
+            s if is_retryable_status(s) => StatusDisposition::Retryable(detail),
+            _ => StatusDisposition::Fatal(StoreError::Backend(detail)),
+        },
+    }
+}
+
+fn is_retryable_transport_error(err: &ureq::Error) -> bool {
+    matches!(
+        err,
+        ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::HostNotFound
+            | ureq::Error::Protocol(_)
+    )
+}
+
+fn compute_backoff(base: Duration, attempt: usize, retry_after_secs: Option<u64>) -> Duration {
+    if let Some(secs) = retry_after_secs {
+        return Duration::from_secs(secs).min(MAX_RETRY_BACKOFF);
+    }
+    let mult = 1u32.checked_shl(attempt.min(10) as u32).unwrap_or(1024);
+    base.saturating_mul(mult).min(MAX_RETRY_BACKOFF)
+}
+
+fn header_str(resp: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_owned())
+}
+
+fn read_error_snippet(resp: &mut ureq::http::Response<ureq::Body>) -> String {
+    match resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_ERROR_SNIPPET_BYTES)
+        .read_to_vec()
+    {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_owned(),
+        Err(_) => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// S3ObjectStore
+// ---------------------------------------------------------------------------
+
+/// Production zero-SDK AWS SigV4 HTTP [`ObjectStore`] implementation.
+pub struct S3ObjectStore {
+    config: S3ClientConfig,
+    endpoint: Url,
+    normalized_prefix: String,
+    agent: ureq::Agent,
+    retry_base_delay: Duration,
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<S3ObjectStore>();
+};
+
+impl fmt::Debug for S3ObjectStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3ObjectStore")
+            .field("config", &self.config)
+            .field("normalized_prefix", &self.normalized_prefix)
+            .finish()
+    }
+}
+
+impl S3ObjectStore {
+    /// Build a new [`S3ObjectStore`] from a validated [`S3ClientConfig`].
+    pub fn new(config: S3ClientConfig) -> Result<Self, StoreError> {
+        config.validate()?;
+        let endpoint = Url::parse(&config.endpoint)
+            .map_err(|e| StoreError::Backend(format!("invalid S3 endpoint: {e}")))?;
+        let normalized_prefix = normalize_prefix(&config.prefix);
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .accept_encoding(ureq::config::AutoHeaderValue::None)
+            .timeout_global(Some(Duration::from_secs(config.timeout_secs)))
+            .build()
+            .into();
+
+        Ok(Self {
+            config,
+            endpoint,
+            normalized_prefix,
+            agent,
+            retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+        })
+    }
+
+    /// Construct directly from environment variables (see [`S3ClientConfig::from_env`]).
+    pub fn from_env() -> Result<Self, StoreError> {
+        Self::new(S3ClientConfig::from_env()?)
+    }
+
+    #[cfg(test)]
+    fn with_agent(config: S3ClientConfig, agent: ureq::Agent) -> Result<Self, StoreError> {
+        config.validate()?;
+        let endpoint = Url::parse(&config.endpoint)
+            .map_err(|e| StoreError::Backend(format!("invalid S3 endpoint: {e}")))?;
+        let normalized_prefix = normalize_prefix(&config.prefix);
+        Ok(Self {
+            config,
+            endpoint,
+            normalized_prefix,
+            agent,
+            retry_base_delay: Duration::ZERO,
+        })
+    }
+
+    /// Override the base retry backoff duration (useful for fast tests or custom tuning).
+    pub fn with_retry_base_delay(mut self, delay: Duration) -> Self {
+        self.retry_base_delay = delay;
+        self
+    }
+
+    /// Borrow the underlying [`S3ClientConfig`].
+    pub fn config(&self) -> &S3ClientConfig {
+        &self.config
+    }
+
+    /// Resolve the HTTP target URL, `Host`, and paths for `key`.
+    pub fn resolve_target(&self, key: &str) -> Result<ResolvedTarget, StoreError> {
+        build_target(
+            &self.endpoint,
+            &self.config.bucket,
+            &self.normalized_prefix,
+            self.config.path_style,
+            key,
+        )
+    }
+
+    fn sign_for_target(
+        &self,
+        method: &str,
+        target: &ResolvedTarget,
+        extra_headers: &[(&str, &str)],
+        payload_sha256: &str,
+    ) -> SignedRequest {
+        let mut all_headers: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + 1);
+        all_headers.extend_from_slice(extra_headers);
+        if let Some(ref token) = self.config.session_token {
+            all_headers.push(("x-amz-security-token", token.as_str()));
+        }
+        sign_request(
+            method,
+            &target.raw_path,
+            &[],
+            &target.host,
+            &all_headers,
+            payload_sha256,
+            Utc::now(),
+            &self.config.region,
+            S3_SERVICE,
+            &self.config.access_key_id,
+            &self.config.secret_access_key,
+        )
+    }
+
+    fn execute_with_retry<T, F>(
+        &self,
+        op: S3Op,
+        key: &str,
+        mut attempt_fn: F,
+    ) -> Result<T, StoreError>
+    where
+        F: FnMut() -> Result<T, AttemptError>,
+    {
+        let max_attempts = self.config.max_retries.saturating_add(1);
+        for attempt in 0..max_attempts {
+            match attempt_fn() {
+                Ok(v) => return Ok(v),
+                Err(AttemptError::Fatal(e)) => return Err(e),
+                Err(AttemptError::Retryable {
+                    message,
+                    retry_after_secs,
+                }) => {
+                    if attempt + 1 >= max_attempts {
+                        warn!(?op, key, attempts = max_attempts, error = %message, "S3 request exhausted retries");
+                        return Err(StoreError::Backend(format!(
+                            "S3 {op:?} failed after {max_attempts} attempt(s): {message}"
+                        )));
+                    }
+                    let delay = compute_backoff(self.retry_base_delay, attempt, retry_after_secs);
+                    debug!(
+                        ?op,
+                        key,
+                        attempt = attempt + 1,
+                        delay_ms = delay.as_millis() as u64,
+                        error = %message,
+                        "retrying transient S3 error"
+                    );
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                }
+            }
+        }
+        unreachable!("max_attempts is always >= 1")
+    }
+
+    fn send_without_body(
+        &self,
+        method: &str,
+        target: &ResolvedTarget,
+        signed: &SignedRequest,
+    ) -> Result<ureq::http::Response<ureq::Body>, AttemptError> {
+        let mut req = match method {
+            "GET" => self.agent.get(&target.url),
+            "HEAD" => self.agent.head(&target.url),
+            "DELETE" => self.agent.delete(&target.url),
+            other => {
+                return Err(AttemptError::Fatal(StoreError::Backend(format!(
+                    "unsupported bodyless HTTP method {other}"
+                ))));
+            }
+        };
+        for (k, v) in &signed.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req.call().map_err(map_ureq_error)
+    }
+
+    fn send_put(
+        &self,
+        target: &ResolvedTarget,
+        signed: &SignedRequest,
+        body: &[u8],
+    ) -> Result<ureq::http::Response<ureq::Body>, AttemptError> {
+        let mut req = self.agent.put(&target.url);
+        for (k, v) in &signed.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req.send(body).map_err(map_ureq_error)
+    }
+}
+
+enum AttemptError {
+    Retryable {
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
+    Fatal(StoreError),
+}
+
+fn map_ureq_error(err: ureq::Error) -> AttemptError {
+    if is_retryable_transport_error(&err) {
+        AttemptError::Retryable {
+            message: err.to_string(),
+            retry_after_secs: None,
+        }
+    } else {
+        AttemptError::Fatal(StoreError::Backend(err.to_string()))
+    }
+}
+
+fn check_status(
+    op: S3Op,
+    key: &str,
+    resp: &mut ureq::http::Response<ureq::Body>,
+) -> Result<(), AttemptError> {
+    let status = resp.status().as_u16();
+    let snippet = match (op, status) {
+        (S3Op::Get | S3Op::Head, 200)
+        | (S3Op::GetRange, 206 | 200)
+        | (S3Op::Put | S3Op::PutConditional, 200 | 201 | 204)
+        | (S3Op::Delete, 200 | 204 | 404) => String::new(),
+        (_, 404) => String::new(),
+        _ => read_error_snippet(resp),
+    };
+    let retry_after = header_str(resp, "retry-after").and_then(|v| v.parse::<u64>().ok());
+
+    match classify_http_status(op, key, status, &snippet) {
+        StatusDisposition::Ok => Ok(()),
+        StatusDisposition::Retryable(message) => Err(AttemptError::Retryable {
+            message,
+            retry_after_secs: retry_after,
+        }),
+        StatusDisposition::Fatal(err) => Err(AttemptError::Fatal(err)),
+    }
+}
+
+impl ObjectStore for S3ObjectStore {
+    fn get_object(&self, key: &str) -> Result<ObjectBytes, StoreError> {
+        let target = self.resolve_target(key)?;
+        self.execute_with_retry(S3Op::Get, key, || {
+            let signed = self.sign_for_target("GET", &target, &[], EMPTY_PAYLOAD_SHA256);
+            let mut resp = self.send_without_body("GET", &target, &signed)?;
+            check_status(S3Op::Get, key, &mut resp)?;
+
+            let etag = header_str(&resp, "etag").unwrap_or_default();
+            let bytes = resp
+                .body_mut()
+                .with_config()
+                .limit(MAX_OBJECT_BODY_BYTES)
+                .read_to_vec()
+                .map_err(map_ureq_error)?;
+            Ok(ObjectBytes { bytes, etag })
+        })
+    }
+
+    fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, StoreError> {
+        // Validate key resolution even for zero-length reads.
+        let target = self.resolve_target(key)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let range_header = format_range_header(offset, len)?;
+        let expected_len = len as usize;
+
+        self.execute_with_retry(S3Op::GetRange, key, || {
+            let extra = [("range", range_header.as_str())];
+            let signed = self.sign_for_target("GET", &target, &extra, EMPTY_PAYLOAD_SHA256);
+            let mut resp = self.send_without_body("GET", &target, &signed)?;
+            check_status(S3Op::GetRange, key, &mut resp)?;
+
+            let bytes = match resp
+                .body_mut()
+                .with_config()
+                .limit(len)
+                .read_to_vec()
+            {
+                Ok(b) => b,
+                Err(ureq::Error::BodyExceedsLimit(_)) => {
+                    return Err(AttemptError::Fatal(StoreError::Backend(format!(
+                        "range response exceeded requested length {len} for {key}"
+                    ))));
+                }
+                Err(e) => return Err(map_ureq_error(e)),
+            };
+
+            if bytes.len() != expected_len {
+                return Err(AttemptError::Fatal(StoreError::Backend(format!(
+                    "range response length mismatch for {key}: expected {expected_len}, got {}",
+                    bytes.len()
+                ))));
+            }
+            Ok(bytes)
+        })
+    }
+
+    fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, StoreError> {
+        let target = self.resolve_target(key)?;
+        let payload_sha256 = sha256_hex(&body);
+
+        self.execute_with_retry(S3Op::Put, key, || {
+            let signed = self.sign_for_target("PUT", &target, &[], &payload_sha256);
+            let mut resp = self.send_put(&target, &signed, &body)?;
+            check_status(S3Op::Put, key, &mut resp)?;
+            Ok(header_str(&resp, "etag").unwrap_or_default())
+        })
+    }
+
+    fn put_conditional(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        if_match: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let target = self.resolve_target(key)?;
+        let payload_sha256 = sha256_hex(&body);
+        let cond_header: (&str, &str) = match if_match {
+            None => ("if-none-match", "*"),
+            Some(etag) => ("if-match", etag),
+        };
+
+        self.execute_with_retry(S3Op::PutConditional, key, || {
+            let extra = [cond_header];
+            let signed = self.sign_for_target("PUT", &target, &extra, &payload_sha256);
+            let mut resp = self.send_put(&target, &signed, &body)?;
+            check_status(S3Op::PutConditional, key, &mut resp)?;
+            Ok(header_str(&resp, "etag").unwrap_or_default())
+        })
+    }
+
+    fn delete_object(&self, key: &str) -> Result<(), StoreError> {
+        let target = self.resolve_target(key)?;
+        self.execute_with_retry(S3Op::Delete, key, || {
+            let signed = self.sign_for_target("DELETE", &target, &[], EMPTY_PAYLOAD_SHA256);
+            let mut resp = self.send_without_body("DELETE", &target, &signed)?;
+            check_status(S3Op::Delete, key, &mut resp)?;
+            Ok(())
+        })
+    }
+
+    fn head_len(&self, key: &str) -> Result<u64, StoreError> {
+        let target = self.resolve_target(key)?;
+        self.execute_with_retry(S3Op::Head, key, || {
+            let signed = self.sign_for_target("HEAD", &target, &[], EMPTY_PAYLOAD_SHA256);
+            let mut resp = self.send_without_body("HEAD", &target, &signed)?;
+            check_status(S3Op::Head, key, &mut resp)?;
+
+            let len_str = header_str(&resp, "content-length").ok_or_else(|| {
+                AttemptError::Fatal(StoreError::Backend(format!(
+                    "HEAD {key} missing Content-Length header"
+                )))
+            })?;
+            len_str.parse::<u64>().map_err(|e| {
+                AttemptError::Fatal(StoreError::Backend(format!(
+                    "HEAD {key} invalid Content-Length '{len_str}': {e}"
+                )))
+            })
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offline Unit & Loopback Mock-Server Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn aws_test_timestamp() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2013-05-24T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    /// Official AWS S3 SigV4 test vector 1: GET Object with `Range` header.
+    /// Source: AWS S3 API Reference — "Example: GET Object" (SigV4).
+    #[test]
+    fn sigv4_official_aws_s3_get_object_vector() {
+        let signed = sign_request(
+            "GET",
+            "/test.txt",
+            &[],
+            "examplebucket.s3.amazonaws.com",
+            &[("Range", "bytes=0-9")],
+            EMPTY_PAYLOAD_SHA256,
+            aws_test_timestamp(),
+            "us-east-1",
+            "s3",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        );
+
+        let expected_canonical = concat!(
+            "GET\n",
+            "/test.txt\n",
+            "\n",
+            "host:examplebucket.s3.amazonaws.com\n",
+            "range:bytes=0-9\n",
+            "x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+            "x-amz-date:20130524T000000Z\n",
+            "\n",
+            "host;range;x-amz-content-sha256;x-amz-date\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(signed.canonical_request, expected_canonical);
+
+        let expected_sts = concat!(
+            "AWS4-HMAC-SHA256\n",
+            "20130524T000000Z\n",
+            "20130524/us-east-1/s3/aws4_request\n",
+            "7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972"
+        );
+        assert_eq!(signed.string_to_sign, expected_sts);
+
+        let expected_sig = "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41";
+        assert_eq!(signed.signature, expected_sig);
+        assert_eq!(
+            signed.authorization,
+            format!(
+                "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature={expected_sig}"
+            )
+        );
+    }
+
+    /// Official AWS S3 SigV4 test vector 2: PUT Object with `$` special-character URI encoding
+    /// and non-empty payload.
+    #[test]
+    fn sigv4_official_aws_s3_put_object_vector() {
+        let payload_hash = sha256_hex(b"Welcome to Amazon S3.");
+        assert_eq!(
+            payload_hash,
+            "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+        );
+
+        let signed = sign_request(
+            "PUT",
+            "/test$file.text",
+            &[],
+            "examplebucket.s3.amazonaws.com",
+            &[
+                ("Date", "Fri, 24 May 2013 00:00:00 GMT"),
+                ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+            ],
+            &payload_hash,
+            aws_test_timestamp(),
+            "us-east-1",
+            "s3",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        );
+
+        let expected_canonical = concat!(
+            "PUT\n",
+            "/test%24file.text\n",
+            "\n",
+            "date:Fri, 24 May 2013 00:00:00 GMT\n",
+            "host:examplebucket.s3.amazonaws.com\n",
+            "x-amz-content-sha256:44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072\n",
+            "x-amz-date:20130524T000000Z\n",
+            "x-amz-storage-class:REDUCED_REDUNDANCY\n",
+            "\n",
+            "date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class\n",
+            "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+        );
+        assert_eq!(signed.canonical_request, expected_canonical);
+
+        let expected_sts = concat!(
+            "AWS4-HMAC-SHA256\n",
+            "20130524T000000Z\n",
+            "20130524/us-east-1/s3/aws4_request\n",
+            "9e0e90d9c76de8fa5b200d8c849cd5b8dc7a3be3951ddb7f6a76b4158342019d"
+        );
+        assert_eq!(signed.string_to_sign, expected_sts);
+        assert_eq!(
+            signed.signature,
+            "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+        );
+    }
+
+    /// Official AWS S3 SigV4 test vector 3: GET Bucket (List Objects) with query parameters.
+    #[test]
+    fn sigv4_official_aws_s3_list_objects_query_vector() {
+        // Deliberately pass query params out of sorted order to verify sorting.
+        let signed = sign_request(
+            "GET",
+            "/",
+            &[("prefix", "J"), ("max-keys", "2")],
+            "examplebucket.s3.amazonaws.com",
+            &[("x-amz-content-sha256", EMPTY_PAYLOAD_SHA256)],
+            EMPTY_PAYLOAD_SHA256,
+            aws_test_timestamp(),
+            "us-east-1",
+            "s3",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        );
+
+        let expected_canonical = concat!(
+            "GET\n",
+            "/\n",
+            "max-keys=2&prefix=J\n",
+            "host:examplebucket.s3.amazonaws.com\n",
+            "x-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n",
+            "x-amz-date:20130524T000000Z\n",
+            "\n",
+            "host;x-amz-content-sha256;x-amz-date\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(signed.canonical_request, expected_canonical);
+        assert_eq!(
+            signed.signature,
+            "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+        );
+    }
+
+    #[test]
+    fn uri_encoding_special_characters_and_query_sorting() {
+        assert_eq!(
+            aws_uri_encode("AZaz09-_.~/a b+c:d$e", false),
+            "AZaz09-_.~/a%20b%2Bc%3Ad%24e"
+        );
+        assert_eq!(aws_uri_encode("a/b c", true), "a%2Fb%20c");
+        assert_eq!(
+            encode_canonical_query(&[("b", "2"), ("a", "x/y"), ("a", "1 2")]),
+            "a=1%202&a=x%2Fy&b=2"
+        );
+    }
+
+    #[test]
+    fn url_construction_path_style_virtual_hosted_prefix_and_ports() {
+        // Path-style with non-default port + noisy prefix/key slashes (MinIO).
+        let minio = Url::parse("http://127.0.0.1:9000").unwrap();
+        let t = build_target(&minio, "ethlight", "///sepolia/v1///", true, "/packs/00000001.pack")
+            .unwrap();
+        assert_eq!(t.host, "127.0.0.1:9000");
+        assert_eq!(t.raw_path, "/ethlight/sepolia/v1/packs/00000001.pack");
+        assert_eq!(t.canonical_uri, "/ethlight/sepolia/v1/packs/00000001.pack");
+        assert_eq!(t.url, "http://127.0.0.1:9000/ethlight/sepolia/v1/packs/00000001.pack");
+
+        // Default HTTPS port 443 MUST be omitted from Host header.
+        let r2 = Url::parse("https://acct123.r2.cloudflarestorage.com:443").unwrap();
+        let t2 = build_target(&r2, "bal-prod", "", true, "manifest.json").unwrap();
+        assert_eq!(t2.host, "acct123.r2.cloudflarestorage.com");
+        assert_eq!(t2.url, "https://acct123.r2.cloudflarestorage.com/bal-prod/manifest.json");
+
+        // Virtual-hosted style with special chars in key.
+        let aws = Url::parse("https://s3.us-east-1.amazonaws.com").unwrap();
+        let t3 = build_target(&aws, "my-bucket", "prod", false, "dir/file name+1.bin").unwrap();
+        assert_eq!(t3.host, "my-bucket.s3.us-east-1.amazonaws.com");
+        assert_eq!(t3.canonical_uri, "/prod/dir/file%20name%2B1.bin");
+        assert_eq!(
+            t3.url,
+            "https://my-bucket.s3.us-east-1.amazonaws.com/prod/dir/file%20name%2B1.bin"
+        );
+
+        // Virtual-hosted style with non-default port.
+        let custom = Url::parse("https://s3.internal:8443").unwrap();
+        let t4 = build_target(&custom, "bkt", "", false, "k").unwrap();
+        assert_eq!(t4.host, "bkt.s3.internal:8443");
+        assert_eq!(t4.url, "https://bkt.s3.internal:8443/k");
+
+        // Prefix normalization edge cases.
+        assert_eq!(normalize_prefix(""), "");
+        assert_eq!(normalize_prefix("///"), "");
+        assert_eq!(normalize_prefix("/a/b/"), "a/b");
+        assert!(resolve_object_key("prod", "").is_err());
+        assert!(resolve_object_key("prod", "///").is_err());
+    }
+
+    #[test]
+    fn range_header_inclusive_end_and_overflow_protection() {
+        assert_eq!(format_range_header(0, 1).unwrap(), "bytes=0-0");
+        assert_eq!(format_range_header(0, 10).unwrap(), "bytes=0-9");
+        assert_eq!(format_range_header(100, 25).unwrap(), "bytes=100-124");
+        assert_eq!(
+            format_range_header(u64::MAX - 5, 6).unwrap(),
+            format!("bytes={}-{}", u64::MAX - 5, u64::MAX)
+        );
+        // Overflow: offset + len - 1 > u64::MAX
+        assert!(format_range_header(u64::MAX, 2).is_err());
+        assert!(format_range_header(u64::MAX - 4, 6).is_err());
+        // Zero length rejected by header formatter (handled gracefully by get_range).
+        assert!(format_range_header(0, 0).is_err());
+    }
+
+    #[test]
+    fn http_status_code_mapping() {
+        assert_eq!(
+            classify_http_status(S3Op::Get, "k", 200, ""),
+            StatusDisposition::Ok
+        );
+        assert_eq!(
+            classify_http_status(S3Op::Get, "k", 404, ""),
+            StatusDisposition::Fatal(StoreError::NotFound("k".into()))
+        );
+        assert!(matches!(
+            classify_http_status(S3Op::Get, "k", 429, "slow down"),
+            StatusDisposition::Retryable(_)
+        ));
+        assert!(matches!(
+            classify_http_status(S3Op::Get, "k", 500, ""),
+            StatusDisposition::Retryable(_)
+        ));
+        assert!(matches!(
+            classify_http_status(S3Op::Get, "k", 503, ""),
+            StatusDisposition::Retryable(_)
+        ));
+
+        // GetRange: 206 OK, 200 MUST be fatal (never silently corrupt!), 416 Backend, 404 NotFound.
+        assert_eq!(
+            classify_http_status(S3Op::GetRange, "k", 206, ""),
+            StatusDisposition::Ok
+        );
+        assert!(matches!(
+            classify_http_status(S3Op::GetRange, "k", 200, ""),
+            StatusDisposition::Fatal(StoreError::Backend(_))
+        ));
+        assert!(matches!(
+            classify_http_status(S3Op::GetRange, "k", 416, ""),
+            StatusDisposition::Fatal(StoreError::Backend(_))
+        ));
+        assert_eq!(
+            classify_http_status(S3Op::GetRange, "k", 404, ""),
+            StatusDisposition::Fatal(StoreError::NotFound("k".into()))
+        );
+
+        // PutConditional: 412 and 409 MUST map to Fatal(PreconditionFailed), never retryable!
+        assert!(matches!(
+            classify_http_status(S3Op::PutConditional, "manifest.json", 412, "mismatch"),
+            StatusDisposition::Fatal(StoreError::PreconditionFailed(_))
+        ));
+        assert!(matches!(
+            classify_http_status(S3Op::PutConditional, "manifest.json", 409, "conflict"),
+            StatusDisposition::Fatal(StoreError::PreconditionFailed(_))
+        ));
+        assert!(matches!(
+            classify_http_status(S3Op::PutConditional, "manifest.json", 503, "busy"),
+            StatusDisposition::Retryable(_)
+        ));
+
+        // Delete: 200, 204, 404 all Ok.
+        assert_eq!(classify_http_status(S3Op::Delete, "k", 200, ""), StatusDisposition::Ok);
+        assert_eq!(classify_http_status(S3Op::Delete, "k", 204, ""), StatusDisposition::Ok);
+        assert_eq!(classify_http_status(S3Op::Delete, "k", 404, ""), StatusDisposition::Ok);
+
+        // Head: 200 Ok, 404 NotFound.
+        assert_eq!(classify_http_status(S3Op::Head, "k", 200, ""), StatusDisposition::Ok);
+        assert_eq!(
+            classify_http_status(S3Op::Head, "k", 404, ""),
+            StatusDisposition::Fatal(StoreError::NotFound("k".into()))
+        );
+    }
+
+    #[test]
+    fn debug_redacts_secrets() {
+        let cfg = S3ClientConfig::new(
+            "https://example.r2.cloudflarestorage.com",
+            "my-bucket",
+            "auto",
+            "AKIA_PUBLIC_ID",
+            "SUPER_SECRET_KEY_VALUE_12345",
+        )
+        .with_session_token("VERY_SECRET_SESSION_TOKEN_999");
+
+        let dbg_cfg = format!("{cfg:?}");
+        assert!(dbg_cfg.contains("AKIA_PUBLIC_ID"));
+        assert!(dbg_cfg.contains("<redacted>"));
+        assert!(!dbg_cfg.contains("SUPER_SECRET_KEY_VALUE_12345"));
+        assert!(!dbg_cfg.contains("VERY_SECRET_SESSION_TOKEN_999"));
+
+        let store = S3ObjectStore::new(cfg).unwrap();
+        let dbg_store = format!("{store:?}");
+        assert!(!dbg_store.contains("SUPER_SECRET_KEY_VALUE_12345"));
+        assert!(!dbg_store.contains("VERY_SECRET_SESSION_TOKEN_999"));
+        assert!(dbg_store.contains("<redacted>"));
+    }
+
+    #[test]
+    fn from_env_with_parses_and_validates() {
+        let vars: HashMap<&str, &str> = HashMap::from([
+            ("ETHLIGHT_S3_ENDPOINT", "https://nbg1.your-objectstorage.com"),
+            ("ETHLIGHT_S3_BUCKET", "ethlight-sepolia"),
+            ("AWS_REGION", "eu-central"),
+            ("AWS_ACCESS_KEY_ID", "access-1"),
+            ("AWS_SECRET_ACCESS_KEY", "secret-1"),
+            ("AWS_SESSION_TOKEN", "tok-1"),
+            ("S3_PREFIX", "/prefix/"),
+            ("S3_PATH_STYLE", "false"),
+            ("S3_TIMEOUT_SECS", "45"),
+            ("S3_MAX_RETRIES", "5"),
+        ]);
+
+        let cfg = S3ClientConfig::from_env_with(|k| vars.get(k).map(|v| (*v).to_owned())).unwrap();
+        assert_eq!(cfg.endpoint, "https://nbg1.your-objectstorage.com");
+        assert_eq!(cfg.bucket, "ethlight-sepolia");
+        assert_eq!(cfg.region, "eu-central");
+        assert_eq!(cfg.access_key_id, "access-1");
+        assert_eq!(cfg.secret_access_key, "secret-1");
+        assert_eq!(cfg.session_token.as_deref(), Some("tok-1"));
+        assert_eq!(cfg.prefix, "/prefix/");
+        assert!(!cfg.path_style);
+        assert_eq!(cfg.timeout_secs, 45);
+        assert_eq!(cfg.max_retries, 5);
+    }
+
+    /// End-to-end offline mock-transport test via `ureq::middleware::Middleware` verifying
+    /// outgoing HTTP requests, SigV4 header signing (`Authorization`, `x-amz-date`,
+    /// `x-amz-content-sha256`, `x-amz-security-token`, `Range`, `If-Match`, `If-None-Match`),
+    /// strict `206` range length enforcement, CAS `412`/`409` non-retry semantics, and
+    /// bounded retries on `503`/`429`/transient IO errors — with zero TCP sockets required.
+    #[test]
+    fn mock_s3_client_operations_and_retries() {
+        struct MockState {
+            objects: HashMap<String, (Vec<u8>, String)>,
+            seq: u64,
+        }
+
+        let state = Arc::new(Mutex::new(MockState {
+            objects: HashMap::new(),
+            seq: 0,
+        }));
+        let attempts_counter = Arc::new(AtomicUsize::new(0));
+        struct MockS3 {
+            state: Arc<Mutex<MockState>>,
+            counter: Arc<AtomicUsize>,
+        }
+
+        fn build_resp(
+            status: u16,
+            headers: &[(&str, &str)],
+            body: Vec<u8>,
+        ) -> ureq::http::Response<ureq::Body> {
+            let mut b = ureq::http::Response::builder().status(status);
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            b.body(ureq::Body::builder().data(body)).unwrap()
+        }
+
+        impl ureq::middleware::Middleware for MockS3 {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _next: ureq::middleware::MiddlewareNext,
+            ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let (parts, send_body) = req.into_parts();
+                let method = parts.method.as_str().to_owned();
+                let path = parts.uri.path().to_owned();
+                let get_hdr = |name: &str| -> Option<String> {
+                    parts
+                        .headers
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.to_owned())
+                };
+
+                // Verify SigV4 headers are always present on the outgoing request.
+                let auth = get_hdr("authorization").expect("missing Authorization header");
+                assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=test-ak/"));
+                assert!(get_hdr("x-amz-date").is_some());
+                assert!(get_hdr("x-amz-content-sha256").is_some());
+                assert_eq!(get_hdr("x-amz-security-token").as_deref(), Some("sess-tok"));
+                assert!(auth.contains("x-amz-security-token"));
+
+                let mut body = Vec::new();
+                send_body.into_reader().read_to_end(&mut body).unwrap();
+                assert_eq!(
+                    get_hdr("x-amz-content-sha256").as_deref(),
+                    Some(sha256_hex(&body).as_str())
+                );
+
+                // Fault-injection & edge-case endpoints.
+                if path.ends_with("/retry-503-then-ok") {
+                    let n = self.counter.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        return Ok(build_resp(503, &[], b"busy".to_vec()));
+                    }
+                    return Ok(build_resp(200, &[("ETag", "\"rec-503\"")], b"recovered".to_vec()));
+                }
+                if path.ends_with("/retry-429-and-io-then-ok") {
+                    let n = self.counter.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        return Ok(build_resp(429, &[], b"slow down".to_vec()));
+                    }
+                    if n == 1 {
+                        return Err(ureq::Error::Io(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "reset by peer",
+                        )));
+                    }
+                    return Ok(build_resp(200, &[("ETag", "\"rec-io\"")], b"ok-after-io".to_vec()));
+                }
+                if path.ends_with("/bad-200-range") {
+                    return Ok(build_resp(200, &[], b"full-object-not-206".to_vec()));
+                }
+                if path.ends_with("/short-206-range") {
+                    return Ok(build_resp(206, &[], b"abc".to_vec()));
+                }
+                if path.ends_with("/oversized-206-range") {
+                    return Ok(build_resp(206, &[], b"0123456789abcdef".to_vec()));
+                }
+                if path.ends_with("/conflict-409") {
+                    self.counter.fetch_add(1, Ordering::SeqCst);
+                    return Ok(build_resp(409, &[], b"conflict".to_vec()));
+                }
+
+                let mut guard = self.state.lock().unwrap();
+                match method.as_str() {
+                    "PUT" => {
+                        if let Some(inm) = get_hdr("if-none-match") {
+                            assert!(auth.contains("if-none-match"));
+                            if inm == "*" && guard.objects.contains_key(&path) {
+                                return Ok(build_resp(412, &[], b"exists".to_vec()));
+                            }
+                        }
+                        if let Some(im) = get_hdr("if-match") {
+                            assert!(auth.contains("if-match"));
+                            match guard.objects.get(&path) {
+                                Some((_, cur)) if cur == &im => {}
+                                _ => return Ok(build_resp(412, &[], b"etag mismatch".to_vec())),
+                            }
+                        }
+                        guard.seq += 1;
+                        let etag = format!("\"etag-{}\"", guard.seq);
+                        guard.objects.insert(path, (body, etag.clone()));
+                        Ok(build_resp(200, &[("ETag", etag.as_str())], Vec::new()))
+                    }
+                    "GET" => match guard.objects.get(&path) {
+                        None => Ok(build_resp(404, &[], Vec::new())),
+                        Some((data, etag)) => {
+                            if let Some(range) = get_hdr("range") {
+                                assert!(auth.contains("range"));
+                                let spec = range.strip_prefix("bytes=").unwrap();
+                                let (s, e) = spec.split_once('-').unwrap();
+                                let start: usize = s.parse().unwrap();
+                                let end: usize = e.parse().unwrap();
+                                if end >= data.len() || start > end {
+                                    Ok(build_resp(416, &[], Vec::new()))
+                                } else {
+                                    Ok(build_resp(206, &[], data[start..=end].to_vec()))
+                                }
+                            } else {
+                                Ok(build_resp(200, &[("ETag", etag.as_str())], data.clone()))
+                            }
+                        }
+                    },
+                    "HEAD" => match guard.objects.get(&path) {
+                        None => Ok(build_resp(404, &[], Vec::new())),
+                        Some((data, _)) => {
+                            let len_s = data.len().to_string();
+                            Ok(build_resp(200, &[("Content-Length", len_s.as_str())], Vec::new()))
+                        }
+                    },
+                    "DELETE" => {
+                        let code = if guard.objects.remove(&path).is_some() {
+                            204
+                        } else {
+                            404
+                        };
+                        Ok(build_resp(code, &[], Vec::new()))
+                    }
+                    _ => Ok(build_resp(405, &[], Vec::new())),
+                }
+            }
+        }
+
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .middleware(MockS3 {
+                state: Arc::clone(&state),
+                counter: Arc::clone(&attempts_counter),
+            })
+            .build()
+            .into();
+
+        let cfg = S3ClientConfig::new(
+            "http://127.0.0.1:9000",
+            "test-bucket",
+            "auto",
+            "test-ak",
+            "test-sk",
+        )
+        .with_session_token("sess-tok")
+        .with_prefix("/ns/")
+        .with_max_retries(3);
+
+        let store = S3ObjectStore::with_agent(cfg, agent).unwrap();
+
+        // 1. Missing object -> NotFound
+        assert_eq!(
+            store.get_object("packs/00000001.pack"),
+            Err(StoreError::NotFound("packs/00000001.pack".into()))
+        );
+        assert_eq!(
+            store.head_len("packs/00000001.pack"),
+            Err(StoreError::NotFound("packs/00000001.pack".into()))
+        );
+
+        // 2. put_object + get_object + head_len + get_range
+        let payload = b"0123456789abcdef".to_vec();
+        let etag1 = store.put_object("packs/00000001.pack", payload.clone()).unwrap();
+        assert_eq!(etag1, "\"etag-1\"");
+
+        let obj = store.get_object("packs/00000001.pack").unwrap();
+        assert_eq!(obj.bytes, payload);
+        assert_eq!(obj.etag, etag1);
+        assert_eq!(store.head_len("packs/00000001.pack").unwrap(), 16);
+
+        assert_eq!(store.get_range("packs/00000001.pack", 4, 6).unwrap(), b"456789");
+        // len == 0 returns empty without hitting server
+        assert_eq!(store.get_range("packs/00000001.pack", 4, 0).unwrap(), b"");
+        // Out-of-bounds range -> 416 -> Backend error
+        assert!(matches!(
+            store.get_range("packs/00000001.pack", 10, 20),
+            Err(StoreError::Backend(_))
+        ));
+        // Server returning 200 OK instead of 206 -> Backend error (never silently corrupt!)
+        assert!(matches!(
+            store.get_range("bad-200-range", 0, 4),
+            Err(StoreError::Backend(_))
+        ));
+        // Server returning 206 with truncated length -> Backend error
+        assert!(matches!(
+            store.get_range("short-206-range", 0, 8),
+            Err(StoreError::Backend(_))
+        ));
+        // Server returning 206 with oversized length -> Backend error
+        assert!(matches!(
+            store.get_range("oversized-206-range", 0, 8),
+            Err(StoreError::Backend(_))
+        ));
+
+        // 3. put_conditional (If-None-Match: * and If-Match)
+        let m_etag1 = store
+            .put_conditional("manifest.json", b"v1".to_vec(), None)
+            .unwrap();
+        // Second create-if-absent must fail with PreconditionFailed (412)
+        assert!(matches!(
+            store.put_conditional("manifest.json", b"v1-dup".to_vec(), None),
+            Err(StoreError::PreconditionFailed(_))
+        ));
+        // Wrong ETag -> PreconditionFailed (412)
+        assert!(matches!(
+            store.put_conditional("manifest.json", b"v2".to_vec(), Some("\"stale\"")),
+            Err(StoreError::PreconditionFailed(_))
+        ));
+        // Correct ETag -> succeeds
+        let m_etag2 = store
+            .put_conditional("manifest.json", b"v2".to_vec(), Some(&m_etag1))
+            .unwrap();
+        assert_ne!(m_etag1, m_etag2);
+
+        // 409 Conflict -> PreconditionFailed WITHOUT retrying
+        attempts_counter.store(0, Ordering::SeqCst);
+        assert!(matches!(
+            store.put_conditional("conflict-409", b"x".to_vec(), Some("\"e\"")),
+            Err(StoreError::PreconditionFailed(_))
+        ));
+        assert_eq!(attempts_counter.load(Ordering::SeqCst), 1);
+
+        // 4. Transient 503 retries twice then succeeds
+        attempts_counter.store(0, Ordering::SeqCst);
+        let rec = store.get_object("retry-503-then-ok").unwrap();
+        assert_eq!(rec.bytes, b"recovered");
+        assert_eq!(rec.etag, "\"rec-503\"");
+        assert_eq!(attempts_counter.load(Ordering::SeqCst), 3);
+
+        // 5. Transient 429 + IO error retries then succeeds
+        attempts_counter.store(0, Ordering::SeqCst);
+        let rec_io = store.get_object("retry-429-and-io-then-ok").unwrap();
+        assert_eq!(rec_io.bytes, b"ok-after-io");
+        assert_eq!(rec_io.etag, "\"rec-io\"");
+        assert_eq!(attempts_counter.load(Ordering::SeqCst), 3);
+
+        // 6. Delete (204 and idempotent 404)
+        store.delete_object("packs/00000001.pack").unwrap();
+        store.delete_object("packs/00000001.pack").unwrap();
+        assert_eq!(
+            store.get_object("packs/00000001.pack"),
+            Err(StoreError::NotFound("packs/00000001.pack".into()))
+        );
+    }
+}
