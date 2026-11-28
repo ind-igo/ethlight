@@ -3227,9 +3227,12 @@ name = "ethlight-head"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "alloy-rlp",
+ "alloy-trie",
  "helios-consensus-core",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "ureq",
 ]
 

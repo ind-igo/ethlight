@@ -11,9 +11,12 @@ record = ["dep:ureq"]
 
 [dependencies]
 alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+alloy-trie.workspace = true
 # The light-client checks (bootstrap, update and finality proofs, BLS);
 # git only, pinned.
 helios-consensus-core = { git = "https://github.com/a16z/helios", rev = "2af9b41887e069144ee56cd710f3ddca195473f8" }
-serde = "1"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 ureq = { version = "3", optional = true }
