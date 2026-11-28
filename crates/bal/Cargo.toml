@@ -1,0 +1,19 @@
+[package]
+name = "ethlight-bal"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Execution-free EIP-7928 BAL origin and storage engine for ethlight"
+
+[dependencies]
+ethlight-tile = { path = "../tile" }
+ethlight-head = { path = "../head" }
+alloy-primitives.workspace = true
+alloy-rlp.workspace = true
+alloy-trie.workspace = true
+alloy-eip7928 = { version = "0.4.13", default-features = false, features = ["std", "rlp"] }
+serde = { version = "1", features = ["derive"] }
+zstd = "0.14"
+
+[dev-dependencies]
+serde_json = "1"

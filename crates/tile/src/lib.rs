@@ -46,12 +46,32 @@ pub fn children(at: &Nibbles, node: &[u8]) -> Result<Vec<Ref>, alloy_rlp::Error>
     })
 }
 
+/// Error returned by a [`Source`] when the underlying storage/network backend
+/// fails (distinct from a node simply being absent, which is `Ok(None)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceError {
+    Backend(String),
+}
+
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SourceError::Backend(msg) => write!(f, "source backend error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SourceError {}
+
 /// Where an origin finds nodes: by position, checked against the hash.
 pub trait Source {
     /// The nodes of one level, in order: for each reference, the node at
     /// its path if this source has one there. [`build`] checks the hashes,
     /// so a source may return a different node at the same path.
-    fn nodes(&self, level: &[Ref]) -> Vec<Option<Vec<u8>>>;
+    ///
+    /// Backend/IO failures must return `Err(SourceError::Backend(_))` rather
+    /// than `Ok(None)` so HTTP servers can distinguish `503` from `404`.
+    fn nodes(&self, level: &[Ref]) -> Result<Vec<Option<Vec<u8>>>, SourceError>;
 }
 
 #[derive(Debug)]
@@ -59,11 +79,21 @@ pub enum BuildError {
     /// The source has no node with this hash at this position.
     Missing(Nibbles, B256),
     Decode(alloy_rlp::Error),
+    /// The underlying storage/network backend failed while fetching a level.
+    Backend(String),
 }
 
 impl From<alloy_rlp::Error> for BuildError {
     fn from(e: alloy_rlp::Error) -> Self {
         BuildError::Decode(e)
+    }
+}
+
+impl From<SourceError> for BuildError {
+    fn from(e: SourceError) -> Self {
+        match e {
+            SourceError::Backend(msg) => BuildError::Backend(msg),
+        }
     }
 }
 
@@ -99,7 +129,7 @@ pub fn build(src: &impl Source, at: Nibbles, root: B256, max: usize) -> Result<T
         let mut got = Vec::with_capacity(level.len());
         let mut add = 0;
         for chunk in level.chunks(CHUNK) {
-            let ns = src.nodes(chunk);
+            let ns = src.nodes(chunk)?;
             assert_eq!(ns.len(), chunk.len(), "a source answers every reference");
             for ((p, h), n) in chunk.iter().zip(ns) {
                 let n = n.filter(|n| keccak256(n) == *h).ok_or(BuildError::Missing(*p, *h))?;
@@ -304,8 +334,8 @@ mod tests {
     }
 
     impl Source for HashMap<Nibbles, Vec<u8>> {
-        fn nodes(&self, level: &[Ref]) -> Vec<Option<Vec<u8>>> {
-            level.iter().map(|(p, _)| self.get(p).cloned()).collect()
+        fn nodes(&self, level: &[Ref]) -> Result<Vec<Option<Vec<u8>>>, SourceError> {
+            Ok(level.iter().map(|(p, _)| self.get(p).cloned()).collect())
         }
     }
 
@@ -403,5 +433,17 @@ mod tests {
         nodes.insert(p, vec![0xc0]);
         let (p, h) = t.below[0];
         assert!(matches!(build(&nodes, p, h, 600), Err(BuildError::Missing(..))));
+    }
+
+    #[test]
+    fn build_propagates_backend_errors_separately_from_missing() {
+        struct FailingSource;
+        impl Source for FailingSource {
+            fn nodes(&self, _level: &[Ref]) -> Result<Vec<Option<Vec<u8>>>, SourceError> {
+                Err(SourceError::Backend("s3 timeout".into()))
+            }
+        }
+        let err = build(&FailingSource, Nibbles::default(), B256::repeat_byte(1), MAX_TILE).unwrap_err();
+        assert!(matches!(err, BuildError::Backend(msg) if msg.contains("s3 timeout")));
     }
 }

@@ -3211,6 +3211,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethlight-bal"
+version = "0.1.0"
+dependencies = [
+ "alloy-eip7928",
+ "alloy-primitives",
+ "alloy-rlp",
+ "alloy-trie",
+ "ethlight-head",
+ "ethlight-tile",
+ "serde",
+ "serde_json",
+ "zstd",
+]
+
+[[package]]
 name = "ethlight-demo"
 version = "0.1.0"
 dependencies = [

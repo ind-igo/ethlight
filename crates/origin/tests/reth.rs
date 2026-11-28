@@ -5,7 +5,7 @@ use alloy_primitives::{keccak256, Address, B256, U256};
 use alloy_rlp::Decodable;
 use alloy_trie::{Nibbles, TrieAccount, EMPTY_ROOT_HASH};
 use ethlight_origin::{handle, state_at, RethSource, WINDOW};
-use ethlight_tile::{build, check, read, Cache, Outcome, Ref, Source, MAX_TILE};
+use ethlight_tile::{build, check, read, Cache, Outcome, Ref, Source, SourceError, MAX_TILE};
 use reth_ethereum::{
     primitives::{Account, Bytecode, Header, RecoveredBlock, StorageEntry},
     provider::{
@@ -29,7 +29,7 @@ fn word(i: u64, tag: u8) -> B256 {
 struct Counted<S>(S, Cell<usize>);
 
 impl<S: Source> Source for Counted<S> {
-    fn nodes(&self, level: &[Ref]) -> Vec<Option<Vec<u8>>> {
+    fn nodes(&self, level: &[Ref]) -> Result<Vec<Option<Vec<u8>>>, SourceError> {
         self.1.set(self.1.get() + 1);
         self.0.nodes(level)
     }

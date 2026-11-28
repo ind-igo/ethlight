@@ -1,0 +1,131 @@
+//! Runtime configuration knobs (`docs/origin-spec.md` §9).
+//!
+//! All NVMe tiering, epoch-flush, GC, S3 concurrency, and retention parameters
+//! are runtime-configurable without re-bootstrapping S3.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OriginConfig {
+    pub nvme: NvmeConfig,
+    pub packs: PacksConfig,
+    pub s3: S3Config,
+    pub state: StateConfig,
+}
+
+impl Default for OriginConfig {
+    fn default() -> Self {
+        Self {
+            nvme: NvmeConfig::default(),
+            packs: PacksConfig::default(),
+            s3: S3Config::default(),
+            state: StateConfig::default(),
+        }
+    }
+}
+
+impl OriginConfig {
+    /// Compact ~12 GiB local NVMe profile (UniV4 + USDC + USDT + ~14.7k
+    /// active contracts pinned; XEN left cold/paced).
+    pub fn compact() -> Self {
+        let mut cfg = Self::default();
+        cfg.nvme.pin_budget_gib = 6.0;
+        cfg.nvme.acct_lru_gib = 4.0;
+        cfg.nvme.cold_stor_lru_gib = 2.0;
+        cfg
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NvmeConfig {
+    /// Local NVMe budget for Pareto-pinned hot contracts (GiB). `0.0` disables pinning.
+    pub pin_budget_gib: f64,
+    /// Local NVMe LRU budget for depth-6 account subtrees (GiB).
+    pub acct_lru_gib: f64,
+    /// Local NVMe LRU budget for unpinned storage subtrees (GiB).
+    pub cold_stor_lru_gib: f64,
+    /// EWMA decay half-life in blocks (~6 h = 1800 blocks) for miss-density scoring.
+    pub pin_ewma_half_life_blocks: u64,
+    /// Minimum EWMA misses before a cold contract is eligible for pinning.
+    pub pin_promote_min_misses: f64,
+    /// Required `misses/byte` score ratio over the lowest pinned contract to swap.
+    pub pin_hysteresis: f64,
+    /// Max parallel background contract-promotion streams.
+    pub pin_max_concurrent_jobs: usize,
+}
+
+impl Default for NvmeConfig {
+    fn default() -> Self {
+        Self {
+            pin_budget_gib: 24.0,
+            acct_lru_gib: 4.0,
+            cold_stor_lru_gib: 2.0,
+            pin_ewma_half_life_blocks: 1_800,
+            pin_promote_min_misses: 8.0,
+            pin_hysteresis: 1.5,
+            pin_max_concurrent_jobs: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PacksConfig {
+    /// Finalized blocks coalesced per immutable S3 epoch pack.
+    pub epoch_flush_blocks: u64,
+    /// Epochs between full pointer-index + upper-trie checkpoints (~5 h at 24 × 64 blocks).
+    pub checkpoint_every_epochs: u64,
+    /// Zstd compression level for packed subtree blobs and checkpoints.
+    pub zstd_level: i32,
+    /// Trigger generational GC when a mutable pack's `live_bytes / total_bytes` drops below this.
+    pub gc_live_ratio: f64,
+    /// Minimum pack size (MiB) eligible for GC.
+    pub gc_min_pack_mib: u64,
+    /// Epochs to keep a GC-superseded pack before deleting it (in-flight `ReadView` safety).
+    pub gc_delete_delay_epochs: u64,
+}
+
+impl Default for PacksConfig {
+    fn default() -> Self {
+        Self {
+            epoch_flush_blocks: 64,
+            checkpoint_every_epochs: 24,
+            zstd_level: 3,
+            gc_live_ratio: 0.50,
+            gc_min_pack_mib: 16,
+            gc_delete_delay_epochs: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct S3Config {
+    /// Max concurrent S3 range GETs during BAL prefetch and tile fills.
+    pub max_in_flight: usize,
+    /// Optional token-bucket RPS ceiling (`0` = unlimited for R2/GCS; e.g. `400` for Hetzner).
+    pub max_rps: u32,
+}
+
+impl Default for S3Config {
+    fn default() -> Self {
+        Self { max_in_flight: 64, max_rps: 0 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StateConfig {
+    /// Recent finalized/intermediate node retention window in RAM (blocks).
+    pub retention_blocks: u64,
+    /// Spill older unfinalized layers to NVMe WAL if non-finality exceeds this depth.
+    pub unfinalized_spill_blocks: u64,
+}
+
+impl Default for StateConfig {
+    fn default() -> Self {
+        Self { retention_blocks: 256, unfinalized_spill_blocks: 128 }
+    }
+}

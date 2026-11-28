@@ -18,7 +18,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use ethlight_tile::{build, BuildError, Ref, Source, MAX_TILE};
+use ethlight_tile::{build, BuildError, Ref, Source, SourceError, MAX_TILE};
 use reth_ethereum::{
     provider::ProviderResult,
     storage::{BytecodeReader, HeaderProvider, StateProofProvider, StateProviderBox, StateProviderFactory},
@@ -33,20 +33,19 @@ pub struct RethSource<P> {
 }
 
 impl<P: StateProofProvider> Source for RethSource<P> {
-    fn nodes(&self, level: &[Ref]) -> Vec<Option<Vec<u8>>> {
+    fn nodes(&self, level: &[Ref]) -> Result<Vec<Option<Vec<u8>>>, SourceError> {
         let mut targets: Vec<_> = level.iter().map(|(p, _)| ProofV2Target::new(B256::right_padding_from(&p.pack()))).collect();
         targets.sort_unstable_by(|a, b| a.key_nibbles.cmp(&b.key_nibbles));
         let targets = match self.owner {
             None => MultiProofTargetsV2 { account_targets: targets, ..Default::default() },
             Some(owner) => MultiProofTargetsV2 { storage_targets: B256Map::from_iter([(owner, targets)]), ..Default::default() },
         };
-        // shortcut: a provider error reads as missing nodes (the build fails
-        // its hash check); surface it once the server needs to tell 404 from 500.
         // `true` asks for exact reverted trie nodes, which reth caches per block,
         // instead of recomputing every subtree a revert touched on each call.
-        let Ok(mut proof) = self.state.multiproof_v2(targets, true) else {
-            return vec![None; level.len()];
-        };
+        let mut proof = self
+            .state
+            .multiproof_v2(targets, true)
+            .map_err(|e| SourceError::Backend(e.to_string()))?;
         let found = match self.owner {
             None => proof.account_proofs,
             Some(owner) => proof.storage_proofs.remove(&owner).unwrap_or_default(),
@@ -66,7 +65,7 @@ impl<P: StateProofProvider> Source for RethSource<P> {
                 }
             }
         }
-        level.iter().map(|(p, _)| nodes.remove(p)).collect()
+        Ok(level.iter().map(|(p, _)| nodes.remove(p)).collect())
     }
 }
 
@@ -166,6 +165,7 @@ fn tile<P: StateProviderFactory>(
         Ok(t) => Ok(Some(t.encode())),
         Err(BuildError::Missing(..)) => Ok(None),
         Err(BuildError::Decode(_)) => Err(500),
+        Err(BuildError::Backend(_)) => Err(503),
     }
 }
 
