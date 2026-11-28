@@ -2,20 +2,21 @@
 //! and Tier 2 S3 pack store ([`PackStore`]) (`docs/origin-spec.md` §5).
 //!
 //! Coherence & self-healing invariants:
-//! - Every Tier 1 NVMe entry (both `PinnedStore` and `DiskLru`) is tagged with
-//!   its authoritative Tier 2 [`PackPtr`].
-//! - Reads compare the cached tag against `packs.subtree_ptr(key)` on every hit,
-//!   so stale pre-commit / pre-crash / stale-depth entries can NEVER be served.
-//! - Cache fills check that `packs.subtree_ptr(key)` is still equal to the
-//!   fetched `PackPtr` before writing back.
-//! - Any local NVMe corruption or I/O fault on read self-heals transparently
-//!   from authoritative Tier 2 S3.
+//! - Every Tier 1 NVMe entry (both `PinnedStore` and `DiskLru`) is keyed by its
+//!   immutable Tier 2 [`PackPtr`] content address, so stale pre-commit /
+//!   pre-crash / stale-depth entries can NEVER be served or poison the cache.
+//! - Callers holding a pinned [`FinalizedSnapshot`] pass `Some(ptr)` directly,
+//!   achieving zero-race lookups even across concurrent epoch flushes and
+//!   contract depth splits.
+//! - Any local NVMe corruption or I/O fault on read evicts the corrupt `PackPtr`
+//!   and self-heals transparently from authoritative Tier 2 S3.
 
-use crate::codec::{ContractMeta, SubtreeKey};
+use crate::codec::{ContractMeta, PackPtr, SubtreeKey};
 use crate::nvme::{NvmeTier, RebalancePlan};
 use crate::packs::{EpochBatch, EpochFlushReport, PackStore};
-use crate::store::{FinalizedBackend, ImmutableKind, ObjectStore, StoreError};
+use crate::store::{FinalizedBackend, FinalizedSnapshot, ImmutableKind, ObjectStore, StoreError};
 use alloy_primitives::{Bytes, B256};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -38,7 +39,7 @@ pub struct TieredBackend<S: ObjectStore> {
 
 impl<S: ObjectStore> TieredBackend<S> {
     pub fn new(nvme: Arc<NvmeTier>, packs: Arc<PackStore<S>>) -> Self {
-        let finalized = packs.manifest().finalized_number;
+        let finalized = packs.snapshot().finalized_number;
         Self {
             nvme,
             packs,
@@ -54,81 +55,134 @@ impl<S: ObjectStore> TieredBackend<S> {
         &self.packs
     }
 
+    /// Return the current immutable finalized snapshot from Tier 2 `PackStore`.
+    pub fn snapshot(&self) -> Arc<FinalizedSnapshot> {
+        self.packs.snapshot()
+    }
+
     /// Update the logical block height used for EWMA miss decay accounting.
     pub fn set_current_block(&self, block: u64) {
         self.current_block.fetch_max(block, Ordering::Relaxed);
     }
 
-    /// Durably commit one finalized epoch to S3 Tier 2 first, then apply
-    /// `PackPtr`-tagged write-through updates and tombstone invalidations to Tier 1 NVMe.
+    /// Durably commit one finalized epoch to S3 Tier 2 first, then update
+    /// `PackPtr`-keyed Tier 1 NVMe caches from `prev_snap` -> `report.snapshot`.
     ///
     /// If S3 CAS fencing fails (`StoreError::PreconditionFailed`) or any S3
     /// error occurs before commit, Tier 1 NVMe is left completely untouched.
-    /// If any NVMe write-through fails after S3 commit, the affected key/contract
-    /// is evicted/unpinned so stale data never lingers.
+    /// If any pinned contract changes depth or fails to update on local NVMe,
+    /// it is unpinned cleanly.
     pub fn commit_finalized_epoch(
         &self,
         batch: EpochBatch,
     ) -> Result<EpochFlushReport, StoreError> {
-        let finalized_number = batch.finalized_number;
-        let written_subtrees = batch.subtrees.clone();
-        let deleted_subtrees = batch.deleted_subtrees.clone();
+        let prev_snap = self.packs.snapshot();
+        let written = batch.subtrees.clone();
+        let deleted = batch.deleted_subtrees.clone();
         let meta_updates = batch.contract_meta_updates.clone();
+        let fin_num = batch.finalized_number;
 
         // 1. Durable S3 commit (authoritative).
         let report = self.packs.flush_epoch(batch)?;
-        self.set_current_block(finalized_number);
+        self.set_current_block(fin_num);
 
-        // 2. Sync contract metadata (if a pinned contract changed PackDepth or was
-        //    deleted, unpin first so stale-depth entries never collide).
-        for (owner, meta_opt) in meta_updates {
+        // 2. Unpin any deleted contracts or pinned contracts whose PackDepth changed.
+        for (owner, meta_opt) in &meta_updates {
             match meta_opt {
-                Some(meta) => {
-                    let prev_depth = self.nvme.contract_meta(&owner).map(|m| m.depth);
-                    if prev_depth.is_some_and(|d| d != meta.depth) && self.nvme.is_pinned(owner) {
-                        let _ = self.nvme.unpin_contract(owner);
-                    }
-                    self.nvme.upsert_contract_meta(
-                        owner,
-                        meta.depth,
-                        meta.approx_leaves,
-                        meta.approx_zstd_bytes,
-                    );
-                }
                 None => {
-                    if self.nvme.is_pinned(owner) {
-                        let _ = self.nvme.unpin_contract(owner);
+                    if self.nvme.is_pinned(*owner) {
+                        let _ = self.nvme.unpin_contract(*owner);
                     }
-                    self.nvme.remove_contract_meta(&owner);
+                }
+                Some(new_meta) => {
+                    let prev_depth = prev_snap.contract_meta(owner).map(|m| m.depth);
+                    if prev_depth.is_some_and(|d| d != new_meta.depth)
+                        && self.nvme.is_pinned(*owner)
+                    {
+                        let _ = self.nvme.unpin_contract(*owner);
+                    }
                 }
             }
         }
 
-        // 3. Invalidate deleted/tombstoned subtrees, then write-through updated subtrees
-        //    tagged with their exact committed `PackPtr`.
-        for key in &deleted_subtrees {
-            self.nvme.remove_subtree(key);
+        // 3. Collect per-owner updates for pinned contracts and write-through
+        //    non-pinned blobs (keyed by immutable PackPtr -> cannot poison).
+        let mut pinned_removals: HashMap<B256, Vec<PackPtr>> = HashMap::new();
+        let mut pinned_additions: HashMap<B256, Vec<(PackPtr, &[u8])>> = HashMap::new();
+
+        for key in &deleted {
+            if let SubtreeKey::Storage { owner, .. } = *key {
+                if self.nvme.is_pinned(owner) {
+                    let old_ptr = prev_snap.subtree_ptr(key);
+                    if !old_ptr.is_empty() {
+                        pinned_removals.entry(owner).or_default().push(old_ptr);
+                    }
+                }
+            }
         }
-        for (key, zstd_blob) in &written_subtrees {
-            let ptr = self.packs.subtree_ptr(key);
-            if ptr.is_empty() {
-                self.nvme.remove_subtree(key);
+
+        // Collapse duplicate keys in `written` so the final blob for each key wins.
+        let mut final_written: HashMap<SubtreeKey, &[u8]> = HashMap::with_capacity(written.len());
+        for (key, blob) in &written {
+            final_written.insert(*key, blob.as_slice());
+        }
+
+        for (key, zstd_blob) in final_written {
+            let new_ptr = report.snapshot.subtree_ptr(&key);
+            if new_ptr.is_empty() {
                 continue;
             }
-            if self.nvme.put_subtree_zstd_tagged(*key, ptr, zstd_blob).is_err() {
-                // On any local NVMe write error, remove the stale entry immediately.
-                self.nvme.remove_subtree(key);
+            if let SubtreeKey::Storage { owner, .. } = key {
+                if self.nvme.is_pinned(owner) {
+                    let old_ptr = prev_snap.subtree_ptr(&key);
+                    if !old_ptr.is_empty() && old_ptr != new_ptr {
+                        pinned_removals.entry(owner).or_default().push(old_ptr);
+                    }
+                    pinned_additions.entry(owner).or_default().push((new_ptr, zstd_blob));
+                    continue;
+                }
+            }
+            let _ = self.nvme.put_by_ptr(&key, new_ptr, zstd_blob);
+        }
+
+        let mut affected_pinned: Vec<B256> =
+            pinned_removals.keys().chain(pinned_additions.keys()).copied().collect();
+        affected_pinned.sort();
+        affected_pinned.dedup();
+
+        for owner in affected_pinned {
+            let prev_depth = prev_snap.contract_meta(&owner).map(|m| m.depth);
+            let new_depth = report.snapshot.contract_meta(&owner).map(|m| m.depth);
+            let depth_changed = match (prev_depth, new_depth) {
+                (Some(old_d), Some(new_d)) => old_d != new_d,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if depth_changed {
+                let _ = self.nvme.unpin_contract(owner);
+                continue;
+            }
+            let old_ptrs = pinned_removals.remove(&owner).unwrap_or_default();
+            let new_entries = pinned_additions.remove(&owner).unwrap_or_default();
+            if self.nvme.update_pinned_contract_ptrs(owner, &old_ptrs, &new_entries).is_err() {
+                let _ = self.nvme.unpin_contract(owner);
             }
         }
-        let _ = self.nvme.flush_metadata();
+
+        // 4. Best-effort flush of updated pinned index.
+        let _ = self.nvme.flush_pinned();
 
         Ok(report)
     }
 
-    /// Execute a Pareto rebalance plan: demote evicted contracts from NVMe and
-    /// promote newly selected contracts by fetching their active-depth subtrees
-    /// from Tier 2 S3 with exact `PackPtr` tags.
-    pub fn execute_rebalance(&self, plan: &RebalancePlan) -> Result<RebalanceReport, StoreError> {
+    /// Execute a Pareto rebalance plan against an explicit [`FinalizedSnapshot`]:
+    /// demote evicted contracts from NVMe and promote newly selected contracts
+    /// by fetching their active-depth `PackPtr`s from Tier 2 S3.
+    pub fn execute_rebalance(
+        &self,
+        plan: &RebalancePlan,
+        snap: &FinalizedSnapshot,
+    ) -> Result<RebalanceReport, StoreError> {
         let mut report = RebalanceReport::default();
 
         for &owner in &plan.demote {
@@ -138,27 +192,24 @@ impl<S: ObjectStore> TieredBackend<S> {
         }
 
         for &owner in &plan.promote {
-            let Some(meta) = self.packs.contract_meta(&owner) else {
+            let Some(meta) = snap.contract_meta(&owner) else {
                 continue;
             };
-            self.nvme.upsert_contract_meta(
-                owner,
-                meta.depth,
-                meta.approx_leaves,
-                meta.approx_zstd_bytes,
-            );
-            let ptrs = self.packs.storage_ptrs_for_contract_at_depth(&owner, meta.depth);
-            let mut entries: Vec<(u32, crate::codec::PackPtr, Vec<u8>)> =
-                Vec::with_capacity(ptrs.len());
-            for (key, _expected_ptr) in ptrs {
-                if let SubtreeKey::Storage { prefix, .. } = key {
-                    if let Some((fetched_ptr, blob)) = self.packs.get_subtree_zstd_with_ptr(&key)? {
-                        entries.push((prefix, fetched_ptr, blob));
-                    }
-                }
+            let mut ptrs: Vec<(u32, PackPtr)> = snap
+                .storage
+                .iter()
+                .filter(|((o, d, _), ptr)| *o == owner && *d == meta.depth && !ptr.is_empty())
+                .map(|((_, _, prefix), ptr)| (*prefix, *ptr))
+                .collect();
+            ptrs.sort_by_key(|(prefix, _)| *prefix);
+
+            let mut entries: Vec<(PackPtr, Vec<u8>)> = Vec::with_capacity(ptrs.len());
+            for (_prefix, ptr) in ptrs {
+                let blob = self.packs.get_range_by_ptr(ptr)?;
+                entries.push((ptr, blob));
             }
             if !entries.is_empty() {
-                let stored = self.nvme.pin_contract_tagged(owner, meta.depth, entries)?;
+                let stored = self.nvme.pin_contract_ptrs(owner, entries)?;
                 if stored > 0 && self.nvme.is_pinned(owner) {
                     report.promoted.push(owner);
                     report.bytes_pinned = report.bytes_pinned.saturating_add(stored);
@@ -166,59 +217,65 @@ impl<S: ObjectStore> TieredBackend<S> {
             }
         }
 
-        self.nvme.flush_metadata()?;
+        self.nvme.flush_pinned()?;
         Ok(report)
     }
 }
 
 impl<S: ObjectStore> FinalizedBackend for TieredBackend<S> {
-    fn get_subtree_zstd(&self, key: &SubtreeKey) -> Result<Option<Vec<u8>>, StoreError> {
-        // 0. Consult authoritative Tier 2 PackPtr first.
-        let expected_ptr = self.packs.subtree_ptr(key);
-        if expected_ptr.is_empty() {
+    fn get_subtree_zstd(
+        &self,
+        key: &SubtreeKey,
+        ptr_opt: Option<PackPtr>,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let ptr = match ptr_opt {
+            Some(p) => p,
+            None => self.packs.subtree_ptr(key),
+        };
+        if ptr.is_empty() {
             return Ok(None);
         }
 
-        // 1. Try Tier 1 local NVMe with exact `PackPtr` + BLAKE3 validation (0 S3 GETs on hit).
-        match self.nvme.get_subtree_zstd_checked(key, expected_ptr) {
+        // 1. Try Tier 1 local NVMe by immutable PackPtr (0 S3 GETs on hit).
+        match self.nvme.get_by_ptr(key, ptr) {
             Ok(Some(blob)) => return Ok(Some(blob)),
             Ok(None) => {}
-            // Local NVMe is strictly a rebuildable accelerator: any corrupt or I/O
-            // error evicts the local entry and heals transparently from S3.
+            // Local NVMe is strictly a rebuildable accelerator: evict corrupt entry
+            // and heal transparently from authoritative Tier 2 S3.
             Err(_) => {
-                self.nvme.remove_subtree(key);
+                self.nvme.remove_ptr(key, ptr);
             }
         }
 
         // 2. Cold miss -> strictly 1.0 paced Range GET from Tier 2 S3 PackStore.
-        let Some((fetched_ptr, blob)) = self.packs.get_subtree_zstd_with_ptr(key)? else {
-            return Ok(None);
-        };
+        let blob = self.packs.get_range_by_ptr(ptr)?;
 
         if let SubtreeKey::Storage { owner, .. } = *key {
-            // Sync authoritative contract size/depth before recording miss so
-            // PinPlanner never scores a contract with a placeholder `approx_zstd_bytes = 0`.
-            if let Some(meta) = self.packs.contract_meta(&owner) {
-                self.nvme.upsert_contract_meta(
-                    owner,
-                    meta.depth,
-                    meta.approx_leaves,
-                    meta.approx_zstd_bytes,
-                );
-            }
+            let approx_zstd_bytes = self
+                .packs
+                .contract_meta(&owner)
+                .map_or(blob.len() as u64, |m| m.approx_zstd_bytes);
             let block = self.current_block.load(Ordering::Relaxed);
-            self.nvme.record_storage_miss(owner, block);
+            self.nvme.record_storage_miss(owner, approx_zstd_bytes, block);
         }
 
-        // Only populate Tier 1 NVMe if `fetched_ptr` is still authoritative.
-        if self.packs.subtree_ptr(key) == fetched_ptr {
-            let _ = self.nvme.put_subtree_zstd_tagged(*key, fetched_ptr, &blob);
-        }
+        // Immutable PackPtr key: populating NVMe can never race with newer commits.
+        let _ = self.nvme.put_by_ptr(key, ptr, &blob);
         Ok(Some(blob))
     }
 
-    fn get_immutable(&self, kind: ImmutableKind, hash: &B256) -> Result<Option<Bytes>, StoreError> {
-        self.packs.get_immutable(kind, hash)
+    fn get_immutable(
+        &self,
+        kind: ImmutableKind,
+        hash: &B256,
+        ptr_opt: Option<PackPtr>,
+    ) -> Result<Option<Bytes>, StoreError> {
+        if let Some(p) = ptr_opt {
+            if !p.is_empty() {
+                return self.packs.get_immutable_by_ptr(kind, hash, p).map(Some);
+            }
+        }
+        self.packs.get_immutable(kind, hash, None)
     }
 
     fn contract_meta(&self, owner: &B256) -> Option<ContractMeta> {

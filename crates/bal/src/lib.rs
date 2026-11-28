@@ -13,8 +13,9 @@ pub mod state;
 pub mod store;
 pub mod tiered;
 pub mod trie_upd;
+pub mod trie_util;
 
-pub use codec::{ContractMeta, PackDepth, PackPtr, SubtreeBlob, SubtreeKey};
+pub use codec::{ContractMeta, PackDepth, PackPtr, PinStats, SubtreeBlob, SubtreeKey};
 pub use config::{NvmeConfig, OriginConfig, PacksConfig, S3Config, StateConfig};
 pub use store::{FinalizedBackend, ImmutableKind, MemObjectStore, ObjectBytes, ObjectStore, StoreError};
 pub use tiered::{RebalanceReport, TieredBackend};

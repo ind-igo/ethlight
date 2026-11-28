@@ -1,33 +1,25 @@
-//! Unfinalized layers, 256-block retention, non-finality spill, and pinned
-//! `ReadView` (`docs/origin-spec.md` §6).
+//! Unfinalized layers, 256-block retention, and pinned `ReadView`
+//! (`docs/origin-spec.md` §6).
 //!
 //! Readers pin a single immutable `Arc<ReadView>` via [`BalState::snapshot`]
-//! for the duration of a tile build or BAL application, preventing any TOCTOU
-//! race when finality advances concurrently.
+//! for the duration of a tile build or BAL application. Every `ReadView` embeds
+//! an immutable `Arc<FinalizedSnapshot>` (pointer tables + `ContractMeta` +
+//! upper tries), eliminating TOCTOU races when finality advances or a contract
+//! resplits concurrently.
 
 use crate::codec::{PackDepth, SubtreeBlob, SubtreeKey};
 use crate::config::OriginConfig;
-use crate::store::{FinalizedBackend, ImmutableKind, StoreError};
+use crate::store::{FinalizedBackend, FinalizedSnapshot, ImmutableKind, StoreError};
 use crate::trie_upd::{BlockTransition, StateReader};
+use crate::trie_util::nibbles_prefix_u32;
 use alloy_primitives::{keccak256, Bytes, B256, KECCAK256_EMPTY};
 use alloy_trie::Nibbles;
 use ethlight_tile::{Ref, Source, SourceError};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
-#[cfg(not(unix))]
-use std::io::{Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fmt;
 use std::sync::Arc;
-
-const WAL_MAGIC: [u8; 4] = *b"ELWL";
-const WAL_VERSION: u16 = 1;
-const WAL_HEADER_LEN: usize = 4 + 2 + 2 + 4 + 32; // magic + version + flags + payload_len + blake3
-const MAX_WAL_FRAME_RAW_BYTES: usize = 128 * 1024 * 1024;
-static NEXT_WAL_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned by [`BalState`] mutation operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,12 +32,10 @@ pub enum StateError {
     UnknownAncestor(B256),
     /// Finality target hash is not in the current unfinalized chain.
     UnknownFinalizedBlock(B256),
-    /// Disk/WAL I/O or integrity failure during non-finality spill or recovery.
-    SpillIo(String),
 }
 
-impl std::fmt::Display for StateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for StateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StateError::ParentMismatch { expected, actual } => {
                 write!(f, "parent hash mismatch: expected {expected:#x}, got {actual:#x}")
@@ -55,7 +45,6 @@ impl std::fmt::Display for StateError {
             }
             StateError::UnknownAncestor(h) => write!(f, "unknown reorg ancestor {h:#x}"),
             StateError::UnknownFinalizedBlock(h) => write!(f, "unknown finalized block {h:#x}"),
-            StateError::SpillIo(msg) => write!(f, "non-finality spill I/O error: {msg}"),
         }
     }
 }
@@ -78,10 +67,14 @@ pub struct BlockLayer {
     pub raw_header: Bytes,
     /// Raw RLP-encoded EIP-7928 BAL (`keccak256(raw_bal) == bal_hash`).
     pub raw_bal: Bytes,
+    /// Full MPT transition retained for finalized epoch materialization (avoids
+    /// duplicating unfinalized transitions in a separate ingestor tracker).
+    pub transition: Option<Arc<BlockTransition>>,
 }
 
 impl BlockLayer {
-    /// Construct a [`BlockLayer`] from an applied [`BlockTransition`].
+    /// Construct a [`BlockLayer`] from an applied [`BlockTransition`], retaining
+    /// `Some(Arc::new(transition))` without cloning the transition twice.
     pub fn from_transition(
         number: u64,
         hash: B256,
@@ -95,24 +88,27 @@ impl BlockLayer {
             transition.account_delta.written.len()
                 + transition.storage_deltas.values().map(|d| d.written.len()).sum::<usize>(),
         );
-        for (_, h, rlp) in transition.account_delta.written {
-            nodes.insert(h, Bytes::from(rlp));
+        for (_, h, rlp) in &transition.account_delta.written {
+            nodes.insert(*h, Bytes::from(rlp.clone()));
         }
-        for delta in transition.storage_deltas.into_values() {
-            for (_, h, rlp) in delta.written {
-                nodes.insert(h, Bytes::from(rlp));
+        for delta in transition.storage_deltas.values() {
+            for (_, h, rlp) in &delta.written {
+                nodes.insert(*h, Bytes::from(rlp.clone()));
             }
         }
+        let state_root = transition.new_state_root;
+        let bytecodes = transition.new_bytecodes.clone();
         Self {
             number,
             hash,
             parent_hash,
-            state_root: transition.new_state_root,
+            state_root,
             bal_hash,
             nodes,
-            bytecodes: transition.new_bytecodes,
+            bytecodes,
             raw_header,
             raw_bal,
+            transition: Some(Arc::new(transition)),
         }
     }
 }
@@ -126,7 +122,7 @@ pub struct UpperTrieUpdates {
     pub storage: Vec<((B256, Nibbles), Option<Bytes>)>,
 }
 
-/// Summary returned by [`BalState::advance_finality`] / [`BalState::advance_finality_with_upper`].
+/// Summary returned by [`BalState::advance_finality`] / [`BalState::advance_finality_with_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalityAdvance {
     pub finalized_number: u64,
@@ -136,159 +132,12 @@ pub struct FinalityAdvance {
     pub pruned_nodes: usize,
 }
 
-/// Metadata for a single unfinalized [`BlockLayer`] spilled to `unfinalized.wal`.
-#[derive(Debug, Clone)]
-pub struct SpilledLayerMeta {
-    pub number: u64,
-    pub hash: B256,
-    pub parent_hash: B256,
-    pub state_root: B256,
-    pub bal_hash: B256,
-    pub wal_offset: u64,
-    pub wal_len: u32,
-    node_hashes: Vec<B256>,
-    bytecode_hashes: Vec<B256>,
-}
-
-/// Immutable snapshot of spilled unfinalized layers stored in an append-only
-/// WAL file.
-///
-/// The open [`Arc<File>`] allows active [`ReadView`] snapshots to read via
-/// positional I/O even if a subsequent finality flush unlinks the WAL path.
-#[derive(Debug, Clone)]
-pub struct SpilledLayers {
-    pub wal_path: PathBuf,
-    file: Arc<File>,
-    next_offset: u64,
-    /// Spilled layers in newest-first order (directly below `ReadView::unfinalized`).
-    pub layers: Vec<SpilledLayerMeta>,
-    node_index: HashMap<B256, usize>,
-    bytecode_index: HashMap<B256, usize>,
-    header_index: HashMap<B256, usize>,
-    bal_index: HashMap<B256, usize>,
-}
-
-impl SpilledLayers {
-    fn open_or_create(spill_dir: &Path) -> Result<Self, StateError> {
-        fs::create_dir_all(spill_dir)
-            .map_err(|e| StateError::SpillIo(format!("create spill dir {}: {e}", spill_dir.display())))?;
-        let gen_id = NEXT_WAL_GEN.fetch_add(1, Ordering::Relaxed);
-        let wal_path = spill_dir.join(format!("unfinalized.{gen_id}.wal"));
-        let file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&wal_path)
-            .map_err(|e| StateError::SpillIo(format!("open {}: {e}", wal_path.display())))?;
-        Ok(Self {
-            wal_path,
-            file: Arc::new(file),
-            next_offset: 0,
-            layers: Vec::new(),
-            node_index: HashMap::new(),
-            bytecode_index: HashMap::new(),
-            header_index: HashMap::new(),
-            bal_index: HashMap::new(),
-        })
-    }
-
-    /// Append a newly spilled layer (which is newer than any already-spilled
-    /// layer, because we pop the oldest in-RAM layer as new blocks arrive).
-    fn append_newer(&self, layer: &BlockLayer, zstd_level: i32) -> Result<Self, StateError> {
-        let frame = encode_wal_frame(layer, zstd_level)?;
-        let wal_len: u32 = frame
-            .len()
-            .try_into()
-            .map_err(|_| StateError::SpillIo("spilled layer frame exceeds u32::MAX".into()))?;
-        let wal_offset = self.next_offset;
-
-        write_at_offset(&self.file, wal_offset, &frame)
-            .map_err(|e| StateError::SpillIo(format!("write wal frame at {wal_offset}: {e}")))?;
-
-        let meta = SpilledLayerMeta {
-            number: layer.number,
-            hash: layer.hash,
-            parent_hash: layer.parent_hash,
-            state_root: layer.state_root,
-            bal_hash: layer.bal_hash,
-            wal_offset,
-            wal_len,
-            node_hashes: layer.nodes.keys().copied().collect(),
-            bytecode_hashes: layer.bytecodes.keys().copied().collect(),
-        };
-
-        let mut layers = Vec::with_capacity(self.layers.len() + 1);
-        layers.push(meta);
-        layers.extend(self.layers.iter().cloned());
-
-        let mut out = Self {
-            wal_path: self.wal_path.clone(),
-            file: self.file.clone(),
-            next_offset: wal_offset.saturating_add(wal_len as u64),
-            layers,
-            node_index: HashMap::new(),
-            bytecode_index: HashMap::new(),
-            header_index: HashMap::new(),
-            bal_index: HashMap::new(),
-        };
-        out.rebuild_indexes();
-        Ok(out)
-    }
-
-    fn with_layers(&self, layers: Vec<SpilledLayerMeta>) -> Self {
-        let mut out = Self {
-            wal_path: self.wal_path.clone(),
-            file: self.file.clone(),
-            next_offset: self.next_offset,
-            layers,
-            node_index: HashMap::new(),
-            bytecode_index: HashMap::new(),
-            header_index: HashMap::new(),
-            bal_index: HashMap::new(),
-        };
-        out.rebuild_indexes();
-        out
-    }
-
-    fn rebuild_indexes(&mut self) {
-        self.node_index.clear();
-        self.bytecode_index.clear();
-        self.header_index.clear();
-        self.bal_index.clear();
-        // `layers` is newest-first: first insertion wins so lookups hit newest layer.
-        for (idx, meta) in self.layers.iter().enumerate() {
-            for &h in &meta.node_hashes {
-                self.node_index.entry(h).or_insert(idx);
-            }
-            for &h in &meta.bytecode_hashes {
-                self.bytecode_index.entry(h).or_insert(idx);
-            }
-            self.header_index.entry(meta.hash).or_insert(idx);
-            self.bal_index.entry(meta.bal_hash).or_insert(idx);
-        }
-    }
-
-    /// Read and decode spilled layer at `idx`, validating its BLAKE3 checksum.
-    pub fn read_layer(&self, idx: usize) -> Result<BlockLayer, String> {
-        let meta = self.layers.get(idx).ok_or_else(|| format!("spilled layer index {idx} out of bounds"))?;
-        let mut buf = vec![0u8; meta.wal_len as usize];
-        read_exact_at_offset(&self.file, meta.wal_offset, &mut buf)
-            .map_err(|e| format!("wal read at {}: {e}", meta.wal_offset))?;
-        decode_wal_frame(&buf)
-    }
-
-    fn read_layer_meta(&self, meta: &SpilledLayerMeta) -> Result<BlockLayer, String> {
-        let mut buf = vec![0u8; meta.wal_len as usize];
-        read_exact_at_offset(&self.file, meta.wal_offset, &mut buf)
-            .map_err(|e| format!("wal read at {}: {e}", meta.wal_offset))?;
-        decode_wal_frame(&buf)
-    }
-}
-
 /// Atomic, immutable state snapshot pinned by readers for an entire tile build
 /// or BAL application (`docs/origin-spec.md` §6).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ReadView {
+    /// Versioned finalized snapshot (pointer tables, `ContractMeta`, upper tries).
+    pub finalized: Arc<FinalizedSnapshot>,
     pub finalized_number: u64,
     pub finalized_hash: B256,
     pub finalized_state_root: B256,
@@ -296,29 +145,38 @@ pub struct ReadView {
     pub tip_hash: B256,
     /// Unfinalized blocks from `finalized_hash..=tip_hash` (newest first).
     pub unfinalized: Vec<Arc<BlockLayer>>,
-    /// Overwritten finalized nodes + intermediate nodes from `F+1..=F+k-1`,
+    /// Overwritten finalized nodes + intermediate nodes from `F+1..=F+k`,
     /// mapped as `node_hash -> (expiry_block, raw_rlp_node)`.
     pub retention: Arc<HashMap<B256, (u64, Bytes)>>,
-    /// Finalized upper account trie nodes (`depth < 6`).
-    pub upper_account: Arc<HashMap<Nibbles, Bytes>>,
-    /// Finalized upper storage trie nodes (`depth < contract.pack_depth`).
-    pub upper_storage: Arc<HashMap<(B256, Nibbles), Bytes>>,
-    /// Older unfinalized layers spilled to disk during extended non-finality (newest first).
-    pub spilled: Option<Arc<SpilledLayers>>,
     /// Recent finalized immutable blobs (bytecodes, headers, BALs) cached in RAM for `retention_blocks`.
-    recent_immutables: Arc<HashMap<(ImmutableKind, B256), (u64, Bytes)>>,
+    pub recent_immutables: Arc<HashMap<(ImmutableKind, B256), (u64, Bytes)>>,
+}
+
+impl fmt::Debug for ReadView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadView")
+            .field("manifest_seq", &self.finalized.manifest_seq)
+            .field("authoritative_ptrs", &self.finalized.authoritative_ptrs)
+            .field("finalized_number", &self.finalized_number)
+            .field("finalized_hash", &self.finalized_hash)
+            .field("finalized_state_root", &self.finalized_state_root)
+            .field("tip_number", &self.tip_number)
+            .field("tip_hash", &self.tip_hash)
+            .field("unfinalized_len", &self.unfinalized.len())
+            .field("retention_len", &self.retention.len())
+            .field("recent_immutables_len", &self.recent_immutables.len())
+            .finish()
+    }
 }
 
 impl ReadView {
-    /// Create a fresh [`ReadView`] rooted at finalized block `(number, hash, state_root)`.
-    pub fn new(
-        finalized_number: u64,
-        finalized_hash: B256,
-        finalized_state_root: B256,
-        upper_account: HashMap<Nibbles, Bytes>,
-        upper_storage: HashMap<(B256, Nibbles), Bytes>,
-    ) -> Self {
+    /// Construct a fresh [`ReadView`] directly from an authoritative [`FinalizedSnapshot`].
+    pub fn from_snapshot(finalized: Arc<FinalizedSnapshot>) -> Self {
+        let finalized_number = finalized.finalized_number;
+        let finalized_hash = finalized.finalized_hash;
+        let finalized_state_root = finalized.finalized_state_root;
         Self {
+            finalized,
             finalized_number,
             finalized_hash,
             finalized_state_root,
@@ -326,32 +184,62 @@ impl ReadView {
             tip_hash: finalized_hash,
             unfinalized: Vec::new(),
             retention: Arc::new(HashMap::new()),
-            upper_account: Arc::new(upper_account),
-            upper_storage: Arc::new(upper_storage),
-            spilled: None,
             recent_immutables: Arc::new(HashMap::new()),
         }
     }
 
+    /// Create a lightweight [`ReadView`] rooted at finalized block
+    /// `(number, hash, state_root)` backed by an upper-trie-only snapshot
+    /// (`authoritative_ptrs == false`, for unit tests with mock backends).
+    pub fn new(
+        finalized_number: u64,
+        finalized_hash: B256,
+        finalized_state_root: B256,
+        upper_account: HashMap<Nibbles, Bytes>,
+        upper_storage_flat: HashMap<(B256, Nibbles), Bytes>,
+    ) -> Self {
+        let snap = FinalizedSnapshot::from_upper(
+            finalized_number,
+            finalized_hash,
+            finalized_state_root,
+            upper_account,
+            upper_storage_flat,
+        );
+        Self::from_snapshot(Arc::new(snap))
+    }
+
+    pub fn finalized_number(&self) -> u64 {
+        self.finalized_number
+    }
+
+    pub fn finalized_hash(&self) -> B256 {
+        self.finalized_hash
+    }
+
+    pub fn finalized_state_root(&self) -> B256 {
+        self.finalized_state_root
+    }
+
     /// Current canonical tip state root (from newest unfinalized layer, or finalized root).
     pub fn tip_state_root(&self) -> B256 {
-        if let Some(top) = self.unfinalized.first() {
-            top.state_root
-        } else if let Some(top) = self.spilled.as_ref().and_then(|s| s.layers.first()) {
-            top.state_root
-        } else {
-            self.finalized_state_root
-        }
+        self.unfinalized
+            .first()
+            .map_or(self.finalized_state_root, |top| top.state_root)
     }
 
-    /// Total unfinalized block depth (in-RAM + spilled to WAL).
+    /// Total unfinalized block depth in RAM.
     pub fn unfinalized_depth(&self) -> usize {
-        self.unfinalized.len() + self.spilled_count()
+        self.unfinalized.len()
     }
 
-    /// Number of unfinalized layers currently spilled to disk.
-    pub fn spilled_count(&self) -> usize {
-        self.spilled.as_ref().map_or(0, |s| s.layers.len())
+    /// Return the ascending unfinalized chain `(F+1..=target_hash)` if `target_hash`
+    /// is present in `unfinalized` (or `Some(vec![])` if `target_hash == finalized_hash`).
+    pub fn unfinalized_chain_up_to(&self, target_hash: B256) -> Option<Vec<Arc<BlockLayer>>> {
+        if target_hash == self.finalized_hash {
+            return Some(Vec::new());
+        }
+        let idx = self.unfinalized.iter().position(|l| l.hash == target_hash)?;
+        Some(self.unfinalized[idx..].iter().rev().cloned().collect())
     }
 }
 
@@ -406,19 +294,16 @@ pub struct HealthStatus {
     pub s3_errors: u64,
 }
 
-/// Shared live state manager coordinating finalized storage, upper tries,
-/// unfinalized layers, retention window, non-finality spill, `/head/*` cache,
-/// and `/healthz` metrics.
+/// Shared live state manager coordinating finalized snapshots, unfinalized
+/// layers, 256-block retention, `/head/*` cache, and `/healthz` metrics.
 pub struct BalState<B: FinalizedBackend> {
     backend: B,
     config: OriginConfig,
     /// Readers briefly read-lock and clone `Arc<ReadView>` so each tile build
     /// runs against one consistent snapshot (zero TOCTOU race).
     view: RwLock<Arc<ReadView>>,
-    /// Serializes `push_unfinalized`, `reorg_to`, and `advance_finality`.
+    /// Serializes `push_unfinalized`, `reorg_to`, and `advance_finality_*`.
     write_lock: Mutex<()>,
-    /// Optional local directory for `unfinalized.wal` non-finality spill.
-    spill_dir: Option<PathBuf>,
     /// Cached `/head/*` JSON files.
     pub head_files: RwLock<HeadCache>,
     /// Live health metrics updated by ingest/storage components.
@@ -432,16 +317,9 @@ impl<B: FinalizedBackend> BalState<B> {
             config,
             view: RwLock::new(Arc::new(initial_view)),
             write_lock: Mutex::new(()),
-            spill_dir: None,
             head_files: RwLock::new(HeadCache::default()),
             health_metrics: RwLock::new(HealthMetrics::default()),
         }
-    }
-
-    /// Enable non-finality spill to `unfinalized.wal` inside `spill_dir`.
-    pub fn with_spill_dir(mut self, spill_dir: PathBuf) -> Self {
-        self.spill_dir = Some(spill_dir);
-        self
     }
 
     pub fn backend(&self) -> &B {
@@ -457,6 +335,12 @@ impl<B: FinalizedBackend> BalState<B> {
         Arc::clone(&self.view.read())
     }
 
+    /// Return the ascending unfinalized chain `(F+1..=target_hash)` from the
+    /// current snapshot, or `None` if `target_hash` is not on the canonical chain.
+    pub fn unfinalized_chain_up_to(&self, target_hash: B256) -> Option<Vec<Arc<BlockLayer>>> {
+        self.snapshot().unfinalized_chain_up_to(target_hash)
+    }
+
     /// Pin a [`PinnedTileSource`] for account (`owner: None`) or storage
     /// (`owner: Some(owner_hash)`) tile building.
     pub fn tile_source(&self, owner: Option<B256>) -> PinnedTileSource<'_, B> {
@@ -464,7 +348,11 @@ impl<B: FinalizedBackend> BalState<B> {
     }
 
     /// Build a [`PinnedTileSource`] over an already-pinned [`Arc<ReadView>`].
-    pub fn tile_source_for_view(&self, view: Arc<ReadView>, owner: Option<B256>) -> PinnedTileSource<'_, B> {
+    pub fn tile_source_for_view(
+        &self,
+        view: Arc<ReadView>,
+        owner: Option<B256>,
+    ) -> PinnedTileSource<'_, B> {
         PinnedTileSource {
             inner: PinnedLookup::new(&self.backend, view),
             owner,
@@ -486,9 +374,8 @@ impl<B: FinalizedBackend> BalState<B> {
 
     /// Append a verified unfinalized block layer on top of the current tip.
     ///
-    /// When `unfinalized.len() > config.state.unfinalized_spill_blocks` and a
-    /// `spill_dir` is configured, older unfinalized layers are spilled to
-    /// `<spill_dir>/unfinalized.wal` while remaining fully queryable.
+    /// If `unfinalized.len() >= config.state.max_unfinalized_blocks`, logs a
+    /// warning and marks health status degraded without blocking reads or ingest.
     pub fn push_unfinalized(&self, layer: BlockLayer) -> Result<(), StateError> {
         let _w = self.write_lock.lock();
         let current = Arc::clone(&self.view.read());
@@ -513,34 +400,26 @@ impl<B: FinalizedBackend> BalState<B> {
         new_unfinalized.push(Arc::new(layer));
         new_unfinalized.extend(current.unfinalized.iter().cloned());
 
-        let mut new_spilled = current.spilled.clone();
-        let spill_limit = self.config.state.unfinalized_spill_blocks as usize;
-        if let Some(ref spill_dir) = self.spill_dir {
-            if spill_limit > 0 && new_unfinalized.len() > spill_limit {
-                let mut spilled = match new_spilled.as_ref() {
-                    Some(existing) => (**existing).clone(),
-                    None => SpilledLayers::open_or_create(spill_dir)?,
-                };
-                while new_unfinalized.len() > spill_limit {
-                    let oldest = new_unfinalized.pop().expect("len > spill_limit > 0");
-                    spilled = spilled.append_newer(&oldest, self.config.packs.zstd_level)?;
-                }
-                new_spilled = Some(Arc::new(spilled));
-            }
+        let max_unfin = self.config.state.max_unfinalized_blocks as usize;
+        if new_unfinalized.len() >= max_unfin {
+            tracing::warn!(
+                unfinalized_depth = new_unfinalized.len(),
+                max_unfinalized_blocks = max_unfin,
+                tip_number = new_tip_num,
+                "unfinalized block depth reached limit; reporting degraded health"
+            );
         }
 
         let new_view = ReadView {
+            finalized: Arc::clone(&current.finalized),
             finalized_number: current.finalized_number,
             finalized_hash: current.finalized_hash,
             finalized_state_root: current.finalized_state_root,
             tip_number: new_tip_num,
             tip_hash: new_tip_hash,
             unfinalized: new_unfinalized,
-            retention: current.retention.clone(),
-            upper_account: current.upper_account.clone(),
-            upper_storage: current.upper_storage.clone(),
-            spilled: new_spilled,
-            recent_immutables: current.recent_immutables.clone(),
+            retention: Arc::clone(&current.retention),
+            recent_immutables: Arc::clone(&current.recent_immutables),
         };
 
         let _old_view = std::mem::replace(&mut *self.view.write(), Arc::new(new_view));
@@ -548,9 +427,7 @@ impl<B: FinalizedBackend> BalState<B> {
     }
 
     /// Reorg the unfinalized chain back to `ancestor_hash`, cleanly dropping
-    /// all orphaned RAM (and spilled) layers above it.
-    ///
-    /// Returns the number of dropped layers.
+    /// all orphaned layers above it. Returns the number of dropped layers.
     pub fn reorg_to(&self, ancestor_hash: B256) -> Result<usize, StateError> {
         let _w = self.write_lock.lock();
         let current = Arc::clone(&self.view.read());
@@ -559,81 +436,72 @@ impl<B: FinalizedBackend> BalState<B> {
             return Ok(0);
         }
 
-        // Case 1: ancestor is an in-RAM unfinalized layer.
+        // Case 1: ancestor is an unfinalized layer.
         if let Some(idx) = current.unfinalized.iter().position(|l| l.hash == ancestor_hash) {
             let kept = current.unfinalized[idx..].to_vec();
             let tip = &kept[0];
             let new_view = ReadView {
+                finalized: Arc::clone(&current.finalized),
                 finalized_number: current.finalized_number,
                 finalized_hash: current.finalized_hash,
                 finalized_state_root: current.finalized_state_root,
                 tip_number: tip.number,
                 tip_hash: tip.hash,
                 unfinalized: kept,
-                retention: current.retention.clone(),
-                upper_account: current.upper_account.clone(),
-                upper_storage: current.upper_storage.clone(),
-                spilled: current.spilled.clone(),
-                recent_immutables: current.recent_immutables.clone(),
+                retention: Arc::clone(&current.retention),
+                recent_immutables: Arc::clone(&current.recent_immutables),
             };
-            *self.view.write() = Arc::new(new_view);
+            let _old_view = std::mem::replace(&mut *self.view.write(), Arc::new(new_view));
             return Ok(idx);
         }
 
-        // Case 2: ancestor is a spilled unfinalized layer.
-        if let Some(ref spilled) = current.spilled {
-            if let Some(s_idx) = spilled.layers.iter().position(|m| m.hash == ancestor_hash) {
-                let dropped = current.unfinalized.len() + s_idx;
-                let kept_spilled = spilled.with_layers(spilled.layers[s_idx..].to_vec());
-                let tip = &kept_spilled.layers[0];
-                let new_view = ReadView {
-                    finalized_number: current.finalized_number,
-                    finalized_hash: current.finalized_hash,
-                    finalized_state_root: current.finalized_state_root,
-                    tip_number: tip.number,
-                    tip_hash: tip.hash,
-                    unfinalized: Vec::new(),
-                    retention: current.retention.clone(),
-                    upper_account: current.upper_account.clone(),
-                    upper_storage: current.upper_storage.clone(),
-                    spilled: Some(Arc::new(kept_spilled)),
-                    recent_immutables: current.recent_immutables.clone(),
-                };
-                *self.view.write() = Arc::new(new_view);
-                return Ok(dropped);
-            }
-        }
-
-        // Case 3: ancestor is `finalized_hash` — drop all unfinalized layers.
+        // Case 2: ancestor is `finalized_hash` — drop all unfinalized layers.
         if ancestor_hash == current.finalized_hash {
-            let dropped = current.unfinalized_depth();
-            if let Some(ref spilled) = current.spilled {
-                let _ = fs::remove_file(&spilled.wal_path);
-            }
+            let dropped = current.unfinalized.len();
             let new_view = ReadView {
+                finalized: Arc::clone(&current.finalized),
                 finalized_number: current.finalized_number,
                 finalized_hash: current.finalized_hash,
                 finalized_state_root: current.finalized_state_root,
                 tip_number: current.finalized_number,
                 tip_hash: current.finalized_hash,
                 unfinalized: Vec::new(),
-                retention: current.retention.clone(),
-                upper_account: current.upper_account.clone(),
-                upper_storage: current.upper_storage.clone(),
-                spilled: None,
-                recent_immutables: current.recent_immutables.clone(),
+                retention: Arc::clone(&current.retention),
+                recent_immutables: Arc::clone(&current.recent_immutables),
             };
-            *self.view.write() = Arc::new(new_view);
+            let _old_view = std::mem::replace(&mut *self.view.write(), Arc::new(new_view));
             return Ok(dropped);
         }
 
         Err(StateError::UnknownAncestor(ancestor_hash))
     }
 
-    /// Advance finality from `F` to `finalized_hash` (`F+k`), retaining both
-    /// `overwritten_finalized_nodes` and intermediate nodes created in
-    /// `F+1..=F+k-1` in `retention` until `expiry = finalized_number + retention_blocks`,
-    /// pruning expired entries, and atomically publishing the new `Arc<ReadView>`.
+    /// Advance finality from `F` to `finalized_hash` (`F+k`) and atomically
+    /// install `new_snapshot` in the same `ReadView` swap.
+    ///
+    /// Both `overwritten_finalized_nodes` (caller-supplied overwritten upper and
+    /// bottom-subtree nodes) and all nodes from `F+1..=F+k` are retained until
+    /// `batch_expiry = new_finalized_number + retention_blocks` (never per-layer
+    /// expiry, guaranteeing nodes created at `F+1` that remained live at `F+k-1`
+    /// stay servable for the full retention window).
+    pub fn advance_finality_with_snapshot(
+        &self,
+        finalized_hash: B256,
+        new_snapshot: Arc<FinalizedSnapshot>,
+        overwritten_finalized_nodes: impl IntoIterator<Item = (B256, Bytes)>,
+    ) -> Result<FinalityAdvance, StateError> {
+        let _w = self.write_lock.lock();
+        let current = Arc::clone(&self.view.read());
+        self.advance_finality_locked(
+            current,
+            finalized_hash,
+            new_snapshot,
+            overwritten_finalized_nodes,
+        )
+    }
+
+    /// Advance finality from `F` to `finalized_hash` (`F+k`) without changing
+    /// upper tries (convenience helper for unit tests).
     pub fn advance_finality(
         &self,
         finalized_hash: B256,
@@ -646,8 +514,9 @@ impl<B: FinalizedBackend> BalState<B> {
         )
     }
 
-    /// Advance finality from `F` to `finalized_hash` (`F+k`) and atomically
-    /// apply finalized upper-trie updates alongside retention + pruning.
+    /// Advance finality from `F` to `finalized_hash` (`F+k`) by applying
+    /// `upper_updates` onto a cloned [`FinalizedSnapshot`] (for unit tests with
+    /// mock backends), retaining any overwritten upper nodes automatically.
     pub fn advance_finality_with_upper(
         &self,
         finalized_hash: B256,
@@ -667,70 +536,69 @@ impl<B: FinalizedBackend> BalState<B> {
             });
         }
 
-        // Locate `finalized_hash` across RAM unfinalized layers and spilled layers.
-        // Recall both `unfinalized` and `spilled.layers` are stored newest-first,
-        // with `unfinalized` sitting directly above `spilled`.
-        enum FoundAt {
-            Ram(usize),
-            Spilled(usize),
+        let Some(idx) = current.unfinalized.iter().position(|l| l.hash == finalized_hash) else {
+            return Err(StateError::UnknownFinalizedBlock(finalized_hash));
+        };
+        let target_layer = &current.unfinalized[idx];
+
+        let mut next_snap = (*current.finalized).clone();
+        next_snap.finalized_number = target_layer.number;
+        next_snap.finalized_hash = finalized_hash;
+        next_snap.finalized_state_root = target_layer.state_root;
+
+        let mut all_overwritten: Vec<(B256, Bytes)> =
+            overwritten_finalized_nodes.into_iter().collect();
+
+        for (path, update) in upper_updates.account {
+            let prev = match update {
+                Some(bytes) => {
+                    if next_snap.upper_account.get(&path) == Some(&bytes) {
+                        None
+                    } else {
+                        next_snap.upper_account.insert(path, bytes)
+                    }
+                }
+                None => next_snap.upper_account.remove(&path),
+            };
+            if let Some(old_bytes) = prev {
+                all_overwritten.push((keccak256(&old_bytes), old_bytes));
+            }
         }
-        let found = if let Some(idx) = current.unfinalized.iter().position(|l| l.hash == finalized_hash) {
-            FoundAt::Ram(idx)
-        } else if let Some(s_idx) = current
-            .spilled
-            .as_ref()
-            .and_then(|s| s.layers.iter().position(|m| m.hash == finalized_hash))
-        {
-            FoundAt::Spilled(s_idx)
-        } else {
+
+        for ((owner, path), update) in upper_updates.storage {
+            if let Some(old_bytes) = next_snap.apply_upper_storage_update(owner, path, update) {
+                all_overwritten.push((keccak256(&old_bytes), old_bytes));
+            }
+        }
+
+        self.advance_finality_locked(current, finalized_hash, Arc::new(next_snap), all_overwritten)
+    }
+
+    fn advance_finality_locked(
+        &self,
+        current: Arc<ReadView>,
+        finalized_hash: B256,
+        new_snapshot: Arc<FinalizedSnapshot>,
+        overwritten_finalized_nodes: impl IntoIterator<Item = (B256, Bytes)>,
+    ) -> Result<FinalityAdvance, StateError> {
+        if finalized_hash == current.finalized_hash {
+            return Ok(FinalityAdvance {
+                finalized_number: current.finalized_number,
+                finalized_hash,
+                finalized_layers: 0,
+                retained_nodes: 0,
+                pruned_nodes: 0,
+            });
+        }
+
+        let Some(idx) = current.unfinalized.iter().position(|l| l.hash == finalized_hash) else {
             return Err(StateError::UnknownFinalizedBlock(finalized_hash));
         };
 
-        // Collect newly finalized layers in ascending block order (F+1 ..= F+k)
-        // and determine remaining unfinalized RAM + spilled layers.
-        let mut finalized_chain: Vec<Arc<BlockLayer>> = Vec::new();
-        let remaining_unfinalized: Vec<Arc<BlockLayer>>;
-        let remaining_spilled: Option<Arc<SpilledLayers>>;
-        let mut unlink_old_wal: Option<PathBuf> = None;
-
-        match found {
-            FoundAt::Ram(idx) => {
-                // Every spilled layer is strictly older than `unfinalized[idx]`,
-                // so all spilled layers are finalized.
-                if let Some(ref spilled) = current.spilled {
-                    for meta in spilled.layers.iter().rev() {
-                        let layer = spilled
-                            .read_layer_meta(meta)
-                            .map_err(StateError::SpillIo)?;
-                        finalized_chain.push(Arc::new(layer));
-                    }
-                    unlink_old_wal = Some(spilled.wal_path.clone());
-                }
-                // `unfinalized[idx..]` in reverse gives ascending order up to `F+k`.
-                for layer in current.unfinalized[idx..].iter().rev() {
-                    finalized_chain.push(Arc::clone(layer));
-                }
-                remaining_unfinalized = current.unfinalized[..idx].to_vec();
-                remaining_spilled = None;
-            }
-            FoundAt::Spilled(s_idx) => {
-                let spilled = current.spilled.as_ref().expect("found in spilled");
-                for meta in spilled.layers[s_idx..].iter().rev() {
-                    let layer = spilled
-                        .read_layer_meta(meta)
-                        .map_err(StateError::SpillIo)?;
-                    finalized_chain.push(Arc::new(layer));
-                }
-                remaining_unfinalized = current.unfinalized.clone();
-                if s_idx == 0 {
-                    unlink_old_wal = Some(spilled.wal_path.clone());
-                    remaining_spilled = None;
-                } else {
-                    remaining_spilled =
-                        Some(Arc::new(spilled.with_layers(spilled.layers[..s_idx].to_vec())));
-                }
-            }
-        }
+        // Newly finalized layers in ascending block order (F+1..=F+k).
+        let finalized_chain: Vec<Arc<BlockLayer>> =
+            current.unfinalized[idx..].iter().rev().cloned().collect();
+        let remaining_unfinalized = current.unfinalized[..idx].to_vec();
 
         let target_layer = finalized_chain
             .last()
@@ -739,117 +607,72 @@ impl<B: FinalizedBackend> BalState<B> {
         let new_finalized_state_root = target_layer.state_root;
         let finalized_layers = finalized_chain.len();
 
-        // Tag nodes superseded across `F -> F+k` with `expiry = new_finalized_number + retention_blocks`.
-        // Using `new_finalized_number` guarantees that a node created at `F+1` (or from `F`)
-        // that remained live through `F+k-1` is never prematurely evicted before `F+k-1`
-        // leaves the retention window.
+        // Tag ALL nodes superseded or created across `F -> F+k` with uniform
+        // `batch_expiry = new_finalized_number + retention_blocks`. Never use
+        // per-layer expiry: a node introduced at `F+1` can remain live through
+        // `F+k-1` and must remain servable until `F+k-1` exits the retention window.
         let batch_expiry = new_finalized_number.saturating_add(self.config.state.retention_blocks);
 
         let mut new_retention = (*current.retention).clone();
         let mut retained_nodes = 0usize;
 
-        let mut insert_retained = |hash: B256, bytes: Bytes, expiry: u64| {
+        let mut insert_retained = |hash: B256, bytes: Bytes| {
             new_retention
                 .entry(hash)
                 .and_modify(|(exp, existing)| {
-                    if expiry > *exp {
-                        *exp = expiry;
+                    if batch_expiry > *exp {
+                        *exp = batch_expiry;
                     }
                     *existing = bytes.clone();
                 })
                 .or_insert_with(|| {
                     retained_nodes += 1;
-                    (expiry, bytes)
+                    (batch_expiry, bytes)
                 });
         };
 
-        // 1. Retain caller-supplied overwritten finalized nodes (e.g. bottom-subtree nodes).
+        // 1. Retain caller-supplied overwritten finalized nodes (upper + bottom subtrees).
         for (h, bytes) in overwritten_finalized_nodes {
-            insert_retained(h, bytes, batch_expiry);
+            insert_retained(h, bytes);
         }
 
-        // 2. Retain finalized layers' trie nodes whose retention window has not already expired.
-        //    Including the tip finalized layer (`F+k`) guarantees mid-epoch finality advances
-        //    before an S3 flush never lose `F+k`'s nodes, while per-layer expiry bounds RAM
-        //    during recovery from long non-finality.
+        // 2. Retain every node from all newly finalized layers (`F+1..=F+k`) with `batch_expiry`.
         for layer in &finalized_chain {
-            let layer_exp = layer.number.saturating_add(self.config.state.retention_blocks);
-            if layer_exp < new_finalized_number {
-                continue;
-            }
             for (&h, bytes) in &layer.nodes {
-                insert_retained(h, bytes.clone(), layer_exp);
+                insert_retained(h, bytes.clone());
             }
         }
 
-        // 3. Apply upper-trie updates, automatically retaining any overwritten upper nodes.
-        let new_upper_account = if upper_updates.account.is_empty() {
-            current.upper_account.clone()
-        } else {
-            let mut map = (*current.upper_account).clone();
-            for (path, update) in upper_updates.account {
-                let prev = match update {
-                    Some(bytes) => {
-                        if map.get(&path) == Some(&bytes) {
-                            None
-                        } else {
-                            map.insert(path, bytes)
-                        }
-                    }
-                    None => map.remove(&path),
-                };
-                if let Some(old_bytes) = prev {
-                    insert_retained(keccak256(&old_bytes), old_bytes, batch_expiry);
-                }
-            }
-            Arc::new(map)
-        };
-
-        let new_upper_storage = if upper_updates.storage.is_empty() {
-            current.upper_storage.clone()
-        } else {
-            let mut map = (*current.upper_storage).clone();
-            for (key, update) in upper_updates.storage {
-                let prev = match update {
-                    Some(bytes) => {
-                        if map.get(&key) == Some(&bytes) {
-                            None
-                        } else {
-                            map.insert(key, bytes)
-                        }
-                    }
-                    None => map.remove(&key),
-                };
-                if let Some(old_bytes) = prev {
-                    insert_retained(keccak256(&old_bytes), old_bytes, batch_expiry);
-                }
-            }
-            Arc::new(map)
-        };
-
-        // 4. Prune expired retention entries (`expiry < new_finalized_number`).
+        // 3. Prune expired retention entries (`expiry < new_finalized_number`).
         let before_prune = new_retention.len();
         new_retention.retain(|_, (exp, _)| *exp >= new_finalized_number);
         let pruned_nodes = before_prune - new_retention.len();
 
-        // 5. Retain recent finalized immutable blobs (headers, BALs, bytecodes) in RAM
-        //    for `retention_blocks` (`docs/origin-spec.md` §4.1) and prune expired entries.
+        // 4. Retain recent finalized immutable blobs (headers, BALs, bytecodes) in RAM
+        //    until `batch_expiry` and prune expired entries.
         let mut new_immutables = (*current.recent_immutables).clone();
         for layer in &finalized_chain {
-            let exp = layer.number.saturating_add(self.config.state.retention_blocks);
             if !layer.raw_header.is_empty() {
-                new_immutables.insert((ImmutableKind::Header, layer.hash), (exp, layer.raw_header.clone()));
+                new_immutables.insert(
+                    (ImmutableKind::Header, layer.hash),
+                    (batch_expiry, layer.raw_header.clone()),
+                );
             }
             if !layer.raw_bal.is_empty() {
-                new_immutables.insert((ImmutableKind::Bal, layer.bal_hash), (exp, layer.raw_bal.clone()));
+                new_immutables.insert(
+                    (ImmutableKind::Bal, layer.bal_hash),
+                    (batch_expiry, layer.raw_bal.clone()),
+                );
             }
             for (&code_hash, code) in &layer.bytecodes {
-                new_immutables.insert((ImmutableKind::Bytecode, code_hash), (exp, code.clone()));
+                new_immutables
+                    .insert((ImmutableKind::Bytecode, code_hash), (batch_expiry, code.clone()));
             }
         }
         new_immutables.retain(|_, (exp, _)| *exp >= new_finalized_number);
 
         let new_view = ReadView {
+            finalized: new_snapshot,
             finalized_number: new_finalized_number,
             finalized_hash,
             finalized_state_root: new_finalized_state_root,
@@ -857,21 +680,12 @@ impl<B: FinalizedBackend> BalState<B> {
             tip_hash: current.tip_hash,
             unfinalized: remaining_unfinalized,
             retention: Arc::new(new_retention),
-            upper_account: new_upper_account,
-            upper_storage: new_upper_storage,
-            spilled: remaining_spilled,
             recent_immutables: Arc::new(new_immutables),
         };
 
         // Atomic swap: drop the previous `Arc<ReadView>` outside the write lock
-        // so large retention/spilled maps never deallocate while readers block.
+        // so large retention maps never deallocate while readers block.
         let _old_view = std::mem::replace(&mut *self.view.write(), Arc::new(new_view));
-
-        // Safe to unlink old WAL path on Unix: any old `ReadView` still holds
-        // its own open `Arc<File>` descriptor to the old inode.
-        if let Some(wal_path) = unlink_old_wal {
-            let _ = fs::remove_file(wal_path);
-        }
 
         Ok(FinalityAdvance {
             finalized_number: new_finalized_number,
@@ -882,123 +696,78 @@ impl<B: FinalizedBackend> BalState<B> {
         })
     }
 
-    /// Fetch bytecode by `code_hash`, checking unfinalized layers -> spilled
-    /// layers -> recent immutable RAM cache -> `FinalizedBackend`, and verifying
-    /// `keccak256(bytes) == code_hash`.
-    pub fn get_bytecode(&self, code_hash: &B256) -> Result<Option<Bytes>, StoreError> {
-        if *code_hash == KECCAK256_EMPTY {
+    /// Unified immutable lookup across unfinalized layers -> recent immutable RAM
+    /// cache -> pinned `FinalizedSnapshot` pointer + `FinalizedBackend`, always
+    /// verifying `keccak256(bytes) == *hash`.
+    fn get_immutable(&self, kind: ImmutableKind, hash: &B256) -> Result<Option<Bytes>, StoreError> {
+        if kind == ImmutableKind::Bytecode && *hash == KECCAK256_EMPTY {
             return Ok(Some(Bytes::new()));
         }
         let view = self.snapshot();
+
         for layer in &view.unfinalized {
-            if let Some(code) = layer.bytecodes.get(code_hash) {
-                if keccak256(code) == *code_hash {
-                    return Ok(Some(code.clone()));
+            let found = match kind {
+                ImmutableKind::Bytecode => layer.bytecodes.get(hash),
+                ImmutableKind::Header => {
+                    (layer.hash == *hash && !layer.raw_header.is_empty()).then_some(&layer.raw_header)
+                }
+                ImmutableKind::Bal => {
+                    (layer.bal_hash == *hash && !layer.raw_bal.is_empty()).then_some(&layer.raw_bal)
+                }
+            };
+            if let Some(bytes) = found {
+                if keccak256(bytes) == *hash {
+                    return Ok(Some(bytes.clone()));
                 }
             }
         }
-        if let Some(ref spilled) = view.spilled {
-            if let Some(&idx) = spilled.bytecode_index.get(code_hash) {
-                let layer = spilled.read_layer(idx).map_err(StoreError::Backend)?;
-                if let Some(code) = layer.bytecodes.get(code_hash) {
-                    if keccak256(code) == *code_hash {
-                        return Ok(Some(code.clone()));
-                    }
-                }
+
+        if let Some((_, bytes)) = view.recent_immutables.get(&(kind, *hash)) {
+            if keccak256(bytes) == *hash {
+                return Ok(Some(bytes.clone()));
             }
         }
-        if let Some((_, code)) = view.recent_immutables.get(&(ImmutableKind::Bytecode, *code_hash)) {
-            if keccak256(code) == *code_hash {
-                return Ok(Some(code.clone()));
+
+        let ptr_opt = if view.finalized.authoritative_ptrs {
+            let ptr = view.finalized.immutable_ptr(kind, hash);
+            if ptr.is_empty() {
+                return Ok(None);
             }
-        }
-        match self.backend.get_immutable(ImmutableKind::Bytecode, code_hash) {
-            Ok(Some(code)) => {
-                if keccak256(&code) == *code_hash {
-                    Ok(Some(code))
+            Some(ptr)
+        } else {
+            None
+        };
+
+        match self.backend.get_immutable(kind, hash, ptr_opt) {
+            Ok(Some(bytes)) => {
+                if keccak256(&bytes) == *hash {
+                    Ok(Some(bytes))
                 } else {
                     Err(StoreError::Backend(format!(
-                        "corrupt finalized bytecode hash mismatch for {code_hash:#x}"
+                        "corrupt finalized {kind:?} hash mismatch for {hash:#x}"
                     )))
                 }
             }
             Ok(None) | Err(StoreError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Fetch bytecode by `code_hash`, verifying `keccak256(bytes) == code_hash`.
+    pub fn get_bytecode(&self, code_hash: &B256) -> Result<Option<Bytes>, StoreError> {
+        self.get_immutable(ImmutableKind::Bytecode, code_hash)
     }
 
     /// Fetch a canonical RLP execution header by `block_hash`, verifying
     /// `keccak256(raw_header) == block_hash`.
     pub fn get_header(&self, block_hash: &B256) -> Result<Option<Bytes>, StoreError> {
-        let view = self.snapshot();
-        for layer in &view.unfinalized {
-            if layer.hash == *block_hash && !layer.raw_header.is_empty() && keccak256(&layer.raw_header) == *block_hash {
-                return Ok(Some(layer.raw_header.clone()));
-            }
-        }
-        if let Some(ref spilled) = view.spilled {
-            if let Some(&idx) = spilled.header_index.get(block_hash) {
-                let layer = spilled.read_layer(idx).map_err(StoreError::Backend)?;
-                if !layer.raw_header.is_empty() && keccak256(&layer.raw_header) == *block_hash {
-                    return Ok(Some(layer.raw_header));
-                }
-            }
-        }
-        if let Some((_, header)) = view.recent_immutables.get(&(ImmutableKind::Header, *block_hash)) {
-            if keccak256(header) == *block_hash {
-                return Ok(Some(header.clone()));
-            }
-        }
-        match self.backend.get_immutable(ImmutableKind::Header, block_hash) {
-            Ok(Some(header)) => {
-                if keccak256(&header) == *block_hash {
-                    Ok(Some(header))
-                } else {
-                    Err(StoreError::Backend(format!(
-                        "corrupt finalized header hash mismatch for {block_hash:#x}"
-                    )))
-                }
-            }
-            Ok(None) | Err(StoreError::NotFound(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
+        self.get_immutable(ImmutableKind::Header, block_hash)
     }
 
     /// Fetch a raw RLP EIP-7928 BAL by `bal_hash`, verifying
     /// `keccak256(raw_bal) == bal_hash`.
     pub fn get_bal(&self, bal_hash: &B256) -> Result<Option<Bytes>, StoreError> {
-        let view = self.snapshot();
-        for layer in &view.unfinalized {
-            if layer.bal_hash == *bal_hash && !layer.raw_bal.is_empty() && keccak256(&layer.raw_bal) == *bal_hash {
-                return Ok(Some(layer.raw_bal.clone()));
-            }
-        }
-        if let Some(ref spilled) = view.spilled {
-            if let Some(&idx) = spilled.bal_index.get(bal_hash) {
-                let layer = spilled.read_layer(idx).map_err(StoreError::Backend)?;
-                if !layer.raw_bal.is_empty() && keccak256(&layer.raw_bal) == *bal_hash {
-                    return Ok(Some(layer.raw_bal));
-                }
-            }
-        }
-        if let Some((_, bal)) = view.recent_immutables.get(&(ImmutableKind::Bal, *bal_hash)) {
-            if keccak256(bal) == *bal_hash {
-                return Ok(Some(bal.clone()));
-            }
-        }
-        match self.backend.get_immutable(ImmutableKind::Bal, bal_hash) {
-            Ok(Some(bal)) => {
-                if keccak256(&bal) == *bal_hash {
-                    Ok(Some(bal))
-                } else {
-                    Err(StoreError::Backend(format!(
-                        "corrupt finalized BAL hash mismatch for {bal_hash:#x}"
-                    )))
-                }
-            }
-            Ok(None) | Err(StoreError::NotFound(_)) => Ok(None),
-            Err(e) => Err(e),
-        }
+        self.get_immutable(ImmutableKind::Bal, bal_hash)
     }
 
     /// Update `/head/bootstrap/<cp>` payload.
@@ -1035,9 +804,11 @@ impl<B: FinalizedBackend> BalState<B> {
     pub fn health_status(&self) -> HealthStatus {
         let view = self.snapshot();
         let m = self.health_metrics.read().clone();
+        let unfin_over_cap =
+            view.unfinalized.len() >= self.config.state.max_unfinalized_blocks as usize;
         let status = if m.halted {
             "halted"
-        } else if m.degraded {
+        } else if m.degraded || unfin_over_cap {
             "degraded"
         } else {
             "ok"
@@ -1051,7 +822,7 @@ impl<B: FinalizedBackend> BalState<B> {
             finalized_block: view.finalized_number,
             finalized_hash: view.finalized_hash,
             unfinalized_depth: view.unfinalized_depth(),
-            spilled_layers: view.spilled_count(),
+            spilled_layers: 0,
             retention_nodes: view.retention.len(),
             lag_blocks: m.lag_blocks,
             pinned_contracts: m.pinned_contracts,
@@ -1062,13 +833,12 @@ impl<B: FinalizedBackend> BalState<B> {
     }
 }
 
-/// Shared lookup core backed by one pinned [`Arc<ReadView>`] + per-request
-/// decoded-subtree and spilled-layer caches.
+/// Shared lookup core backed strictly by one pinned [`Arc<ReadView>`] +
+/// per-request decoded-subtree cache (zero live `PackStore` index reads).
 struct PinnedLookup<'a, B: FinalizedBackend> {
     backend: &'a B,
     view: Arc<ReadView>,
     subtree_cache: Mutex<HashMap<SubtreeKey, Option<HashMap<B256, Bytes>>>>,
-    spilled_cache: Mutex<HashMap<usize, Arc<BlockLayer>>>,
 }
 
 impl<'a, B: FinalizedBackend> PinnedLookup<'a, B> {
@@ -1077,16 +847,14 @@ impl<'a, B: FinalizedBackend> PinnedLookup<'a, B> {
             backend,
             view,
             subtree_cache: Mutex::new(HashMap::new()),
-            spilled_cache: Mutex::new(HashMap::new()),
         }
     }
 
     /// Hint-free node lookup (`docs/origin-spec.md` §6):
-    /// 1. `unfinalized` (newest to oldest)
-    /// 2. `spilled` (on-disk WAL, if any)
-    /// 3. `retention`
-    /// 4. `upper_account` / `upper_storage` in RAM
-    /// 5. `FinalizedBackend::get_subtree_zstd` + `SubtreeBlob::decode_zstd`
+    /// 1. `view.unfinalized` (newest to oldest)
+    /// 2. `view.retention`
+    /// 3. `view.finalized.upper_account` / `view.finalized.upper_storage`
+    /// 4. `FinalizedBackend::get_subtree_zstd(&key, ptr)` using strictly `view.finalized`
     fn resolve_node(
         &self,
         owner: Option<B256>,
@@ -1102,36 +870,24 @@ impl<'a, B: FinalizedBackend> PinnedLookup<'a, B> {
             }
         }
 
-        // 2. Spilled unfinalized layers on disk (if present).
-        if let Some(ref spilled) = self.view.spilled {
-            if let Some(&idx) = spilled.node_index.get(hash) {
-                let layer = self.load_spilled_layer(spilled, idx)?;
-                if let Some(bytes) = layer.nodes.get(hash) {
-                    if keccak256(bytes) == *hash {
-                        return Ok(Some(bytes.to_vec()));
-                    }
-                }
-            }
-        }
-
-        // 3. 256-block retention map.
+        // 2. 256-block retention map.
         if let Some((_, bytes)) = self.view.retention.get(hash) {
             if keccak256(bytes) == *hash {
                 return Ok(Some(bytes.to_vec()));
             }
         }
 
-        // 4. Finalized upper trie in RAM.
+        // 3. Finalized upper trie in pinned `FinalizedSnapshot`.
         match owner {
             None => {
-                if let Some(bytes) = self.view.upper_account.get(path) {
+                if let Some(bytes) = self.view.finalized.upper_account_node(path) {
                     if keccak256(bytes) == *hash {
                         return Ok(Some(bytes.to_vec()));
                     }
                 }
             }
             Some(owner_hash) => {
-                if let Some(bytes) = self.view.upper_storage.get(&(owner_hash, *path)) {
+                if let Some(bytes) = self.view.finalized.upper_storage_node(&owner_hash, path) {
                     if keccak256(bytes) == *hash {
                         return Ok(Some(bytes.to_vec()));
                     }
@@ -1139,24 +895,11 @@ impl<'a, B: FinalizedBackend> PinnedLookup<'a, B> {
             }
         }
 
-        // 5. Finalized bottom subtree via `FinalizedBackend`.
+        // 4. Finalized bottom subtree resolved strictly via pinned `FinalizedSnapshot`.
         let Some(key) = self.subtree_key_for(owner, path) else {
             return Ok(None);
         };
         self.lookup_in_subtree(key, hash)
-    }
-
-    fn load_spilled_layer(
-        &self,
-        spilled: &SpilledLayers,
-        idx: usize,
-    ) -> Result<Arc<BlockLayer>, SourceError> {
-        if let Some(cached) = self.spilled_cache.lock().get(&idx) {
-            return Ok(Arc::clone(cached));
-        }
-        let layer = Arc::new(spilled.read_layer(idx).map_err(SourceError::Backend)?);
-        self.spilled_cache.lock().insert(idx, Arc::clone(&layer));
-        Ok(layer)
     }
 
     fn subtree_key_for(&self, owner: Option<B256>, path: &Nibbles) -> Option<SubtreeKey> {
@@ -1167,8 +910,16 @@ impl<'a, B: FinalizedBackend> PinnedLookup<'a, B> {
             }
             Some(owner_hash) => {
                 let depth = self
-                    .backend
+                    .view
+                    .finalized
                     .contract_meta(&owner_hash)
+                    .or_else(|| {
+                        if !self.view.finalized.authoritative_ptrs {
+                            self.backend.contract_meta(&owner_hash)
+                        } else {
+                            None
+                        }
+                    })
                     .map_or(PackDepth::D0, |m| m.depth);
                 let prefix = nibbles_prefix_u32(path, depth.nibbles())?;
                 Some(SubtreeKey::Storage { owner: owner_hash, depth, prefix })
@@ -1188,7 +939,18 @@ impl<'a, B: FinalizedBackend> PinnedLookup<'a, B> {
             }
         }
 
-        let zstd_opt = match self.backend.get_subtree_zstd(&key) {
+        let ptr_opt = if self.view.finalized.authoritative_ptrs {
+            let ptr = self.view.finalized.subtree_ptr(&key);
+            if ptr.is_empty() {
+                self.subtree_cache.lock().insert(key, None);
+                return Ok(None);
+            }
+            Some(ptr)
+        } else {
+            None
+        };
+
+        let zstd_opt = match self.backend.get_subtree_zstd(&key, ptr_opt) {
             Ok(v) => v,
             Err(StoreError::NotFound(_)) => None,
             Err(StoreError::Backend(msg)) | Err(StoreError::PreconditionFailed(msg)) => {
@@ -1273,244 +1035,10 @@ impl<B: FinalizedBackend> StateReader for PinnedStateReader<'_, B> {
     }
 }
 
-fn nibbles_prefix_u32(path: &Nibbles, depth_nibbles: usize) -> Option<u32> {
-    if path.len() < depth_nibbles {
-        return None;
-    }
-    let mut prefix: u32 = 0;
-    for i in 0..depth_nibbles {
-        prefix = (prefix << 4) | (path.get_unchecked(i) as u32);
-    }
-    Some(prefix)
-}
-
-// ---------------------------------------------------------------------------
-// WAL serialization for non-finality spilled BlockLayers
-// ---------------------------------------------------------------------------
-
-fn encode_wal_frame(layer: &BlockLayer, zstd_level: i32) -> Result<Vec<u8>, StateError> {
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&layer.number.to_le_bytes());
-    raw.extend_from_slice(layer.hash.as_slice());
-    raw.extend_from_slice(layer.parent_hash.as_slice());
-    raw.extend_from_slice(layer.state_root.as_slice());
-    raw.extend_from_slice(layer.bal_hash.as_slice());
-
-    push_bytes(&mut raw, &layer.raw_header)?;
-    push_bytes(&mut raw, &layer.raw_bal)?;
-
-    let nodes_len: u32 = layer
-        .nodes
-        .len()
-        .try_into()
-        .map_err(|_| StateError::SpillIo("too many nodes in layer".into()))?;
-    raw.extend_from_slice(&nodes_len.to_le_bytes());
-    for (h, b) in &layer.nodes {
-        raw.extend_from_slice(h.as_slice());
-        push_bytes(&mut raw, b)?;
-    }
-
-    let codes_len: u32 = layer
-        .bytecodes
-        .len()
-        .try_into()
-        .map_err(|_| StateError::SpillIo("too many bytecodes in layer".into()))?;
-    raw.extend_from_slice(&codes_len.to_le_bytes());
-    for (h, b) in &layer.bytecodes {
-        raw.extend_from_slice(h.as_slice());
-        push_bytes(&mut raw, b)?;
-    }
-
-    let compressed = zstd::stream::encode_all(io::Cursor::new(raw), zstd_level)
-        .map_err(|e| StateError::SpillIo(format!("zstd encode wal layer: {e}")))?;
-    let payload_len: u32 = compressed
-        .len()
-        .try_into()
-        .map_err(|_| StateError::SpillIo("compressed wal layer exceeds u32::MAX".into()))?;
-    let checksum = blake3::hash(&compressed);
-
-    let mut frame = Vec::with_capacity(WAL_HEADER_LEN + compressed.len());
-    frame.extend_from_slice(&WAL_MAGIC);
-    frame.extend_from_slice(&WAL_VERSION.to_le_bytes());
-    frame.extend_from_slice(&0u16.to_le_bytes());
-    frame.extend_from_slice(&payload_len.to_le_bytes());
-    frame.extend_from_slice(checksum.as_bytes());
-    frame.extend_from_slice(&compressed);
-    Ok(frame)
-}
-
-fn decode_wal_frame(frame: &[u8]) -> Result<BlockLayer, String> {
-    if frame.len() < WAL_HEADER_LEN {
-        return Err(format!("wal frame truncated ({} bytes)", frame.len()));
-    }
-    if frame[0..4] != WAL_MAGIC {
-        return Err("invalid wal frame magic".into());
-    }
-    let version = u16::from_le_bytes([frame[4], frame[5]]);
-    if version != WAL_VERSION {
-        return Err(format!("unsupported wal version {version}"));
-    }
-    let payload_len = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]) as usize;
-    let expected_hash = &frame[12..44];
-    let compressed = &frame[44..];
-    if compressed.len() != payload_len {
-        return Err(format!(
-            "wal frame payload len mismatch: header says {payload_len}, got {}",
-            compressed.len()
-        ));
-    }
-    let actual_hash = blake3::hash(compressed);
-    if actual_hash.as_bytes() != expected_hash {
-        return Err("wal frame blake3 checksum mismatch".into());
-    }
-
-    let decoder = zstd::stream::read::Decoder::new(io::Cursor::new(compressed))
-        .map_err(|e| format!("zstd init wal layer: {e}"))?;
-    let mut raw = Vec::new();
-    decoder
-        .take((MAX_WAL_FRAME_RAW_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("zstd decode wal layer: {e}"))?;
-    if raw.len() > MAX_WAL_FRAME_RAW_BYTES {
-        return Err(format!("wal layer exceeds {MAX_WAL_FRAME_RAW_BYTES} B limit"));
-    }
-    let mut cur = &raw[..];
-    let number = read_u64(&mut cur)?;
-    let hash = read_b256(&mut cur)?;
-    let parent_hash = read_b256(&mut cur)?;
-    let state_root = read_b256(&mut cur)?;
-    let bal_hash = read_b256(&mut cur)?;
-    let raw_header = read_bytes(&mut cur)?;
-    let raw_bal = read_bytes(&mut cur)?;
-
-    let nodes_len = read_u32(&mut cur)? as usize;
-    let mut nodes = HashMap::with_capacity(nodes_len);
-    for _ in 0..nodes_len {
-        let h = read_b256(&mut cur)?;
-        let b = read_bytes(&mut cur)?;
-        nodes.insert(h, b);
-    }
-
-    let codes_len = read_u32(&mut cur)? as usize;
-    let mut bytecodes = HashMap::with_capacity(codes_len);
-    for _ in 0..codes_len {
-        let h = read_b256(&mut cur)?;
-        let b = read_bytes(&mut cur)?;
-        bytecodes.insert(h, b);
-    }
-
-    if !cur.is_empty() {
-        return Err(format!("trailing bytes in wal layer payload ({})", cur.len()));
-    }
-
-    Ok(BlockLayer {
-        number,
-        hash,
-        parent_hash,
-        state_root,
-        bal_hash,
-        nodes,
-        bytecodes,
-        raw_header,
-        raw_bal,
-    })
-}
-
-fn push_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<(), StateError> {
-    let len: u32 = bytes
-        .len()
-        .try_into()
-        .map_err(|_| StateError::SpillIo("blob exceeds u32::MAX".into()))?;
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(bytes);
-    Ok(())
-}
-
-fn read_u32(cur: &mut &[u8]) -> Result<u32, String> {
-    if cur.len() < 4 {
-        return Err("unexpected eof reading u32".into());
-    }
-    let v = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
-    *cur = &cur[4..];
-    Ok(v)
-}
-
-fn read_u64(cur: &mut &[u8]) -> Result<u64, String> {
-    if cur.len() < 8 {
-        return Err("unexpected eof reading u64".into());
-    }
-    let v = u64::from_le_bytes(cur[..8].try_into().unwrap());
-    *cur = &cur[8..];
-    Ok(v)
-}
-
-fn read_b256(cur: &mut &[u8]) -> Result<B256, String> {
-    if cur.len() < 32 {
-        return Err("unexpected eof reading B256".into());
-    }
-    let v = B256::from_slice(&cur[..32]);
-    *cur = &cur[32..];
-    Ok(v)
-}
-
-fn read_bytes(cur: &mut &[u8]) -> Result<Bytes, String> {
-    let len = read_u32(cur)? as usize;
-    if cur.len() < len {
-        return Err("unexpected eof reading bytes".into());
-    }
-    let b = Bytes::copy_from_slice(&cur[..len]);
-    *cur = &cur[len..];
-    Ok(b)
-}
-
-#[cfg(unix)]
-fn read_exact_at_offset(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    while !buf.is_empty() {
-        let n = file.read_at(buf, offset)?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short wal read"));
-        }
-        offset += n as u64;
-        buf = &mut buf[n..];
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    use std::io::Read;
-    let mut f = file.try_clone()?;
-    f.seek(SeekFrom::Start(offset))?;
-    f.read_exact(buf)
-}
-
-#[cfg(unix)]
-fn write_at_offset(file: &File, mut offset: u64, mut data: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    while !data.is_empty() {
-        let n = file.write_at(data, offset)?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "short wal write"));
-        }
-        offset += n as u64;
-        data = &data[n..];
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn write_at_offset(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
-    let mut f = file.try_clone()?;
-    f.seek(SeekFrom::Start(offset))?;
-    f.write_all(data)?;
-    f.flush()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::ContractMeta;
+    use crate::codec::{ContractMeta, PackPtr};
     use crate::trie_upd::{apply_parsed_bal, get_leaf, update_trie, TrieNodeReader};
     use alloy_eip7928::{AccountChanges, BalanceChange, BlockAccessIndex, NonceChange};
     use alloy_primitives::{Address, U256};
@@ -1519,11 +1047,14 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
 
-    /// Thread-safe in-memory [`FinalizedBackend`] for tests.
+    /// Thread-safe in-memory [`FinalizedBackend`] for tests (supports both
+    /// key-based mock mode and `PackPtr`-addressed authoritative snapshot mode).
     #[derive(Default)]
     struct MockBackend {
         subtrees: RwLock<HashMap<SubtreeKey, Vec<u8>>>,
+        by_ptr: RwLock<HashMap<PackPtr, Vec<u8>>>,
         immutables: RwLock<HashMap<(ImmutableKind, B256), Bytes>>,
+        immutables_by_ptr: RwLock<HashMap<PackPtr, Bytes>>,
         meta: RwLock<HashMap<B256, ContractMeta>>,
         fail_reads: AtomicBool,
     }
@@ -1534,8 +1065,17 @@ mod tests {
             self.subtrees.write().insert(key, zstd);
         }
 
+        fn put_subtree_ptr(&self, ptr: PackPtr, blob: &SubtreeBlob) {
+            let zstd = blob.encode_zstd(1).unwrap();
+            self.by_ptr.write().insert(ptr, zstd);
+        }
+
         fn put_immutable(&self, kind: ImmutableKind, hash: B256, body: Bytes) {
             self.immutables.write().insert((kind, hash), body);
+        }
+
+        fn put_immutable_ptr(&self, ptr: PackPtr, body: Bytes) {
+            self.immutables_by_ptr.write().insert(ptr, body);
         }
 
         fn put_meta(&self, owner: B256, meta: ContractMeta) {
@@ -1544,16 +1084,31 @@ mod tests {
     }
 
     impl FinalizedBackend for MockBackend {
-        fn get_subtree_zstd(&self, key: &SubtreeKey) -> Result<Option<Vec<u8>>, StoreError> {
+        fn get_subtree_zstd(
+            &self,
+            key: &SubtreeKey,
+            ptr: Option<PackPtr>,
+        ) -> Result<Option<Vec<u8>>, StoreError> {
             if self.fail_reads.load(Ordering::Relaxed) {
                 return Err(StoreError::Backend("injected s3 timeout".into()));
+            }
+            if let Some(p) = ptr {
+                return Ok(self.by_ptr.read().get(&p).cloned());
             }
             Ok(self.subtrees.read().get(key).cloned())
         }
 
-        fn get_immutable(&self, kind: ImmutableKind, hash: &B256) -> Result<Option<Bytes>, StoreError> {
+        fn get_immutable(
+            &self,
+            kind: ImmutableKind,
+            hash: &B256,
+            ptr: Option<PackPtr>,
+        ) -> Result<Option<Bytes>, StoreError> {
             if self.fail_reads.load(Ordering::Relaxed) {
                 return Err(StoreError::Backend("injected s3 timeout".into()));
+            }
+            if let Some(p) = ptr {
+                return Ok(self.immutables_by_ptr.read().get(&p).cloned());
             }
             Ok(self.immutables.read().get(&(kind, *hash)).cloned())
         }
@@ -1573,12 +1128,7 @@ mod tests {
             hb.add_leaf(*k, v);
         }
         let root = hb.root();
-        let nodes = hb
-            .take_proof_nodes()
-            .into_nodes_sorted()
-            .into_iter()
-            .map(|(p, n)| (p, n))
-            .collect();
+        let nodes = hb.take_proof_nodes().into_nodes_sorted().into_iter().collect();
         (root, nodes)
     }
 
@@ -1602,6 +1152,7 @@ mod tests {
             bytecodes: HashMap::new(),
             raw_header,
             raw_bal,
+            transition: None,
         }
     }
 
@@ -1630,7 +1181,6 @@ mod tests {
 
     #[test]
     fn intermediate_node_retention_across_multi_block_finality_batch() {
-        // Start from finalized block F=10 with an initial trie.
         let mut leaves: Vec<(B256, Vec<u8>)> = (0u32..32)
             .map(|i| (keccak256(i.to_be_bytes()), vec![i as u8; 40]))
             .collect();
@@ -1653,7 +1203,6 @@ mod tests {
         );
 
         // Push 4 unfinalized blocks: F+1 (11), F+2 (12), F+3 (13), F+4 (14).
-        // Each mutates leaf 0 so every block produces a distinct root & path nodes.
         let mut roots = vec![root_f];
         let mut parent = f_hash;
         let mut last_nodes = nodes_f.clone();
@@ -1676,13 +1225,15 @@ mod tests {
             state.push_unfinalized(layer).unwrap();
         }
 
-        // Flush F+4 (block 14) into finalized backend + upper updates.
+        // Verify unfinalized_chain_up_to returns ascending F+1..=F+4.
+        let chain = state.unfinalized_chain_up_to(block_hashes[4]).unwrap();
+        assert_eq!(chain.iter().map(|l| l.number).collect::<Vec<_>>(), vec![11, 12, 13, 14]);
+
         let (upper_f4, subtrees_f4) = split_account_nodes_into_upper_and_subtrees(&last_nodes);
         for (k, blob) in &subtrees_f4 {
             state.backend().put_subtree(*k, blob);
         }
 
-        // Collect overwritten finalized bottom-subtree nodes from F.
         let mut overwritten_finalized = Vec::new();
         for (p, bytes) in &nodes_f {
             if p.len() >= 6 && last_nodes.get(p) != Some(bytes) {
@@ -1707,8 +1258,7 @@ mod tests {
         assert!(adv.retained_nodes > 0);
         assert_eq!(state.snapshot().unfinalized.len(), 0);
 
-        // Verify EVERY root from F (10), F+1 (11), F+2 (12), F+3 (13), and F+4 (14)
-        // builds a valid, verifiable tile!
+        // Verify EVERY root from F (10) through F+4 (14) builds a valid tile!
         let src = state.tile_source(None);
         for (idx, &root) in roots.iter().enumerate() {
             let tile = build(&src, Nibbles::default(), root, MAX_TILE)
@@ -1716,9 +1266,23 @@ mod tests {
             check(&root, &tile.encode(), MAX_TILE).unwrap();
         }
 
-        // Now advance finality past expiry (14 + 8 = 22 -> finalize block 23) and
-        // verify intermediate nodes from blocks 11..13 + overwritten F nodes are pruned!
-        for b in 15u64..=23 {
+        // M3 P1-13 regression check: advance finality to 21 (> 11 + 8 = 19, <= 14 + 8 = 22).
+        // Because all nodes in the 11..=14 batch share uniform `batch_expiry = 14 + 8 = 22`,
+        // block 11's root MUST STILL be servable at finalized block 21!
+        for b in 15u64..=21 {
+            let layer = dummy_layer(b, parent, roots[4], HashMap::new());
+            parent = layer.hash;
+            state.push_unfinalized(layer).unwrap();
+        }
+        let adv_mid = state.advance_finality(parent, Vec::new()).unwrap();
+        assert_eq!(adv_mid.finalized_number, 21);
+        assert_eq!(adv_mid.pruned_nodes, 0, "uniform batch_expiry must not prune before 14 + 8 = 22");
+        let src_mid = state.tile_source(None);
+        let tile_11 = build(&src_mid, Nibbles::default(), roots[1], MAX_TILE).unwrap();
+        check(&roots[1], &tile_11.encode(), MAX_TILE).unwrap();
+
+        // Advance past batch_expiry (23 > 22): now retention prunes cleanly.
+        for b in 22u64..=23 {
             let layer = dummy_layer(b, parent, roots[4], HashMap::new());
             parent = layer.hash;
             state.push_unfinalized(layer).unwrap();
@@ -1728,7 +1292,6 @@ mod tests {
         assert!(adv2.pruned_nodes > 0);
         assert!(state.snapshot().retention.is_empty());
 
-        // Intermediate roots F..F+3 are now expired (404/Missing), while F+4 remains servable.
         let src2 = state.tile_source(None);
         assert!(matches!(
             build(&src2, Nibbles::default(), roots[1], MAX_TILE),
@@ -1751,7 +1314,6 @@ mod tests {
             ReadView::new(0, h0, root0, nodes0.clone(), HashMap::new()),
         );
 
-        // Push fork A: blocks 1 -> 2 -> 3.
         leaves[0].1 = vec![2; 40];
         let (root1, nodes1) = build_trie(&leaves);
         let l1 = dummy_layer(
@@ -1785,10 +1347,8 @@ mod tests {
         state.push_unfinalized(l3a).unwrap();
         assert_eq!(state.snapshot().tip_number, 3);
 
-        // Orphaned root3a is servable before reorg.
         assert!(build(&state.tile_source(None), Nibbles::default(), root3a, MAX_TILE).is_ok());
 
-        // Reorg back to block 1 (drops blocks 2a and 3a).
         let dropped = state.reorg_to(h1).unwrap();
         assert_eq!(dropped, 2);
         let view = state.snapshot();
@@ -1796,14 +1356,12 @@ mod tests {
         assert_eq!(view.tip_hash, h1);
         assert_eq!(view.unfinalized.len(), 1);
 
-        // Orphaned fork A roots are no longer servable; block 1 still is.
         assert!(matches!(
             build(&state.tile_source(None), Nibbles::default(), root3a, MAX_TILE),
             Err(ethlight_tile::BuildError::Missing(..))
         ));
         assert!(build(&state.tile_source(None), Nibbles::default(), root1, MAX_TILE).is_ok());
 
-        // Push fork B block 2b on top of h1.
         leaves[1].1 = vec![9; 40];
         leaves[2].1 = vec![1; 40];
         let (root2b, nodes2b) = build_trie(&leaves);
@@ -1818,12 +1376,10 @@ mod tests {
         assert_eq!(state.snapshot().tip_hash, h2b);
         assert!(build(&state.tile_source(None), Nibbles::default(), root2b, MAX_TILE).is_ok());
 
-        // Reorg all the way back to finalized_hash h0.
         assert_eq!(state.reorg_to(h0).unwrap(), 2);
         assert_eq!(state.snapshot().unfinalized.len(), 0);
         assert_eq!(state.snapshot().tip_hash, h0);
 
-        // Unknown ancestor returns error without mutating state.
         assert_eq!(
             state.reorg_to(B256::repeat_byte(0xff)),
             Err(StateError::UnknownAncestor(B256::repeat_byte(0xff)))
@@ -1831,10 +1387,9 @@ mod tests {
     }
 
     #[test]
-    fn non_finality_spill_to_disk_preserves_reads_reorgs_and_finality() {
-        let dir = tempfile::tempdir().unwrap();
+    fn unfinalized_cap_marks_health_degraded_without_blocking_reads() {
         let mut cfg = OriginConfig::default();
-        cfg.state.unfinalized_spill_blocks = 3;
+        cfg.state.max_unfinalized_blocks = 3;
         cfg.state.retention_blocks = 16;
 
         let mut leaves: Vec<(B256, Vec<u8>)> = (0u32..16)
@@ -1847,87 +1402,153 @@ mod tests {
             MockBackend::default(),
             cfg,
             ReadView::new(0, h0, root0, nodes0, HashMap::new()),
-        )
-        .with_spill_dir(dir.path().to_path_buf());
+        );
+        assert_eq!(state.health_status().status, "ok");
 
-        // Push 7 unfinalized blocks with spill threshold = 3 -> blocks 1..=4 spill to disk,
-        // blocks 5..=7 stay in RAM.
         let mut parent = h0;
         let mut roots = vec![root0];
         let mut hashes = vec![h0];
-        let mut bal_hashes = vec![B256::ZERO];
-        let mut code_hashes = vec![];
-
-        for b in 1u64..=7 {
+        for b in 1u64..=4 {
             leaves[0].1 = vec![(20 + b) as u8; 40];
             let (root, nodes) = build_trie(&leaves);
-            let mut layer = dummy_layer(
+            let layer = dummy_layer(
                 b,
                 parent,
                 root,
                 nodes.values().map(|n| (keccak256(n), n.clone())).collect(),
             );
-            let code = Bytes::from(format!("bytecode-block-{b}").into_bytes());
-            let ch = keccak256(&code);
-            layer.bytecodes.insert(ch, code);
-            code_hashes.push(ch);
             parent = layer.hash;
             hashes.push(layer.hash);
-            bal_hashes.push(layer.bal_hash);
             roots.push(root);
             state.push_unfinalized(layer).unwrap();
         }
 
-        let snap = state.snapshot();
-        assert_eq!(snap.unfinalized.len(), 3, "RAM holds only newest 3 blocks");
-        assert_eq!(snap.spilled_count(), 4, "4 older blocks spilled to WAL");
-        assert!(snap.spilled.as_ref().unwrap().wal_path.exists());
+        // Exceeded max_unfinalized_blocks (4 >= 3): degraded, spilled_layers == 0, reads still work!
+        let hz = state.health_status();
+        assert_eq!(hz.status, "degraded");
+        assert_eq!(hz.unfinalized_depth, 4);
+        assert_eq!(hz.spilled_layers, 0);
 
-        // Pin an old snapshot BEFORE finality advances to verify zero TOCTOU when WAL unlinks.
-        let pinned_before_finality = state.snapshot();
-
-        // Spilled blocks 1..=4 and RAM blocks 5..=7 are all 100% readable (tiles, headers, BALs, code).
         let src = state.tile_source(None);
-        for (i, &root) in roots.iter().enumerate() {
-            let t = build(&src, Nibbles::default(), root, MAX_TILE)
-                .unwrap_or_else(|e| panic!("root {i} failed: {e:?}"));
-            check(&root, &t.encode(), MAX_TILE).unwrap();
+        for &r in &roots {
+            let t = build(&src, Nibbles::default(), r, MAX_TILE).unwrap();
+            check(&r, &t.encode(), MAX_TILE).unwrap();
         }
-        assert!(state.get_header(&hashes[2]).unwrap().is_some());
-        assert!(state.get_bal(&bal_hashes[2]).unwrap().is_some());
-        assert!(state.get_bytecode(&code_hashes[1]).unwrap().is_some());
 
-        // Advance finality across all spilled blocks + block 5 (into RAM).
-        leaves[0].1 = vec![25u8; 40];
-        let (_, nodes5) = build_trie(&leaves);
-        let mut upper_upd = UpperTrieUpdates::default();
-        for (p, b) in nodes5 {
-            upper_upd.account.push((p, Some(b)));
+        // Advance finality so unfinalized depth drops below 3 -> health returns to "ok".
+        state.advance_finality(hashes[3], Vec::new()).unwrap();
+        assert_eq!(state.health_status().status, "ok");
+        assert_eq!(state.health_status().unfinalized_depth, 1);
+    }
+
+    #[test]
+    fn atomic_finalized_snapshot_isolation_across_depth_resplit_and_flush() {
+        // Verify a reader pinned to an older `Arc<ReadView>` with `authoritative_ptrs == true`
+        // resolves `PackPtr` and `ContractMeta` strictly from its pinned `FinalizedSnapshot`,
+        // even after `advance_finality_with_snapshot` swaps to a resplit D2 snapshot and
+        // overwrites the backend's live metadata.
+        let owner = keccak256(b"resplit-contract");
+        let leaves_v1: Vec<(B256, Vec<u8>)> = (0u32..8)
+            .map(|i| (keccak256(i.to_be_bytes()), vec![1; 32]))
+            .collect();
+        let (root_v1, nodes_v1) = build_trie(&leaves_v1);
+        let mut entries_v1: Vec<(Nibbles, Bytes)> =
+            nodes_v1.iter().map(|(p, b)| (*p, b.clone())).collect();
+        entries_v1.sort_by_key(|(p, _)| (p.len(), *p));
+        let blob_v1 = SubtreeBlob::new(root_v1, entries_v1.into_iter().map(|(_, b)| b).collect());
+
+        let ptr_v1 = PackPtr { pack_id: 1, offset: 16, len: 100 };
+        let code_v1 = Bytes::from_static(b"contract-bytecode-v1");
+        let code_hash_v1 = keccak256(&code_v1);
+        let code_ptr_v1 = PackPtr { pack_id: 2, offset: 16, len: 20 };
+
+        let backend = MockBackend::default();
+        backend.put_subtree_ptr(ptr_v1, &blob_v1);
+        backend.put_immutable_ptr(code_ptr_v1, code_v1.clone());
+        // Deliberately populate conflicting live backend metadata to prove PinnedLookup ignores it!
+        backend.put_meta(owner, ContractMeta::new(PackDepth::D5, 999_999, 999_999));
+
+        let mut snap1 = FinalizedSnapshot::empty_authoritative(false);
+        snap1.manifest_seq = 1;
+        snap1.finalized_number = 10;
+        snap1.finalized_hash = B256::repeat_byte(0x10);
+        snap1.finalized_state_root = EMPTY_ROOT_HASH;
+        snap1.contract_meta.insert(owner, ContractMeta::new(PackDepth::D0, 8, 100));
+        snap1.set_subtree_ptr(
+            SubtreeKey::Storage { owner, depth: PackDepth::D0, prefix: 0 },
+            ptr_v1,
+        );
+        snap1.immutables.insert((ImmutableKind::Bytecode, code_hash_v1), code_ptr_v1);
+
+        let state = BalState::new(
+            backend,
+            OriginConfig::default(),
+            ReadView::from_snapshot(Arc::new(snap1)),
+        );
+
+        // Pin reader view BEFORE finality advances to a resplit D2 snapshot.
+        let pinned_v1 = state.snapshot();
+
+        // Push block 11 and advance finality with a brand-new authoritative snapshot where
+        // the contract has resplit to D2 and D0 ptr is completely gone!
+        let leaves_v2: Vec<(B256, Vec<u8>)> = (0u32..8)
+            .map(|i| (keccak256(i.to_be_bytes()), vec![2; 32]))
+            .collect();
+        let (root_v2, nodes_v2) = build_trie(&leaves_v2);
+        let l11 = dummy_layer(11, B256::repeat_byte(0x10), EMPTY_ROOT_HASH, HashMap::new());
+        let h11 = l11.hash;
+        state.push_unfinalized(l11).unwrap();
+
+        let mut snap2 = FinalizedSnapshot::empty_authoritative(false);
+        snap2.manifest_seq = 2;
+        snap2.finalized_number = 11;
+        snap2.finalized_hash = h11;
+        snap2.finalized_state_root = EMPTY_ROOT_HASH;
+        snap2.contract_meta.insert(owner, ContractMeta::new(PackDepth::D2, 8, 200));
+        // Put upper (< 2 nibbles) and bottom (>= 2 nibbles) in snap2.
+        let mut buckets: HashMap<u32, Vec<(Nibbles, Bytes)>> = HashMap::new();
+        for (p, b) in &nodes_v2 {
+            if p.len() < 2 {
+                snap2.apply_upper_storage_update(owner, *p, Some(b.clone()));
+            } else {
+                let prefix = nibbles_prefix_u32(p, 2).unwrap();
+                buckets.entry(prefix).or_default().push((*p, b.clone()));
+            }
         }
-        let adv = state
-            .advance_finality_with_upper(hashes[5], Vec::new(), upper_upd)
+        for (i, (prefix, mut ents)) in buckets.into_iter().enumerate() {
+            ents.sort_by_key(|(p, _)| (p.len(), *p));
+            let r = keccak256(&ents[0].1);
+            let blob = SubtreeBlob::new(r, ents.into_iter().map(|(_, b)| b).collect());
+            let ptr = PackPtr { pack_id: 3, offset: (i as u32 + 1) * 100, len: 50 };
+            state.backend().put_subtree_ptr(ptr, &blob);
+            snap2.set_subtree_ptr(
+                SubtreeKey::Storage { owner, depth: PackDepth::D2, prefix },
+                ptr,
+            );
+        }
+        snap2.immutables.insert((ImmutableKind::Bytecode, code_hash_v1), code_ptr_v1);
+
+        state
+            .advance_finality_with_snapshot(h11, Arc::new(snap2), Vec::new())
             .unwrap();
-        assert_eq!(adv.finalized_number, 5);
-        assert_eq!(adv.finalized_layers, 5);
-        assert_eq!(state.snapshot().spilled_count(), 0);
-        assert_eq!(state.snapshot().unfinalized.len(), 2);
 
-        // Old pinned snapshot STILL reads spilled block 2 cleanly even after WAL was unlinked!
-        let old_src = state.tile_source_for_view(pinned_before_finality, None);
-        let old_t = build(&old_src, Nibbles::default(), roots[2], MAX_TILE).unwrap();
-        check(&roots[2], &old_t.encode(), MAX_TILE).unwrap();
+        // 1. Old pinned reader STILL resolves v1 via D0 ptr_v1 from snap1 without any 404!
+        let old_src = state.tile_source_for_view(pinned_v1, Some(owner));
+        let t1 = build(&old_src, Nibbles::default(), root_v1, MAX_TILE).unwrap();
+        check(&root_v1, &t1.encode(), MAX_TILE).unwrap();
 
-        // New snapshot also serves intermediate spilled block 2 via `retention`!
-        let new_src = state.tile_source(None);
-        let retained_t = build(&new_src, Nibbles::default(), roots[2], MAX_TILE).unwrap();
-        check(&roots[2], &retained_t.encode(), MAX_TILE).unwrap();
+        // 2. New snapshot reader resolves v2 via D2 upper + bottom ptrs from snap2!
+        let new_src = state.tile_source(Some(owner));
+        let t2 = build(&new_src, Nibbles::default(), root_v2, MAX_TILE).unwrap();
+        check(&root_v2, &t2.encode(), MAX_TILE).unwrap();
+
+        // 3. Authoritative immutable lookup uses immutable_ptr directly; absent hash returns Ok(None).
+        assert_eq!(state.get_bytecode(&code_hash_v1).unwrap(), Some(code_v1));
+        assert_eq!(state.get_bytecode(&B256::repeat_byte(0x99)).unwrap(), None);
     }
 
     #[test]
     fn concurrent_finality_flush_and_tile_read_stress() {
-        // Multi-threaded stress test: 1 writer continuously pushes blocks & advances
-        // finality while 6 reader threads hammer tile builds for recent roots.
-        // Zero false 404s, zero torn views!
         let mut leaves: Vec<(B256, Vec<u8>)> = (0u32..40)
             .map(|i| (keccak256(i.to_be_bytes()), vec![(i % 251) as u8; 48]))
             .collect();
@@ -1949,7 +1570,6 @@ mod tests {
             ReadView::new(0, h0, root0, upper0, HashMap::new()),
         ));
 
-        // Shared history of all published roots (all within 256-block retention window).
         let published_roots = Arc::new(RwLock::new(vec![root0]));
         let done = Arc::new(AtomicBool::new(false));
         let total_reads = Arc::new(AtomicUsize::new(0));
@@ -1963,8 +1583,6 @@ mod tests {
             readers.push(thread::spawn(move || {
                 let mut iter = 0usize;
                 while !done_flag.load(Ordering::Relaxed) || iter < 200 {
-                    // Snapshot view + root list so we only query roots already published
-                    // at or before this view!
                     let view = st.snapshot();
                     let max_idx = view.tip_number as usize;
                     let target_root = {
@@ -1982,7 +1600,6 @@ mod tests {
             }));
         }
 
-        // Writer pushes 60 blocks and advances finality every 4 blocks (15 finality flushes).
         let mut parent = h0;
         let mut prev_nodes = nodes0.clone();
         let mut last_finalized_nodes = nodes0;
@@ -2008,7 +1625,8 @@ mod tests {
             prev_nodes = new_nodes.clone();
 
             if b % 4 == 0 {
-                let (new_upper, new_subtrees) = split_account_nodes_into_upper_and_subtrees(&new_nodes);
+                let (new_upper, new_subtrees) =
+                    split_account_nodes_into_upper_and_subtrees(&new_nodes);
                 for (k, blob) in &new_subtrees {
                     state.backend().put_subtree(*k, blob);
                 }
@@ -2080,11 +1698,10 @@ mod tests {
             Bytes::new(),
             transition,
         );
+        assert!(layer.transition.is_some());
         let root1 = layer.state_root;
         state.push_unfinalized(layer).unwrap();
 
-        // Second block updates the same account reading directly from PinnedStateReader
-        // (hitting block 1's unfinalized layer!).
         let bal2 = vec![AccountChanges {
             address: addr,
             storage_changes: vec![],
@@ -2097,19 +1714,17 @@ mod tests {
         let t2 = apply_parsed_bal(&reader2, root1, &bal2).unwrap();
         assert_ne!(t2.new_state_root, root1);
 
-        // Verify leaf lookup works through PinnedStateReader too.
         struct AcctReader<'a, B: FinalizedBackend>(&'a PinnedStateReader<'a, B>);
         impl<B: FinalizedBackend> TrieNodeReader for AcctReader<'_, B> {
             fn get_node(&self, path: &Nibbles, hash: &B256) -> Result<Option<Vec<u8>>, String> {
                 self.0.get_account_node(path, hash)
             }
         }
-        let leaf = get_leaf(&AcctReader(&reader2), root1, &Nibbles::unpack(keccak256(addr))).unwrap();
+        let leaf =
+            get_leaf(&AcctReader(&reader2), root1, &Nibbles::unpack(keccak256(addr))).unwrap();
         assert!(leaf.is_some());
 
-        // Also test storage subtree lookup with custom PackDepth::D2.
         let owner = keccak256(addr);
-        let mut stor_nodes = HashMap::new();
         let slot1 = keccak256(B256::repeat_byte(0xab));
         let slot2 = keccak256(B256::repeat_byte(0xcd));
         let delta = update_trie(
@@ -2121,14 +1736,10 @@ mod tests {
             ],
         )
         .unwrap();
-        for (p, _, rlp) in &delta.written {
-            stor_nodes.insert(*p, Bytes::from(rlp.clone()));
-        }
         let blob = SubtreeBlob::new(
             delta.new_root,
             delta.written.iter().rev().map(|(_, _, r)| Bytes::from(r.clone())).collect(),
         );
-        // Root node is the last entry pushed by `update_trie`, so reversing puts root first.
         state.backend().put_meta(owner, ContractMeta::new(PackDepth::D0, 2, 128));
         state.backend().put_subtree(
             SubtreeKey::Storage { owner, depth: PackDepth::D0, prefix: 0 },
@@ -2149,22 +1760,18 @@ mod tests {
             ReadView::new(0, B256::ZERO, EMPTY_ROOT_HASH, HashMap::new(), HashMap::new()),
         );
 
-        // Request a depth-6 account node -> misses RAM/retention/upper -> hits FinalizedBackend -> SourceError::Backend.
         let path = Nibbles::from_nibbles([1, 2, 3, 4, 5, 6]);
         let src = state.tile_source(None);
         let err = build(&src, path, B256::repeat_byte(0x99), MAX_TILE).unwrap_err();
         assert!(matches!(err, ethlight_tile::BuildError::Backend(msg) if msg.contains("s3 timeout")));
 
-        // Backend immutable error also propagates as StoreError::Backend.
         let im_err = state.get_bytecode(&B256::repeat_byte(0x77)).unwrap_err();
         assert!(matches!(im_err, StoreError::Backend(_)));
 
-        // Non-error backend returning None for missing immutable gives Ok(None).
         state.backend().fail_reads.store(false, Ordering::Relaxed);
         assert_eq!(state.get_bytecode(&B256::repeat_byte(0x77)).unwrap(), None);
         assert_eq!(state.get_bytecode(&KECCAK256_EMPTY).unwrap(), Some(Bytes::new()));
 
-        // Immutable stored in backend is hash-checked before returning.
         let good = Bytes::from_static(b"hello-code");
         let good_h = keccak256(&good);
         state.backend().put_immutable(ImmutableKind::Bytecode, good_h, good.clone());

@@ -1,6 +1,6 @@
-//! End-to-end M2 integration tests wiring `PackStore<MemObjectStore>` (Tier 2),
-//! `NvmeTier` (Tier 1), `TieredBackend`, `BalState`, and `http::handle_request`
-//! + `http::spawn_http`.
+//! End-to-end M2/M3 integration tests wiring `PackStore<MemObjectStore>` (Tier 2),
+//! `NvmeTier` (Tier 1, `PackPtr`-keyed), `TieredBackend`, `BalState` (with atomic
+//! `FinalizedSnapshot`), and `http::handle_request` + `http::spawn_http`.
 
 use alloy_eip7928::{
     AccountChanges, BalanceChange, BlockAccessIndex, CodeChange, NonceChange, SlotChanges,
@@ -11,9 +11,10 @@ use alloy_trie::{Nibbles, EMPTY_ROOT_HASH};
 use ethlight_bal::http::{handle_request, spawn_http, CACHE_IMMUTABLE, CACHE_NO_STORE};
 use ethlight_bal::nvme::NvmeTier;
 use ethlight_bal::packs::{pack_key, EpochBatch, PackStore};
-use ethlight_bal::state::{BalState, BlockLayer, ReadView, UpperTrieUpdates};
+use ethlight_bal::state::{BalState, BlockLayer, ReadView};
 use ethlight_bal::tiered::TieredBackend;
 use ethlight_bal::trie_upd::apply_parsed_bal;
+use ethlight_bal::trie_util::nibbles_prefix_u32;
 use ethlight_bal::{
     ContractMeta, FinalizedBackend, ImmutableKind, MemObjectStore, ObjectStore, OriginConfig,
     PackDepth, SubtreeBlob, SubtreeKey,
@@ -27,14 +28,6 @@ use tempfile::tempdir;
 
 fn hex(h: B256) -> String {
     format!("{h:x}")
-}
-
-fn nibble_prefix_u32(path: &Nibbles, depth: usize) -> u32 {
-    let mut p = 0u32;
-    for i in 0..depth {
-        p = (p << 4) | (path.get_unchecked(i) as u32);
-    }
-    p
 }
 
 fn path_segment(p: &Nibbles) -> String {
@@ -60,7 +53,7 @@ fn partition_trie_nodes(
         if path.len() < d {
             upper.insert(*path, rlp.clone());
         } else {
-            let prefix = nibble_prefix_u32(path, d);
+            let prefix = nibbles_prefix_u32(path, d).unwrap();
             grouped.entry(prefix).or_default().push((*path, rlp.clone()));
         }
     }
@@ -88,7 +81,8 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
 
     let s3 = Arc::new(MemObjectStore::new());
     let packs = Arc::new(PackStore::new_sparse(Arc::clone(&s3), cfg.clone()));
-    let nvme = Arc::new(NvmeTier::open(nvme_dir.path(), cfg.nvme.clone()).unwrap());
+    let nvme =
+        Arc::new(NvmeTier::open(nvme_dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap());
     let backend = Arc::new(TieredBackend::new(Arc::clone(&nvme), Arc::clone(&packs)));
 
     let genesis_hash = B256::repeat_byte(0x01);
@@ -296,22 +290,17 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
         batch.upper_storage_updates.push(((contract_owner, *p), Some(b.clone())));
     }
 
-    // 1. Durable S3 + NVMe write-through commit.
+    // 1. Durable S3 + NVMe write-through commit returning atomic FinalizedSnapshot.
     let flush = backend.commit_finalized_epoch(batch).unwrap();
     assert_eq!(flush.manifest_seq, 1);
     let mutable_pack_id = flush.mutable_pack_id.expect("mutable pack written");
     assert!(flush.immutable_pack_id.is_some());
     assert_eq!(flush.checkpoint_seq, Some(1));
 
-    // 2. Atomic finality advance in BalState (retains block 1 intermediate nodes).
-    let upper_updates = UpperTrieUpdates {
-        account: upper_acct.iter().map(|(p, b)| (*p, Some(b.clone()))).collect(),
-        storage: upper_stor
-            .iter()
-            .map(|(p, b)| ((contract_owner, *p), Some(b.clone())))
-            .collect(),
-    };
-    let fin = state.advance_finality_with_upper(hash2, Vec::new(), upper_updates).unwrap();
+    // 2. Atomic finality advance in BalState (publishes snapshot + retains block 1 nodes).
+    let fin = state
+        .advance_finality_with_snapshot(hash2, Arc::clone(&flush.snapshot), Vec::new())
+        .unwrap();
     assert_eq!(fin.finalized_number, 2);
     assert_eq!(fin.finalized_layers, 2);
     assert!(fin.retained_nodes > 0);
@@ -344,19 +333,16 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
     let cold_nvme_dir = tempdir().unwrap();
     let recovered_packs =
         Arc::new(PackStore::recover_sparse(Arc::clone(&s3), cfg.clone()).unwrap());
-    let cold_nvme = Arc::new(NvmeTier::open(cold_nvme_dir.path(), cfg.nvme.clone()).unwrap());
+    let dep_id = recovered_packs.deployment_id();
+    assert_ne!(dep_id, B256::ZERO);
+    let cold_nvme =
+        Arc::new(NvmeTier::open(cold_nvme_dir.path(), cfg.nvme.clone(), dep_id).unwrap());
     let recovered_backend =
         Arc::new(TieredBackend::new(Arc::clone(&cold_nvme), Arc::clone(&recovered_packs)));
     let recovered_state = Arc::new(BalState::new(
         Arc::clone(&recovered_backend),
         cfg.clone(),
-        ReadView::new(
-            recovered_packs.manifest().finalized_number,
-            recovered_packs.manifest().finalized_hash,
-            recovered_packs.manifest().finalized_state_root,
-            recovered_packs.upper_account_snapshot(),
-            recovered_packs.upper_storage_snapshot(),
-        ),
+        ReadView::from_snapshot(recovered_packs.snapshot()),
     ));
 
     // First storage tile read after cold restart does strictly 1.0 S3 Range GET
@@ -394,39 +380,27 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
     assert_eq!(b_res.status, 200);
     assert_eq!(b_res.body, raw_bal2.as_ref());
 
-    // 4. Pareto rebalance promotes hot contract into persistent PinnedStore.
-    let meta = recovered_packs.contract_meta(&contract_owner).unwrap();
-    cold_nvme.upsert_contract_meta(
-        contract_owner,
-        meta.depth,
-        meta.approx_leaves,
-        meta.approx_zstd_bytes,
-    );
+    // 4. Pareto rebalance promotes hot contract into persistent PinnedStore (PackPtr-keyed).
     let plan = cold_nvme.plan_rebalance(Some(2));
     assert_eq!(plan.promote, vec![contract_owner]);
-    let reb = recovered_backend.execute_rebalance(&plan).unwrap();
+    let reb = recovered_backend.execute_rebalance(&plan, &recovered_packs.snapshot()).unwrap();
     assert_eq!(reb.promoted, vec![contract_owner]);
     assert!(cold_nvme.is_pinned(contract_owner));
 
-    // Reopen NVMe dir (clean restart): pinned contract persists and serves with 0 S3 GETs!
+    // Reopen NVMe dir (clean restart with same deployment_id): pinned contract persists and serves with 0 S3 GETs!
     drop(recovered_state);
     drop(recovered_backend);
     drop(cold_nvme);
 
-    let persisted_nvme = Arc::new(NvmeTier::open(cold_nvme_dir.path(), cfg.nvme.clone()).unwrap());
+    let persisted_nvme =
+        Arc::new(NvmeTier::open(cold_nvme_dir.path(), cfg.nvme.clone(), dep_id).unwrap());
     assert!(persisted_nvme.is_pinned(contract_owner));
     let persisted_backend =
         Arc::new(TieredBackend::new(Arc::clone(&persisted_nvme), Arc::clone(&recovered_packs)));
     let persisted_state = Arc::new(BalState::new(
         Arc::clone(&persisted_backend),
         cfg.clone(),
-        ReadView::new(
-            recovered_packs.manifest().finalized_number,
-            recovered_packs.manifest().finalized_hash,
-            recovered_packs.manifest().finalized_state_root,
-            recovered_packs.upper_account_snapshot(),
-            recovered_packs.upper_storage_snapshot(),
-        ),
+        ReadView::from_snapshot(recovered_packs.snapshot()),
     ));
 
     let gets_before_pinned = s3.get_count.load(Ordering::Relaxed);
@@ -464,19 +438,14 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
 
     // 5. Missing referenced S3 pack maps to HTTP 503 no-store (never 404!).
     let fault_nvme_dir = tempdir().unwrap();
-    let fault_nvme = Arc::new(NvmeTier::open(fault_nvme_dir.path(), cfg.nvme.clone()).unwrap());
+    let fault_nvme =
+        Arc::new(NvmeTier::open(fault_nvme_dir.path(), cfg.nvme.clone(), dep_id).unwrap());
     let fault_backend =
         Arc::new(TieredBackend::new(Arc::clone(&fault_nvme), Arc::clone(&recovered_packs)));
     let fault_state = Arc::new(BalState::new(
         fault_backend,
         cfg,
-        ReadView::new(
-            recovered_packs.manifest().finalized_number,
-            recovered_packs.manifest().finalized_hash,
-            recovered_packs.manifest().finalized_state_root,
-            recovered_packs.upper_account_snapshot(),
-            recovered_packs.upper_storage_snapshot(),
-        ),
+        ReadView::from_snapshot(recovered_packs.snapshot()),
     ));
 
     // Delete the referenced mutable pack from S3 underneath the pointer table.
@@ -503,7 +472,8 @@ fn m2_review_regressions_non_checkpoint_upper_recovery_stale_ptr_and_corrupt_nvm
 
     let s3 = Arc::new(MemObjectStore::new());
     let packs = Arc::new(PackStore::new_sparse(Arc::clone(&s3), cfg.clone()));
-    let nvme = Arc::new(NvmeTier::open(nvme_dir.path(), cfg.nvme.clone()).unwrap());
+    let nvme =
+        Arc::new(NvmeTier::open(nvme_dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap());
     let backend = Arc::new(TieredBackend::new(Arc::clone(&nvme), Arc::clone(&packs)));
 
     let owner = keccak256(Address::repeat_byte(0x42));
@@ -549,17 +519,18 @@ fn m2_review_regressions_non_checkpoint_upper_recovery_stale_ptr_and_corrupt_nvm
         .unwrap();
     assert_eq!(r1.checkpoint_seq, None, "must be a non-checkpoint epoch");
     let ptr_v1 = packs.subtree_ptr(&key);
+    let dep_id = packs.deployment_id();
 
     // P0 #1 regression: crash & recover at a non-checkpoint epoch MUST restore upper tries!
     let rec1 = PackStore::recover_sparse(Arc::clone(&s3), cfg.clone()).unwrap();
-    assert_eq!(rec1.upper_account_snapshot().get(&upper_acct_path), Some(&upper_acct_v1));
+    assert_eq!(rec1.snapshot().upper_account_node(&upper_acct_path), Some(&upper_acct_v1));
     assert_eq!(
-        rec1.upper_storage_snapshot().get(&(owner, upper_stor_path)),
+        rec1.snapshot().upper_storage_node(&owner, &upper_stor_path),
         Some(&upper_stor_v1)
     );
 
-    // Pin owner at v1, then advance to v2 on S3.
-    nvme.pin_contract_tagged(owner, PackDepth::D0, vec![(0u32, ptr_v1, blob_v1.clone())]).unwrap();
+    // Pin owner at v1 (PackPtr-keyed), then advance to v2 on S3.
+    nvme.pin_contract_ptrs(owner, vec![(ptr_v1, blob_v1.clone())]).unwrap();
     let r2 = backend
         .commit_finalized_epoch(EpochBatch {
             finalized_number: 128,
@@ -574,26 +545,36 @@ fn m2_review_regressions_non_checkpoint_upper_recovery_stale_ptr_and_corrupt_nvm
 
     // Non-checkpoint recovery also replays upper-trie deletions!
     let rec2 = PackStore::recover_sparse(Arc::clone(&s3), cfg.clone()).unwrap();
-    assert!(!rec2.upper_account_snapshot().contains_key(&upper_acct_path));
+    assert!(rec2.snapshot().upper_account_node(&upper_acct_path).is_none());
     assert_eq!(
-        rec2.upper_storage_snapshot().get(&(owner, upper_stor_path)),
+        rec2.snapshot().upper_storage_node(&owner, &upper_stor_path),
         Some(&upper_stor_v1)
     );
 
-    // P0 #2 & #3 regression: even if a stale v1 blob tagged with ptr_v1 is written into NVMe
-    // after v2 committed, TieredBackend MUST reject the stale tag and serve authoritative v2!
-    nvme.put_subtree_zstd_tagged(key, ptr_v1, &blob_v1).unwrap();
-    let served = backend.get_subtree_zstd(&key).unwrap().unwrap();
+    // P0 #2 & #3 regression: PackPtr-keyed NVMe makes serving stale ptr_v1 impossible when live ptr is ptr_v2!
+    nvme.put_by_ptr(&key, ptr_v1, &blob_v1).unwrap();
+    let served = backend.get_subtree_zstd(&key, None).unwrap().unwrap();
     assert_eq!(served, blob_v2, "stale PackPtr entry in NVMe must never be served");
+    // Meanwhile an in-flight reader pinned to old snapshot ptr_v1 STILL reads v1 cleanly!
+    let old_served = backend.get_subtree_zstd(&key, Some(ptr_v1)).unwrap().unwrap();
+    assert_eq!(old_served, blob_v1);
 
-    // P1 #9 regression: corrupt local pinned.idx and meta.json MUST wipe & rebuild cleanly on open!
+    // P1 #9 & P1-16 regression: corrupt pinned.idx OR mismatched deployment_id MUST wipe & rebuild cleanly!
     drop(backend);
     drop(nvme);
     std::fs::write(nvme_dir.path().join("pinned.idx"), b"corrupt-index-bytes").unwrap();
-    std::fs::write(nvme_dir.path().join("meta.json"), b"{not valid json").unwrap();
-    let healed_nvme = Arc::new(NvmeTier::open(nvme_dir.path(), cfg.nvme.clone()).unwrap());
-    let healed_backend = TieredBackend::new(healed_nvme, Arc::clone(&packs));
-    assert_eq!(healed_backend.get_subtree_zstd(&key).unwrap().unwrap(), blob_v2);
+    let healed_nvme = Arc::new(NvmeTier::open(nvme_dir.path(), cfg.nvme.clone(), dep_id).unwrap());
+    let healed_backend = TieredBackend::new(Arc::clone(&healed_nvme), Arc::clone(&packs));
+    assert_eq!(healed_backend.get_subtree_zstd(&key, None).unwrap().unwrap(), blob_v2);
+
+    // Different deployment_id (e.g. re-bootstrapped bucket) wipes stale pinned entries!
+    healed_nvme.pin_contract_ptrs(owner, vec![(ptr_v1, blob_v1)]).unwrap();
+    assert!(healed_nvme.is_pinned(owner));
+    drop(healed_backend);
+    drop(healed_nvme);
+    let wiped_nvme =
+        NvmeTier::open(nvme_dir.path(), cfg.nvme.clone(), B256::repeat_byte(0xff)).unwrap();
+    assert!(!wiped_nvme.is_pinned(owner));
 }
 
 #[test]
@@ -603,7 +584,8 @@ fn m2_tcp_http_server_smoke() {
     let cfg = OriginConfig::default();
     let s3 = Arc::new(MemObjectStore::new());
     let packs = Arc::new(PackStore::new_sparse(s3, cfg.clone()));
-    let nvme = Arc::new(NvmeTier::open(nvme_dir.path(), cfg.nvme.clone()).unwrap());
+    let nvme =
+        Arc::new(NvmeTier::open(nvme_dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap());
     let backend = Arc::new(TieredBackend::new(nvme, packs));
     let state = Arc::new(BalState::new(
         backend,

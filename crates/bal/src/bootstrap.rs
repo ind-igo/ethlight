@@ -4,29 +4,41 @@
 //! - [`StateSnapshotSource`] — provider-agnostic streaming state source trait (plus
 //!   [`MemSnapshotSource`] for tests/synthetic state and optional `reth-export`
 //!   [`RethSnapshotSource`] for frozen `reth` datadirs).
-//! - [`choose_storage_pack_depth`] — adaptive per-contract storage pack depth selector.
-//! - [`export_snapshot`] — builds and verifies storage + account MPTs against `state_root`
-//!   before writing anything to S3, splits upper tries and zstd-encoded bottom [`SubtreeBlob`]s,
-//!   packs immutable header + bytecodes, and commits an initial checkpoint + `manifest.json`.
-//! - [`verify_snapshot`] — recovers [`PackStore`] from S3, verifies the anchor header, walks
-//!   the ENTIRE account trie and EVERY contract's storage trie (upper + every S3 subtree),
-//!   recomputes every storage root and the account `state_root`, and verifies every referenced
-//!   contract bytecode.
+//! - [`choose_storage_pack_depth`] — re-exported adaptive per-contract storage pack depth
+//!   selector (`PackDepth::D0..=D5`).
+//! - [`export_snapshot`] — true O(1)-bucket-RAM streaming MPT export that builds storage +
+//!   account MPTs in sorted-key post-order, stages rolling ~1 GiB packs via
+//!   [`PackStore::upload_staged_pack`], verifies `state_root`, anchor header RLP, and all
+//!   referenced bytecodes, and atomically commits `manifest.json` ONCE at the end via
+//!   [`PackStore::commit_bootstrap`].
+//! - [`verify_snapshot`] — O(1)-memory full S3 verification recovering [`PackStore`],
+//!   decoding and verifying the anchor header RLP (`hash`, `number`, `state_root`), walking
+//!   the ENTIRE account trie and EVERY contract's storage trie with a 1-entry subtree cache,
+//!   requiring `ContractMeta` for every non-empty storage trie, recomputing every root, and
+//!   verifying every referenced contract bytecode.
 
-use crate::codec::{ContractMeta, PackDepth, SubtreeBlob, SubtreeKey};
-use crate::config::OriginConfig;
-use crate::packs::{EpochBatch, PackStore};
-use crate::store::{ImmutableKind, ObjectStore, StoreError};
-use alloy_primitives::{keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
-use alloy_rlp::Decodable;
-use alloy_trie::{
-    nodes::TrieNode, proof::ProofRetainer, HashBuilder, Nibbles, TrieAccount, EMPTY_ROOT_HASH,
+use crate::codec::{
+    ContractMeta, PackDepth, PackPtr, SubtreeBlob, SubtreeKey, MAX_SUBTREE_RAW_BYTES,
 };
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use crate::config::OriginConfig;
+use crate::packs::{Manifest, PackBuilder, PackEntryKey, PackKind, PackMeta, PackStore};
+use crate::store::{FinalizedSnapshot, ImmutableKind, ObjectStore, StoreError};
+use crate::trie_util::{
+    collect_canonical_bfs, nibbles_prefix_u32, TARGET_STORAGE_LEAVES_PER_BUCKET,
+};
+use alloy_primitives::{keccak256, Address, Bytes, B256, B64, KECCAK256_EMPTY, U256};
+use alloy_rlp::{Decodable, Encodable, Header as RlpHeader};
+use alloy_trie::{
+    nodes::{BranchNode, ExtensionNode, LeafNode, RlpNode, TrieNode},
+    HashBuilder, Nibbles, TrieAccount, TrieMask, EMPTY_ROOT_HASH,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-/// Target payload size per S3 pack during large bootstrap exports (~1 GiB).
-const TARGET_BOOTSTRAP_PACK_BYTES: usize = 1024 * 1024 * 1024;
+pub use crate::trie_util::choose_storage_pack_depth;
+
+/// Target payload size per S3 pack during bootstrap exports (~1 GiB).
+pub const TARGET_BOOTSTRAP_PACK_BYTES: usize = 1024 * 1024 * 1024;
 
 // ============================================================================
 // Errors
@@ -41,7 +53,7 @@ pub enum BootstrapError {
     Trie(String),
     /// Underlying S3 / [`PackStore`] error.
     Store(StoreError),
-    /// Snapshot source violated required invariants (e.g. unsorted keys).
+    /// Snapshot source violated required invariants (e.g. unsorted keys, invalid header, missing meta).
     InvalidSnapshot(String),
     /// Recomputed account trie root did not match expected `state_root`.
     StateRootMismatch { expected: B256, actual: B256 },
@@ -65,7 +77,7 @@ pub enum BootstrapError {
     CorruptBytecode { expected: B256, actual: B256 },
     /// Anchor block header is missing from S3.
     MissingHeader { block_hash: B256 },
-    /// Anchor block header bytes do not hash to `block_hash`.
+    /// Anchor block header bytes do not hash to `block_hash` (or differ from expected hash).
     CorruptHeader { expected: B256, actual: B256 },
 }
 
@@ -178,6 +190,32 @@ pub trait StateSnapshotSource {
     ) -> Result<Box<dyn Iterator<Item = Result<(B256, Bytes), BootstrapError>> + '_>, BootstrapError>;
 }
 
+/// Encode a canonical 15-field Ethereum RLP execution header carrying `number`
+/// and `state_root` (valid for [`ethlight_head::verify_rlp_header`]).
+pub fn encode_minimal_rlp_header(number: u64, state_root: B256) -> Bytes {
+    let mut payload = Vec::with_capacity(512);
+    B256::ZERO.encode(&mut payload); // 0: parent_hash
+    B256::ZERO.encode(&mut payload); // 1: ommers_hash
+    Address::ZERO.encode(&mut payload); // 2: beneficiary
+    state_root.encode(&mut payload); // 3: state_root
+    EMPTY_ROOT_HASH.encode(&mut payload); // 4: transactions_root
+    EMPTY_ROOT_HASH.encode(&mut payload); // 5: receipts_root
+    [0u8; 256].as_slice().encode(&mut payload); // 6: logs_bloom
+    U256::ZERO.encode(&mut payload); // 7: difficulty
+    number.encode(&mut payload); // 8: number
+    30_000_000u64.encode(&mut payload); // 9: gas_limit
+    0u64.encode(&mut payload); // 10: gas_used
+    (1_700_000_000u64.saturating_add(number.saturating_mul(12))).encode(&mut payload); // 11: timestamp
+    b"".as_slice().encode(&mut payload); // 12: extra_data
+    B256::ZERO.encode(&mut payload); // 13: mix_hash
+    B64::ZERO.encode(&mut payload); // 14: nonce
+
+    let mut out = Vec::with_capacity(payload.len() + 4);
+    RlpHeader { list: true, payload_length: payload.len() }.encode(&mut out);
+    out.extend_from_slice(&payload);
+    Bytes::from(out)
+}
+
 /// In-memory [`StateSnapshotSource`] for deterministic unit tests and synthetic state generation.
 #[derive(Debug, Clone)]
 pub struct MemSnapshotSource {
@@ -206,9 +244,25 @@ impl MemSnapshotSource {
         }
     }
 
-    /// Override `state_root` explicitly (useful for testing mismatch rejection).
+    /// Create an empty snapshot at `block_number` with a valid canonical RLP header
+    /// matching `block_number` and `EMPTY_ROOT_HASH`.
+    pub fn new_synthetic(block_number: u64) -> Self {
+        let raw_header = encode_minimal_rlp_header(block_number, EMPTY_ROOT_HASH);
+        Self::new(block_number, raw_header)
+    }
+
+    /// Override `state_root` explicitly AND rebuild the synthetic RLP header to carry it
+    /// (useful for testing `StateRootMismatch` rejection during export).
     pub fn set_state_root(&mut self, state_root: B256) {
         self.state_root = state_root;
+        self.raw_header = encode_minimal_rlp_header(self.block_number, state_root);
+        self.block_hash = keccak256(&self.raw_header);
+    }
+
+    /// Override `raw_header` and `block_hash` directly (for testing corrupt/mismatched headers).
+    pub fn set_raw_header(&mut self, raw_header: Bytes) {
+        self.block_hash = keccak256(&raw_header);
+        self.raw_header = raw_header;
     }
 
     /// Insert an account directly by its hashed address (`owner = keccak256(address)`).
@@ -298,10 +352,10 @@ impl MemSnapshotSource {
         acct_hb.root()
     }
 
-    /// Recompute and set `self.state_root` from the inserted accounts and storage.
+    /// Recompute `self.state_root` and refresh `raw_header` + `block_hash` to match.
     pub fn finalize_state_root(&mut self) -> B256 {
         let root = self.compute_state_root();
-        self.state_root = root;
+        self.set_state_root(root);
         root
     }
 
@@ -358,28 +412,6 @@ impl StateSnapshotSource for MemSnapshotSource {
 }
 
 // ============================================================================
-// Adaptive Storage Pack Depth Selector
-// ============================================================================
-
-/// Select the initial storage [`PackDepth`] for a contract based on its storage
-/// leaf count (`docs/origin-spec.md` §4.3, §5.1):
-/// - `< 256` leaves → [`PackDepth::D0`]
-/// - `256 .. 4_096` leaves → [`PackDepth::D2`]
-/// - `4_096 .. 65_536` leaves → [`PackDepth::D4`]
-/// - `>= 65_536` leaves → [`PackDepth::D6`]
-pub fn choose_storage_pack_depth(leaf_count: u64) -> PackDepth {
-    if leaf_count < 256 {
-        PackDepth::D0
-    } else if leaf_count < 4_096 {
-        PackDepth::D2
-    } else if leaf_count < 65_536 {
-        PackDepth::D4
-    } else {
-        PackDepth::D6
-    }
-}
-
-// ============================================================================
 // Export & Verify Reports
 // ============================================================================
 
@@ -422,23 +454,408 @@ pub struct VerifyReport {
 }
 
 // ============================================================================
-// Bootstrap Export Pipeline
+// Exact O(64)-Stack Streaming Sorted-Key MPT Emitter & Subtree Splitter
+// ============================================================================
+
+struct BranchFrame {
+    path: Nibbles,
+    children: [Option<RlpNode>; 16],
+}
+
+impl BranchFrame {
+    fn new(path: Nibbles) -> Self {
+        Self { path, children: std::array::from_fn(|_| None) }
+    }
+}
+
+fn common_prefix_len(a: &Nibbles, b: &Nibbles) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i < n && a.get_unchecked(i) == b.get_unchecked(i) {
+        i += 1;
+    }
+    i
+}
+
+fn build_branch_node(children: [Option<RlpNode>; 16]) -> TrieNode {
+    let mut stack = Vec::with_capacity(16);
+    let mut mask = TrieMask::default();
+    for (nib, child) in children.into_iter().enumerate() {
+        if let Some(rlp_node) = child {
+            mask.set_bit(nib as u8);
+            stack.push(rlp_node);
+        }
+    }
+    TrieNode::Branch(BranchNode::new(stack, mask))
+}
+
+/// Exact streaming sorted-key Ethereum MPT builder.
+///
+/// Consumes strictly ascending 64-nibble keys and emits every hashed
+/// (non-embedded) trie node `(path, hash, raw_rlp)` ONCE in strict post-order
+/// (children before parents), using O(64) stack memory regardless of trie size.
+///
+/// Non-root nodes with `rlp.len() < 32` are embedded directly into their parent
+/// per Ethereum Yellow Paper Appendix D; the root node at `path = ""` is always
+/// hashed and emitted.
+struct StreamingMptEmitter {
+    stack: Vec<BranchFrame>,
+    pending: Option<(Nibbles, Vec<u8>)>,
+}
+
+impl StreamingMptEmitter {
+    fn new() -> Self {
+        Self { stack: Vec::with_capacity(16), pending: None }
+    }
+
+    fn emit_child<F>(
+        path: Nibbles,
+        node: TrieNode,
+        on_node: &mut F,
+    ) -> Result<RlpNode, BootstrapError>
+    where
+        F: FnMut(Nibbles, B256, Bytes) -> Result<(), BootstrapError>,
+    {
+        let rlp = alloy_rlp::encode(&node);
+        if rlp.len() < 32 {
+            Ok(RlpNode::from_raw(&rlp).expect("rlp < 32 bytes fits in RlpNode"))
+        } else {
+            let hash = keccak256(&rlp);
+            on_node(path, hash, Bytes::from(rlp))?;
+            Ok(RlpNode::word_rlp(&hash))
+        }
+    }
+
+    fn attach_leaf<F>(
+        &mut self,
+        key: Nibbles,
+        value: Vec<u8>,
+        on_node: &mut F,
+    ) -> Result<(), BootstrapError>
+    where
+        F: FnMut(Nibbles, B256, Bytes) -> Result<(), BootstrapError>,
+    {
+        let top_depth = self.stack.last().expect("branch frame must exist").path.len();
+        let slot = key.get_unchecked(top_depth);
+        let leaf_path = key.slice(..top_depth + 1);
+        let leaf_node = TrieNode::Leaf(LeafNode::new(key.slice(top_depth + 1..), value));
+        let leaf_ref = Self::emit_child(leaf_path, leaf_node, on_node)?;
+        self.stack.last_mut().expect("branch frame must exist").children[slot as usize] =
+            Some(leaf_ref);
+        Ok(())
+    }
+
+    fn collapse_above<F>(
+        &mut self,
+        target_depth: usize,
+        on_node: &mut F,
+    ) -> Result<(), BootstrapError>
+    where
+        F: FnMut(Nibbles, B256, Bytes) -> Result<(), BootstrapError>,
+    {
+        while self.stack.last().is_some_and(|f| f.path.len() > target_depth) {
+            let frame = self.stack.pop().expect("checked non-empty");
+            let branch_node = build_branch_node(frame.children);
+            let branch_ref = Self::emit_child(frame.path, branch_node, on_node)?;
+
+            let parent_depth =
+                self.stack.last().map_or(0, |f| f.path.len()).max(target_depth);
+            if self.stack.last().is_none_or(|f| f.path.len() < parent_depth) {
+                self.stack.push(BranchFrame::new(frame.path.slice(..parent_depth)));
+            }
+            let parent_depth = self.stack.last().expect("parent frame exists").path.len();
+            let slot = frame.path.get_unchecked(parent_depth);
+            let slot_path = frame.path.slice(..parent_depth + 1);
+            let child_ref = if frame.path.len() > parent_depth + 1 {
+                let ext_key = frame.path.slice(parent_depth + 1..);
+                let ext_node = TrieNode::Extension(ExtensionNode::new(ext_key, branch_ref));
+                Self::emit_child(slot_path, ext_node, on_node)?
+            } else {
+                branch_ref
+            };
+            self.stack.last_mut().expect("parent frame exists").children[slot as usize] =
+                Some(child_ref);
+        }
+        Ok(())
+    }
+
+    fn add_leaf<F>(
+        &mut self,
+        key: Nibbles,
+        value: Vec<u8>,
+        on_node: &mut F,
+    ) -> Result<(), BootstrapError>
+    where
+        F: FnMut(Nibbles, B256, Bytes) -> Result<(), BootstrapError>,
+    {
+        if key.len() != 64 {
+            return Err(BootstrapError::Trie(format!(
+                "streaming MPT key length {} != 64",
+                key.len()
+            )));
+        }
+        let Some((cur_key, cur_val)) = self.pending.replace((key, value)) else {
+            return Ok(());
+        };
+        if key <= cur_key {
+            return Err(BootstrapError::InvalidSnapshot(format!(
+                "MPT keys not strictly ascending: {key:?} after {cur_key:?}"
+            )));
+        }
+        let lcp = common_prefix_len(&cur_key, &key);
+        if self.stack.last().is_none_or(|f| f.path.len() < lcp) {
+            self.stack.push(BranchFrame::new(cur_key.slice(..lcp)));
+        }
+        self.attach_leaf(cur_key, cur_val, on_node)?;
+        self.collapse_above(lcp, on_node)?;
+        Ok(())
+    }
+
+    fn finish<F>(mut self, on_node: &mut F) -> Result<B256, BootstrapError>
+    where
+        F: FnMut(Nibbles, B256, Bytes) -> Result<(), BootstrapError>,
+    {
+        let Some((last_key, last_val)) = self.pending.take() else {
+            return Ok(EMPTY_ROOT_HASH);
+        };
+        if self.stack.is_empty() {
+            let root_node = TrieNode::Leaf(LeafNode::new(last_key, last_val));
+            let rlp = alloy_rlp::encode(&root_node);
+            let hash = keccak256(&rlp);
+            on_node(Nibbles::default(), hash, Bytes::from(rlp))?;
+            return Ok(hash);
+        }
+
+        self.attach_leaf(last_key, last_val, on_node)?;
+        let bottom_depth = self.stack[0].path.len();
+        self.collapse_above(bottom_depth, on_node)?;
+        debug_assert_eq!(self.stack.len(), 1);
+
+        let frame = self.stack.pop().expect("bottom frame exists");
+        let branch_node = build_branch_node(frame.children);
+        if frame.path.is_empty() {
+            let rlp = alloy_rlp::encode(&branch_node);
+            let hash = keccak256(&rlp);
+            on_node(Nibbles::default(), hash, Bytes::from(rlp))?;
+            Ok(hash)
+        } else {
+            let branch_ref = Self::emit_child(frame.path, branch_node, on_node)?;
+            let ext_node = TrieNode::Extension(ExtensionNode::new(frame.path, branch_ref));
+            let rlp = alloy_rlp::encode(&ext_node);
+            let hash = keccak256(&rlp);
+            on_node(Nibbles::default(), hash, Bytes::from(rlp))?;
+            Ok(hash)
+        }
+    }
+}
+
+/// Receives post-order hashed trie nodes from [`StreamingMptEmitter`], retains
+/// only upper-trie nodes (`path.len() < depth`), and flushes each completed
+/// bottom `prefix` bucket immediately as a canonical BFS zstd [`SubtreeBlob`].
+struct StreamingTrieSink {
+    depth: PackDepth,
+    zstd_level: i32,
+    upper: HashMap<Nibbles, Bytes>,
+    current_prefix: Option<u32>,
+    current_bucket: HashMap<Nibbles, (B256, Bytes)>,
+    current_root: Option<(Nibbles, B256)>,
+    subtrees_emitted: u64,
+    total_zstd_bytes: u64,
+}
+
+impl StreamingTrieSink {
+    fn new(depth: PackDepth, zstd_level: i32) -> Self {
+        Self {
+            depth,
+            zstd_level,
+            upper: HashMap::new(),
+            current_prefix: None,
+            current_bucket: HashMap::new(),
+            current_root: None,
+            subtrees_emitted: 0,
+            total_zstd_bytes: 0,
+        }
+    }
+
+    fn on_node<F>(
+        &mut self,
+        path: Nibbles,
+        hash: B256,
+        rlp: Bytes,
+        on_subtree: &mut F,
+    ) -> Result<(), BootstrapError>
+    where
+        F: FnMut(u32, Vec<u8>) -> Result<(), BootstrapError>,
+    {
+        let depth_nibbles = self.depth.nibbles();
+        if path.len() < depth_nibbles {
+            self.upper.insert(path, rlp);
+            return Ok(());
+        }
+        let prefix = nibbles_prefix_u32(&path, depth_nibbles)
+            .expect("path.len() >= depth_nibbles guarantees prefix");
+        if self.current_prefix != Some(prefix) {
+            self.flush_current_bucket(on_subtree)?;
+            self.current_prefix = Some(prefix);
+        }
+        self.current_bucket.insert(path, (hash, rlp));
+        // Post-order emission guarantees the last node emitted for a prefix is
+        // the unique entry-point root of that bottom subtree bucket.
+        self.current_root = Some((path, hash));
+        Ok(())
+    }
+
+    fn flush_current_bucket<F>(&mut self, on_subtree: &mut F) -> Result<(), BootstrapError>
+    where
+        F: FnMut(u32, Vec<u8>) -> Result<(), BootstrapError>,
+    {
+        let Some(prefix) = self.current_prefix.take() else {
+            return Ok(());
+        };
+        let Some((root_path, root_hash)) = self.current_root.take() else {
+            return Ok(());
+        };
+        let bucket = std::mem::take(&mut self.current_bucket);
+        let nodes =
+            collect_canonical_bfs(&bucket, root_path, root_hash).map_err(BootstrapError::Trie)?;
+        if nodes.len() != bucket.len() {
+            return Err(BootstrapError::Trie(format!(
+                "bottom subtree bucket {prefix:#x} has unreachable nodes ({} reachable vs {} emitted)",
+                nodes.len(),
+                bucket.len()
+            )));
+        }
+        let blob = SubtreeBlob::new(root_hash, nodes);
+        let encoded = blob.encode_zstd(self.zstd_level).map_err(BootstrapError::Trie)?;
+        self.total_zstd_bytes = self.total_zstd_bytes.saturating_add(encoded.len() as u64);
+        self.subtrees_emitted += 1;
+        on_subtree(prefix, encoded)
+    }
+}
+
+/// Rolling pack writer that stages ~`target_pack_bytes` packs directly into S3
+/// via [`PackStore::upload_staged_pack`] without touching `manifest.json`.
+struct RollingPackWriter<'a, S: ObjectStore> {
+    pack_store: &'a PackStore<S>,
+    kind: PackKind,
+    block_number: u64,
+    zstd_level: i32,
+    target_pack_bytes: usize,
+    cur: Option<(u32, PackBuilder)>,
+}
+
+impl<'a, S: ObjectStore> RollingPackWriter<'a, S> {
+    fn new(
+        pack_store: &'a PackStore<S>,
+        kind: PackKind,
+        block_number: u64,
+        zstd_level: i32,
+        target_pack_bytes: usize,
+    ) -> Self {
+        Self {
+            pack_store,
+            kind,
+            block_number,
+            zstd_level,
+            target_pack_bytes: target_pack_bytes.max(1),
+            cur: None,
+        }
+    }
+
+    fn push_blob(
+        &mut self,
+        next_pack_id: &mut u32,
+        active_packs: &mut Vec<PackMeta>,
+        key: PackEntryKey,
+        blob: &[u8],
+    ) -> Result<PackPtr, BootstrapError> {
+        let should_flush = match &self.cur {
+            Some((_, builder)) => {
+                !builder.is_empty()
+                    && (builder.payload_bytes() as usize).saturating_add(blob.len())
+                        > self.target_pack_bytes
+            }
+            None => false,
+        };
+        if should_flush {
+            self.flush_active(active_packs)?;
+        }
+
+        if self.cur.is_none() {
+            let id = *next_pack_id;
+            *next_pack_id = next_pack_id
+                .checked_add(1)
+                .ok_or_else(|| BootstrapError::Trie("pack_id overflow during bootstrap".into()))?;
+            self.cur = Some((id, PackBuilder::new(self.kind, self.block_number, self.zstd_level)));
+        }
+
+        let (pack_id, builder) = self.cur.as_mut().expect("initialized above");
+        let (offset, len) = builder.push_blob(key, blob)?;
+        let ptr = PackPtr { pack_id: *pack_id, offset, len };
+
+        if (builder.payload_bytes() as usize) >= self.target_pack_bytes {
+            self.flush_active(active_packs)?;
+        }
+        Ok(ptr)
+    }
+
+    fn flush_active(&mut self, active_packs: &mut Vec<PackMeta>) -> Result<(), BootstrapError> {
+        let Some((pack_id, builder)) = self.cur.take() else {
+            return Ok(());
+        };
+        if builder.is_empty() {
+            return Ok(());
+        }
+        let (pack_bytes, payload_bytes, _entries) = builder.finish()?;
+        self.pack_store.upload_staged_pack(pack_id, pack_bytes)?;
+        active_packs.push(PackMeta {
+            pack_id,
+            total_bytes: payload_bytes,
+            live_bytes: payload_bytes,
+            kind: self.kind,
+            retired_at_epoch: None,
+        });
+        Ok(())
+    }
+}
+
+// ============================================================================
+// Bootstrap Export Pipeline (Streaming, O(1)-Bucket RAM, Single Atomic Commit)
 // ============================================================================
 
 /// Export a complete verified state snapshot from `source` into S3 via [`PackStore`].
 ///
 /// Guarantees:
-/// - Recomputes every contract's `storage_root` and the full account `state_root` and
-///   validates `raw_header` + all referenced bytecodes **before** writing any object to S3.
-/// - Splits every trie into upper nodes (`path.len() < depth`) and zstd-encoded bottom
-///   [`SubtreeBlob`]s (`path.len() >= depth`) in canonical `ethlight-tile` level/path order.
-/// - Commits an initial durable checkpoint (`latest_checkpoint_seq = Some(manifest_seq)`)
-///   and CAS-commits `manifest.json`.
+/// - Validates the anchor header RLP (`keccak256 == block_hash`, `number`, `state_root`),
+///   recomputes every contract's `storage_root` and the full account `state_root`, and
+///   hash-verifies every referenced bytecode BEFORE committing `manifest.json`.
+/// - Streams storage and account tries through [`StreamingMptEmitter`] in O(64)-stack /
+///   O(1)-bucket RAM, staging rolling ~1 GiB packs via [`PackStore::upload_staged_pack`].
+/// - Commits the initial checkpoint + `manifest.json` ONCE atomically at the very end via
+///   [`PackStore::commit_bootstrap`], so a mid-export crash never leaves a partial manifest.
 pub fn export_snapshot<S: ObjectStore, Src: StateSnapshotSource>(
     store: Arc<S>,
     config: OriginConfig,
     source: &Src,
     dense_accounts: bool,
+) -> Result<ExportReport, BootstrapError> {
+    export_snapshot_with_pack_target(
+        store,
+        config,
+        source,
+        dense_accounts,
+        TARGET_BOOTSTRAP_PACK_BYTES,
+    )
+}
+
+/// Configurable-pack-size variant of [`export_snapshot`] (primarily for tests
+/// exercising multi-pack rolling staging without gigabytes of synthetic data).
+pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource>(
+    store: Arc<S>,
+    config: OriginConfig,
+    source: &Src,
+    dense_accounts: bool,
+    target_pack_bytes: usize,
 ) -> Result<ExportReport, BootstrapError> {
     let block_number = source.block_number();
     let block_hash = source.block_hash();
@@ -455,19 +872,58 @@ pub fn export_snapshot<S: ObjectStore, Src: StateSnapshotSource>(
             actual: actual_header_hash,
         });
     }
+    let decoded_header = ethlight_head::verify_rlp_header(&raw_header, block_hash)
+        .map_err(|e| BootstrapError::InvalidSnapshot(format!("invalid anchor header RLP: {e}")))?;
+    if decoded_header.number != block_number {
+        return Err(BootstrapError::InvalidSnapshot(format!(
+            "anchor header number {} != source block_number {block_number}",
+            decoded_header.number
+        )));
+    }
+    if decoded_header.state_root != expected_state_root {
+        return Err(BootstrapError::InvalidSnapshot(format!(
+            "anchor header state_root {:#x} != source state_root {expected_state_root:#x}",
+            decoded_header.state_root
+        )));
+    }
 
     let zstd_level = config.packs.zstd_level;
+    let pack_store = if dense_accounts {
+        PackStore::new_dense(store, config)
+    } else {
+        PackStore::new_sparse(store, config)
+    };
 
-    let mut account_leaves: Vec<(B256, Vec<u8>)> = Vec::new();
-    let mut upper_storage_updates: Vec<((B256, Nibbles), Option<Bytes>)> = Vec::new();
-    let mut subtrees: Vec<(SubtreeKey, Vec<u8>)> = Vec::new();
-    let mut contract_meta_updates: Vec<(B256, Option<ContractMeta>)> = Vec::new();
+    let mut snapshot = FinalizedSnapshot::empty_authoritative(dense_accounts);
+    snapshot.manifest_seq = 1;
+    snapshot.finalized_number = block_number;
+    snapshot.finalized_hash = block_hash;
+    snapshot.finalized_state_root = expected_state_root;
+
+    let mut next_pack_id: u32 = 1;
+    let mut active_packs: Vec<PackMeta> = Vec::new();
+    let mut mut_writer = RollingPackWriter::new(
+        &pack_store,
+        PackKind::Mutable,
+        block_number,
+        zstd_level,
+        target_pack_bytes,
+    );
+
     let mut referenced_code_hashes: HashSet<B256> = HashSet::new();
-
     let mut accounts_exported: u64 = 0;
     let mut contracts_exported: u64 = 0;
     let mut storage_subtrees: u64 = 0;
     let mut legacy_empty_accounts: u64 = 0;
+
+    // Reusable small-contract buffer (at most D0 cap = 256 slots, ~16 KiB) so
+    // 99.9% of contracts finish in a single cursor pass without a second seek.
+    let small_cap = TARGET_STORAGE_LEAVES_PER_BUCKET as usize;
+    let mut small_storage_buf: Vec<(B256, Vec<u8>)> = Vec::with_capacity(small_cap);
+
+    // Account streaming sink + emitter (zero closure borrow conflicts).
+    let mut acct_sink = StreamingTrieSink::new(PackDepth::D6, zstd_level);
+    let mut acct_emitter = StreamingMptEmitter::new();
 
     let mut prev_owner: Option<B256> = None;
     for item in source.accounts()? {
@@ -481,9 +937,15 @@ pub fn export_snapshot<S: ObjectStore, Src: StateSnapshotSource>(
         }
         prev_owner = Some(owner);
 
-        // Stream and build this account's storage trie (if non-empty).
-        let mut storage_leaves: Vec<(B256, Vec<u8>)> = Vec::new();
+        // Stream contract storage without ever holding a giant `Vec` in RAM:
+        // - Pass 1 buffers up to 256 non-zero slots (D0); if a 257th arrives,
+        //   it immediately drops the buffer, finishes counting leaves in O(1) RAM,
+        //   chooses `depth`, and runs Pass 2 streaming directly into `mut_writer`.
+        small_storage_buf.clear();
+        let mut leaf_count: u64 = 0;
+        let mut overflowed_small = false;
         let mut prev_slot: Option<B256> = None;
+
         for slot_item in source.contract_storage(owner)? {
             let (hashed_slot, value) = slot_item?;
             if let Some(prev) = prev_slot {
@@ -497,32 +959,74 @@ pub fn export_snapshot<S: ObjectStore, Src: StateSnapshotSource>(
             if value.is_zero() {
                 continue;
             }
-            storage_leaves.push((hashed_slot, alloy_rlp::encode(value)));
+            leaf_count += 1;
+            if !overflowed_small {
+                if small_storage_buf.len() < small_cap {
+                    small_storage_buf.push((hashed_slot, alloy_rlp::encode(value)));
+                } else {
+                    small_storage_buf.clear();
+                    overflowed_small = true;
+                }
+            }
         }
 
-        let storage_root = if storage_leaves.is_empty() {
+        let storage_root = if leaf_count == 0 {
             EMPTY_ROOT_HASH
         } else {
-            let leaf_count = storage_leaves.len() as u64;
             let depth = choose_storage_pack_depth(leaf_count);
-            let built = build_and_split_trie(&storage_leaves, depth)?;
+            let mut stor_sink = StreamingTrieSink::new(depth, zstd_level);
+            let mut stor_emitter = StreamingMptEmitter::new();
+            let mut on_stor_subtree = |prefix: u32, encoded: Vec<u8>| -> Result<(), BootstrapError> {
+                let key = SubtreeKey::Storage { owner, depth, prefix };
+                let ptr = mut_writer.push_blob(
+                    &mut next_pack_id,
+                    &mut active_packs,
+                    PackEntryKey::Subtree(key),
+                    &encoded,
+                )?;
+                snapshot.set_subtree_ptr(key, ptr);
+                Ok(())
+            };
+            let mut on_stor_node = |path: Nibbles, hash: B256, rlp: Bytes| {
+                stor_sink.on_node(path, hash, rlp, &mut on_stor_subtree)
+            };
 
-            for (path, bytes) in built.upper {
-                upper_storage_updates.push(((owner, path), Some(bytes)));
+            if !overflowed_small {
+                for (hashed_slot, rlp_val) in small_storage_buf.drain(..) {
+                    stor_emitter.add_leaf(
+                        Nibbles::unpack(hashed_slot),
+                        rlp_val,
+                        &mut on_stor_node,
+                    )?;
+                }
+            } else {
+                for slot_item in source.contract_storage(owner)? {
+                    let (hashed_slot, value) = slot_item?;
+                    if value.is_zero() {
+                        continue;
+                    }
+                    stor_emitter.add_leaf(
+                        Nibbles::unpack(hashed_slot),
+                        alloy_rlp::encode(value),
+                        &mut on_stor_node,
+                    )?;
+                }
             }
+            let root = stor_emitter.finish(&mut on_stor_node)?;
+            drop(on_stor_node);
+            stor_sink.flush_current_bucket(&mut on_stor_subtree)?;
+            drop(on_stor_subtree);
 
-            let mut approx_zstd_bytes: u64 = 0;
-            for (prefix, blob) in built.subtrees {
-                let encoded = blob.encode_zstd(zstd_level).map_err(BootstrapError::Trie)?;
-                approx_zstd_bytes = approx_zstd_bytes.saturating_add(encoded.len() as u64);
-                subtrees.push((SubtreeKey::Storage { owner, depth, prefix }, encoded));
-                storage_subtrees += 1;
+            storage_subtrees = storage_subtrees.saturating_add(stor_sink.subtrees_emitted);
+            if !stor_sink.upper.is_empty() {
+                snapshot.upper_storage.insert(owner, Arc::new(stor_sink.upper));
             }
-
-            contract_meta_updates
-                .push((owner, Some(ContractMeta::new(depth, leaf_count, approx_zstd_bytes))));
+            snapshot.contract_meta.insert(
+                owner,
+                ContractMeta::new(depth, leaf_count, stor_sink.total_zstd_bytes),
+            );
             contracts_exported += 1;
-            built.root
+            root
         };
 
         let trie_acc = TrieAccount {
@@ -544,7 +1048,25 @@ pub fn export_snapshot<S: ObjectStore, Src: StateSnapshotSource>(
             referenced_code_hashes.insert(trie_acc.code_hash);
         }
 
-        account_leaves.push((owner, alloy_rlp::encode(&trie_acc)));
+        let mut on_acct_subtree = |prefix: u32, encoded: Vec<u8>| -> Result<(), BootstrapError> {
+            let key = SubtreeKey::Account(prefix);
+            let ptr = mut_writer.push_blob(
+                &mut next_pack_id,
+                &mut active_packs,
+                PackEntryKey::Subtree(key),
+                &encoded,
+            )?;
+            snapshot.set_subtree_ptr(key, ptr);
+            Ok(())
+        };
+        let mut on_acct_node = |path: Nibbles, hash: B256, rlp: Bytes| {
+            acct_sink.on_node(path, hash, rlp, &mut on_acct_subtree)
+        };
+        acct_emitter.add_leaf(
+            Nibbles::unpack(owner),
+            alloy_rlp::encode(&trie_acc),
+            &mut on_acct_node,
+        )?;
         accounts_exported += 1;
     }
 
@@ -556,21 +1078,61 @@ pub fn export_snapshot<S: ObjectStore, Src: StateSnapshotSource>(
         );
     }
 
-    // Build account trie and verify `state_root` BEFORE writing anything to S3.
-    let built_accounts = build_and_split_trie(&account_leaves, PackDepth::D6)?;
-    if built_accounts.root != expected_state_root {
+    let recomputed_state_root = {
+        let mut on_acct_subtree = |prefix: u32, encoded: Vec<u8>| -> Result<(), BootstrapError> {
+            let key = SubtreeKey::Account(prefix);
+            let ptr = mut_writer.push_blob(
+                &mut next_pack_id,
+                &mut active_packs,
+                PackEntryKey::Subtree(key),
+                &encoded,
+            )?;
+            snapshot.set_subtree_ptr(key, ptr);
+            Ok(())
+        };
+        let mut on_acct_node = |path: Nibbles, hash: B256, rlp: Bytes| {
+            acct_sink.on_node(path, hash, rlp, &mut on_acct_subtree)
+        };
+        let root = acct_emitter.finish(&mut on_acct_node)?;
+        drop(on_acct_node);
+        acct_sink.flush_current_bucket(&mut on_acct_subtree)?;
+        root
+    };
+    let account_subtrees = acct_sink.subtrees_emitted;
+
+    // Verify `state_root` BEFORE finalizing packs or committing `manifest.json`!
+    if recomputed_state_root != expected_state_root {
         return Err(BootstrapError::StateRootMismatch {
             expected: expected_state_root,
-            actual: built_accounts.root,
+            actual: recomputed_state_root,
         });
     }
 
-    // Collect and hash-verify all bytecodes before writing anything to S3.
-    let mut immutables: Vec<(ImmutableKind, B256, Bytes)> =
-        vec![(ImmutableKind::Header, block_hash, raw_header)];
+    for (path, bytes) in acct_sink.upper {
+        snapshot.upper_account.insert(path, bytes);
+    }
+
+    // Stream anchor header and bytecodes into rolling immutable packs, zstd-compressed
+    // to match `PackStore::get_immutable_by_ptr` and verifying every hash.
+    let mut imm_writer = RollingPackWriter::new(
+        &pack_store,
+        PackKind::Immutable,
+        block_number,
+        zstd_level,
+        target_pack_bytes,
+    );
+    let header_zstd = zstd::stream::encode_all(std::io::Cursor::new(raw_header.as_ref()), zstd_level)
+        .map_err(|e| BootstrapError::Store(StoreError::Backend(format!("zstd encode header: {e}"))))?;
+    let header_ptr = imm_writer.push_blob(
+        &mut next_pack_id,
+        &mut active_packs,
+        PackEntryKey::Immutable { kind: ImmutableKind::Header, hash: block_hash },
+        &header_zstd,
+    )?;
+    snapshot.immutables.insert((ImmutableKind::Header, block_hash), header_ptr);
+
     let mut seen_codes: HashSet<B256> = HashSet::new();
     let mut bytecodes_exported: u64 = 0;
-
     for item in source.bytecodes()? {
         let (code_hash, bytecode) = item?;
         if bytecode.is_empty() {
@@ -587,7 +1149,20 @@ pub fn export_snapshot<S: ObjectStore, Src: StateSnapshotSource>(
             return Err(BootstrapError::CorruptBytecode { expected: code_hash, actual });
         }
         if seen_codes.insert(code_hash) {
-            immutables.push((ImmutableKind::Bytecode, code_hash, bytecode));
+            let code_zstd =
+                zstd::stream::encode_all(std::io::Cursor::new(bytecode.as_ref()), zstd_level)
+                    .map_err(|e| {
+                        BootstrapError::Store(StoreError::Backend(format!(
+                            "zstd encode bytecode: {e}"
+                        )))
+                    })?;
+            let ptr = imm_writer.push_blob(
+                &mut next_pack_id,
+                &mut active_packs,
+                PackEntryKey::Immutable { kind: ImmutableKind::Bytecode, hash: code_hash },
+                &code_zstd,
+            )?;
+            snapshot.immutables.insert((ImmutableKind::Bytecode, code_hash), ptr);
             bytecodes_exported += 1;
         }
     }
@@ -598,192 +1173,60 @@ pub fn export_snapshot<S: ObjectStore, Src: StateSnapshotSource>(
         }
     }
 
-    // Split account trie into upper_account (< 6 nibbles) and depth-6 bottom SubtreeBlobs.
-    let upper_account_updates: Vec<(Nibbles, Option<Bytes>)> =
-        built_accounts.upper.into_iter().map(|(p, b)| (p, Some(b))).collect();
+    // Flush remaining staged packs now that every root and bytecode has verified.
+    mut_writer.flush_active(&mut active_packs)?;
+    imm_writer.flush_active(&mut active_packs)?;
 
-    let mut account_subtrees: u64 = 0;
-    for (prefix, blob) in built_accounts.subtrees {
-        let encoded = blob.encode_zstd(zstd_level).map_err(BootstrapError::Trie)?;
-        subtrees.push((SubtreeKey::Account(prefix), encoded));
-        account_subtrees += 1;
-    }
+    // Single atomic final manifest + checkpoint commit.
+    let mut manifest = Manifest::default();
+    manifest.seq = 1;
+    manifest.finalized_number = block_number;
+    manifest.finalized_hash = block_hash;
+    manifest.finalized_state_root = recomputed_state_root;
+    manifest.latest_checkpoint_seq = Some(1);
+    manifest.next_pack_id = next_pack_id;
+    manifest.active_packs = active_packs;
+    manifest.packs_since_checkpoint = Vec::new();
 
-    // Flush to S3 via `PackStore::flush_epoch`, forcing a durable checkpoint on the
-    // bootstrap commit (`checkpoint_every_epochs = 1`). Split into ~1 GiB packs only if
-    // the dataset exceeds `TARGET_BOOTSTRAP_PACK_BYTES`.
-    let manifest_seq = flush_bootstrap_to_store(
-        store,
-        config,
-        dense_accounts,
-        block_number,
-        block_hash,
-        built_accounts.root,
-        subtrees,
-        immutables,
-        contract_meta_updates,
-        upper_account_updates,
-        upper_storage_updates,
-    )?;
+    pack_store.commit_bootstrap(manifest, snapshot)?;
 
     Ok(ExportReport {
         block_number,
         block_hash,
-        state_root: built_accounts.root,
+        state_root: recomputed_state_root,
         accounts_exported,
         contracts_exported,
         account_subtrees,
         storage_subtrees,
         bytecodes_exported,
-        manifest_seq,
+        manifest_seq: 1,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flush_bootstrap_to_store<S: ObjectStore>(
-    store: Arc<S>,
-    config: OriginConfig,
-    dense_accounts: bool,
-    block_number: u64,
-    block_hash: B256,
-    state_root: B256,
-    subtrees: Vec<(SubtreeKey, Vec<u8>)>,
-    immutables: Vec<(ImmutableKind, B256, Bytes)>,
-    contract_meta_updates: Vec<(B256, Option<ContractMeta>)>,
-    upper_account_updates: Vec<(Nibbles, Option<Bytes>)>,
-    upper_storage_updates: Vec<((B256, Nibbles), Option<Bytes>)>,
-) -> Result<u64, BootstrapError> {
-    let total_subtree_bytes: usize = subtrees.iter().map(|(_, b)| b.len()).sum();
-    let total_imm_bytes: usize = immutables.iter().map(|(_, _, b)| b.len()).sum();
-
-    // Fast path: everything fits in a single mutable pack + single immutable pack.
-    if total_subtree_bytes <= TARGET_BOOTSTRAP_PACK_BYTES
-        && total_imm_bytes <= TARGET_BOOTSTRAP_PACK_BYTES
-    {
-        let mut export_cfg = config;
-        export_cfg.packs.checkpoint_every_epochs = 1;
-        let pack_store = if dense_accounts {
-            PackStore::new_dense(store, export_cfg)
-        } else {
-            PackStore::new_sparse(store, export_cfg)
-        };
-        let report = pack_store.flush_epoch(EpochBatch {
-            finalized_number: block_number,
-            finalized_hash: block_hash,
-            finalized_state_root: state_root,
-            subtrees,
-            deleted_subtrees: Vec::new(),
-            immutables,
-            contract_meta_updates,
-            upper_account_updates,
-            upper_storage_updates,
-        })?;
-        return Ok(report.manifest_seq);
-    }
-
-    // Large dataset path: chunk mutable subtrees and immutables into ~1 GiB packs,
-    // flushing intermediate chunks without checkpointing, then writing the final
-    // checkpoint + upper tries on the last commit.
-    let mut subtree_chunks: Vec<Vec<(SubtreeKey, Vec<u8>)>> = Vec::new();
-    let mut cur_chunk = Vec::new();
-    let mut cur_bytes = 0usize;
-    for entry in subtrees {
-        let len = entry.1.len();
-        if !cur_chunk.is_empty() && cur_bytes + len > TARGET_BOOTSTRAP_PACK_BYTES {
-            subtree_chunks.push(std::mem::take(&mut cur_chunk));
-            cur_bytes = 0;
-        }
-        cur_bytes += len;
-        cur_chunk.push(entry);
-    }
-    if !cur_chunk.is_empty() {
-        subtree_chunks.push(cur_chunk);
-    }
-
-    let mut imm_chunks: Vec<Vec<(ImmutableKind, B256, Bytes)>> = Vec::new();
-    let mut cur_imm = Vec::new();
-    let mut cur_imm_bytes = 0usize;
-    for entry in immutables {
-        let len = entry.2.len();
-        if !cur_imm.is_empty() && cur_imm_bytes + len > TARGET_BOOTSTRAP_PACK_BYTES {
-            imm_chunks.push(std::mem::take(&mut cur_imm));
-            cur_imm_bytes = 0;
-        }
-        cur_imm_bytes += len;
-        cur_imm.push(entry);
-    }
-    if !cur_imm.is_empty() {
-        imm_chunks.push(cur_imm);
-    }
-
-    let total_batches = subtree_chunks.len().max(imm_chunks.len()).max(1);
-    let mut s_iter = subtree_chunks.into_iter();
-    let mut i_iter = imm_chunks.into_iter();
-
-    // Intermediate chunks with checkpointing disabled (`checkpoint_every_epochs = 0`).
-    let mut inter_cfg = config.clone();
-    inter_cfg.packs.checkpoint_every_epochs = 0;
-    let inter_store = if dense_accounts {
-        PackStore::new_dense(Arc::clone(&store), inter_cfg)
-    } else {
-        PackStore::new_sparse(Arc::clone(&store), inter_cfg)
-    };
-    for _ in 0..total_batches.saturating_sub(1) {
-        inter_store.flush_epoch(EpochBatch {
-            finalized_number: block_number,
-            finalized_hash: block_hash,
-            finalized_state_root: state_root,
-            subtrees: s_iter.next().unwrap_or_default(),
-            deleted_subtrees: Vec::new(),
-            immutables: i_iter.next().unwrap_or_default(),
-            contract_meta_updates: Vec::new(),
-            upper_account_updates: Vec::new(),
-            upper_storage_updates: Vec::new(),
-        })?;
-    }
-    drop(inter_store);
-
-    // Final chunk: recover with `checkpoint_every_epochs = 1` and commit upper tries + metadata.
-    let mut final_cfg = config;
-    final_cfg.packs.checkpoint_every_epochs = 1;
-    let final_store = if dense_accounts {
-        PackStore::recover(store, final_cfg)?
-    } else {
-        PackStore::recover_sparse(store, final_cfg)?
-    };
-    let report = final_store.flush_epoch(EpochBatch {
-        finalized_number: block_number,
-        finalized_hash: block_hash,
-        finalized_state_root: state_root,
-        subtrees: s_iter.next().unwrap_or_default(),
-        deleted_subtrees: Vec::new(),
-        immutables: i_iter.next().unwrap_or_default(),
-        contract_meta_updates,
-        upper_account_updates,
-        upper_storage_updates,
-    })?;
-    Ok(report.manifest_seq)
-}
-
 // ============================================================================
-// Full S3 Snapshot Verification Pipeline
+// O(1)-Memory Full S3 Snapshot Verification Pipeline
 // ============================================================================
 
-/// Recover [`PackStore`] from S3 and exhaustively verify the entire snapshot:
+/// Recover [`PackStore`] from S3 and exhaustively verify the entire snapshot
+/// using strictly O(1) subtree cache memory:
 /// 1. Recovers `manifest.json` + checkpoint + any `packs_since_checkpoint`.
-/// 2. Fetches and hash-verifies the anchor header (`ImmutableKind::Header`).
-/// 3. Walks the ENTIRE account trie from `manifest.finalized_state_root` (upper + every
-///    referenced depth-6 [`SubtreeBlob`] in S3), checking every node hash, embedded node,
-///    and canonical account RLP, and recomputing the account `state_root`.
-/// 4. For every account with `storage_root != EMPTY_ROOT_HASH`: walks its ENTIRE storage
-///    trie from `upper_storage` + every referenced S3 storage [`SubtreeBlob`], checking
-///    every node hash and recomputing `storage_root`.
-/// 5. For every account with `code_hash != KECCAK256_EMPTY`: fetches its bytecode from S3
+/// 2. Asserts `manifest.finalized_hash == expected_block_hash` if provided.
+/// 3. Fetches, hash-verifies, and RLP-decodes the anchor header (`ImmutableKind::Header`),
+///    checking `decoded.state_root == manifest.finalized_state_root` and
+///    `decoded.number == manifest.finalized_number`.
+/// 4. Walks the ENTIRE account trie from `manifest.finalized_state_root` (upper + every
+///    referenced depth-6 [`SubtreeBlob`] in S3 via a 1-entry cache), checking every node hash,
+///    embedded node, and canonical account RLP, and recomputing `state_root`.
+/// 5. For every account with `storage_root != EMPTY_ROOT_HASH`: requires `ContractMeta`,
+///    walks its ENTIRE storage trie at `meta.depth` (1-entry cache), cross-checks leaf count,
+///    and recomputes `storage_root`.
+/// 6. For every account with `code_hash != KECCAK256_EMPTY`: fetches its bytecode from S3
 ///    and asserts `keccak256(code) == code_hash`.
 pub fn verify_snapshot<S: ObjectStore>(
     store: Arc<S>,
     config: OriginConfig,
     dense_accounts: bool,
+    expected_block_hash: Option<B256>,
 ) -> Result<VerifyReport, BootstrapError> {
     let pack_store = if dense_accounts {
         PackStore::recover(store, config)?
@@ -791,14 +1234,24 @@ pub fn verify_snapshot<S: ObjectStore>(
         PackStore::recover_sparse(store, config)?
     };
     let manifest = pack_store.manifest();
+    let snap = pack_store.snapshot();
     let block_number = manifest.finalized_number;
     let block_hash = manifest.finalized_hash;
     let state_root = manifest.finalized_state_root;
 
-    // 1. Fetch & hash-verify anchor header.
-    let raw_header = pack_store
-        .get_immutable(ImmutableKind::Header, &block_hash)?
-        .ok_or(BootstrapError::MissingHeader { block_hash })?;
+    if let Some(exp) = expected_block_hash {
+        if block_hash != exp {
+            return Err(BootstrapError::CorruptHeader { expected: exp, actual: block_hash });
+        }
+    }
+
+    // 1. Fetch, hash-verify, and RLP-decode the anchor header.
+    let header_ptr = snap.immutable_ptr(ImmutableKind::Header, &block_hash);
+    if header_ptr.is_empty() {
+        return Err(BootstrapError::MissingHeader { block_hash });
+    }
+    let raw_header =
+        pack_store.get_immutable_by_ptr(ImmutableKind::Header, &block_hash, header_ptr)?;
     let actual_header_hash = keccak256(&raw_header);
     if actual_header_hash != block_hash {
         return Err(BootstrapError::CorruptHeader {
@@ -806,10 +1259,20 @@ pub fn verify_snapshot<S: ObjectStore>(
             actual: actual_header_hash,
         });
     }
-
-    let upper_account = pack_store.upper_account_snapshot();
-    let upper_storage = pack_store.upper_storage_snapshot();
-    let contract_meta = pack_store.all_contract_meta();
+    let decoded_header = ethlight_head::verify_rlp_header(&raw_header, block_hash)
+        .map_err(|e| BootstrapError::InvalidSnapshot(format!("anchor header RLP invalid: {e}")))?;
+    if decoded_header.state_root != state_root {
+        return Err(BootstrapError::StateRootMismatch {
+            expected: decoded_header.state_root,
+            actual: state_root,
+        });
+    }
+    if decoded_header.number != block_number {
+        return Err(BootstrapError::InvalidSnapshot(format!(
+            "anchor header number {} != manifest finalized_number {block_number}",
+            decoded_header.number
+        )));
+    }
 
     let mut acct_hb = HashBuilder::default();
     let mut prev_acct_key: Option<Nibbles> = None;
@@ -818,13 +1281,14 @@ pub fn verify_snapshot<S: ObjectStore>(
     let mut storage_nodes_verified: u64 = 0;
     let mut verified_bytecodes: HashSet<B256> = HashSet::new();
 
-    // 2. Walk the entire account trie in canonical ascending nibble order.
+    // 2. Walk the entire account trie in canonical ascending nibble order (1-entry cache).
     let account_nodes_verified = walk_and_verify_trie(
         &pack_store,
+        &snap,
         None,
         state_root,
         PackDepth::D6,
-        &|p| upper_account.get(p).cloned(),
+        &|p| snap.upper_account_node(p).cloned(),
         &mut |full_key, leaf_rlp| {
             if let Some(prev) = prev_acct_key {
                 if full_key <= prev {
@@ -849,18 +1313,32 @@ pub fn verify_snapshot<S: ObjectStore>(
             acct_hb.add_leaf(full_key, &leaf_rlp);
             accounts_verified += 1;
 
-            // 3. Verify complete storage trie if non-empty.
+            // 3. Verify complete storage trie if non-empty (requiring ContractMeta!).
             if account.storage_root != EMPTY_ROOT_HASH {
-                let stor_depth = contract_meta.get(&owner).map_or(PackDepth::D0, |m| m.depth);
+                let meta = snap.contract_meta(&owner).ok_or_else(|| {
+                    BootstrapError::InvalidSnapshot(format!(
+                        "missing ContractMeta for contract {owner:#x} (storage_root {:#x})",
+                        account.storage_root
+                    ))
+                })?;
+                if meta.approx_leaves == 0 {
+                    return Err(BootstrapError::InvalidSnapshot(format!(
+                        "ContractMeta for {owner:#x} has approx_leaves == 0 despite non-empty storage_root {:#x}",
+                        account.storage_root
+                    )));
+                }
+
                 let mut stor_hb = HashBuilder::default();
                 let mut prev_slot_key: Option<Nibbles> = None;
+                let mut walked_leaves: u64 = 0;
 
                 let stor_nodes = walk_and_verify_trie(
                     &pack_store,
+                    &snap,
                     Some(owner),
                     account.storage_root,
-                    stor_depth,
-                    &|p| upper_storage.get(&(owner, *p)).cloned(),
+                    meta.depth,
+                    &|p| snap.upper_storage_node(&owner, p).cloned(),
                     &mut |slot_key, slot_rlp| {
                         if let Some(prev) = prev_slot_key {
                             if slot_key <= prev {
@@ -887,6 +1365,7 @@ pub fn verify_snapshot<S: ObjectStore>(
                             )));
                         }
                         stor_hb.add_leaf(slot_key, &slot_rlp);
+                        walked_leaves += 1;
                         Ok(())
                     },
                 )?;
@@ -899,6 +1378,17 @@ pub fn verify_snapshot<S: ObjectStore>(
                         actual: recomputed_storage_root,
                     });
                 }
+                if walked_leaves == 0 {
+                    return Err(BootstrapError::InvalidSnapshot(format!(
+                        "walked 0 storage leaves for {owner:#x} despite non-empty storage_root"
+                    )));
+                }
+                if manifest.seq == 1 && meta.approx_leaves != walked_leaves {
+                    return Err(BootstrapError::InvalidSnapshot(format!(
+                        "ContractMeta approx_leaves {} != walked {} for {owner:#x} at bootstrap seq=1",
+                        meta.approx_leaves, walked_leaves
+                    )));
+                }
 
                 storage_nodes_verified += stor_nodes;
                 contracts_verified += 1;
@@ -907,9 +1397,15 @@ pub fn verify_snapshot<S: ObjectStore>(
             // 4. Verify contract bytecode if non-empty.
             if account.code_hash != KECCAK256_EMPTY && verified_bytecodes.insert(account.code_hash)
             {
-                let code = pack_store
-                    .get_immutable(ImmutableKind::Bytecode, &account.code_hash)?
-                    .ok_or(BootstrapError::MissingBytecode { code_hash: account.code_hash })?;
+                let code_ptr = snap.immutable_ptr(ImmutableKind::Bytecode, &account.code_hash);
+                if code_ptr.is_empty() {
+                    return Err(BootstrapError::MissingBytecode { code_hash: account.code_hash });
+                }
+                let code = pack_store.get_immutable_by_ptr(
+                    ImmutableKind::Bytecode,
+                    &account.code_hash,
+                    code_ptr,
+                )?;
                 let actual = keccak256(&code);
                 if actual != account.code_hash {
                     return Err(BootstrapError::CorruptBytecode {
@@ -944,114 +1440,18 @@ pub fn verify_snapshot<S: ObjectStore>(
 }
 
 // ============================================================================
-// Trie Build, Split, and Full-Walk Helpers
+// O(1)-Cache Exhaustive Trie Walker
 // ============================================================================
 
-struct BuiltTrie {
-    root: B256,
-    upper: Vec<(Nibbles, Bytes)>,
-    subtrees: Vec<(u32, SubtreeBlob)>,
-}
-
-/// Build an Ethereum MPT from strictly ascending `(B256, rlp_value)` leaves and split
-/// its reachable hashed nodes into `upper` (`path.len() < depth`) and bottom
-/// [`SubtreeBlob`]s (`path.len() >= depth`, in canonical `ethlight-tile` level/path order).
-fn build_and_split_trie(
-    leaves: &[(B256, Vec<u8>)],
-    depth: PackDepth,
-) -> Result<BuiltTrie, BootstrapError> {
-    if leaves.is_empty() {
-        return Ok(BuiltTrie { root: EMPTY_ROOT_HASH, upper: Vec::new(), subtrees: Vec::new() });
-    }
-
-    let targets = leaves.iter().map(|(k, _)| Nibbles::unpack(*k));
-    let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::from_iter(targets));
-    for (k, v) in leaves {
-        hb.add_leaf(Nibbles::unpack(*k), v);
-    }
-    let root = hb.root();
-    let all_nodes: HashMap<Nibbles, Bytes> =
-        hb.take_proof_nodes().into_nodes_sorted().into_iter().collect();
-
-    let depth_nibbles = depth.nibbles();
-    let mut upper: Vec<(Nibbles, Bytes)> = Vec::new();
-    let mut subtrees: BTreeMap<u32, SubtreeBlob> = BTreeMap::new();
-    let mut queue: VecDeque<(Nibbles, B256)> = VecDeque::new();
-    queue.push_back((Nibbles::default(), root));
-
-    while let Some((path, expected_hash)) = queue.pop_front() {
-        let rlp = all_nodes.get(&path).ok_or_else(|| {
-            BootstrapError::Trie(format!(
-                "missing retained trie node at {path:?} ({expected_hash:#x})"
-            ))
-        })?;
-        let actual = keccak256(rlp);
-        if actual != expected_hash {
-            return Err(BootstrapError::Trie(format!(
-                "retained trie node hash mismatch at {path:?}: expected {expected_hash:#x}, got {actual:#x}"
-            )));
-        }
-
-        if path.len() < depth_nibbles {
-            let children = ethlight_tile::children(&path, rlp)
-                .map_err(|e| BootstrapError::Trie(format!("decode node at {path:?}: {e}")))?;
-            upper.push((path, rlp.clone()));
-            for child in children {
-                queue.push_back(child);
-            }
-        } else {
-            // Unique hashed entry-point for this `depth`-nibble prefix.
-            let prefix = nibbles_prefix_u32(&path, depth_nibbles);
-            let blob = collect_subtree_bfs(&all_nodes, path, expected_hash)?;
-            if subtrees.insert(prefix, blob).is_some() {
-                return Err(BootstrapError::Trie(format!(
-                    "duplicate bottom subtree entry-point for depth {depth:?} prefix {prefix:#x}"
-                )));
-            }
-        }
-    }
-
-    Ok(BuiltTrie { root, upper, subtrees: subtrees.into_iter().collect() })
-}
-
-/// Collect a complete bottom subtree in canonical `ethlight-tile` BFS (level/path) order.
-fn collect_subtree_bfs(
-    all_nodes: &HashMap<Nibbles, Bytes>,
-    root_path: Nibbles,
-    root_hash: B256,
-) -> Result<SubtreeBlob, BootstrapError> {
-    let mut nodes: Vec<Bytes> = Vec::new();
-    let mut level: Vec<(Nibbles, B256)> = vec![(root_path, root_hash)];
-
-    while !level.is_empty() {
-        let mut next: Vec<(Nibbles, B256)> = Vec::new();
-        for (path, expected_hash) in level {
-            let rlp = all_nodes.get(&path).ok_or_else(|| {
-                BootstrapError::Trie(format!(
-                    "missing retained bottom node at {path:?} ({expected_hash:#x})"
-                ))
-            })?;
-            let actual = keccak256(rlp);
-            if actual != expected_hash {
-                return Err(BootstrapError::Trie(format!(
-                    "retained bottom node hash mismatch at {path:?}: expected {expected_hash:#x}, got {actual:#x}"
-                )));
-            }
-            let children = ethlight_tile::children(&path, rlp)
-                .map_err(|e| BootstrapError::Trie(format!("decode bottom node at {path:?}: {e}")))?;
-            next.extend(children);
-            nodes.push(rlp.clone());
-        }
-        level = next;
-    }
-
-    Ok(SubtreeBlob::new(root_hash, nodes))
-}
+/// 1-entry subtree cache: DFS visits nibble prefixes in strictly ascending order,
+/// so each bottom subtree is fetched at most once and memory is strictly O(1).
+type OneEntrySubtreeCache = Option<(u32, HashMap<B256, Bytes>)>;
 
 /// Exhaustively walk a trie from `expected_root`, verifying every hashed node (upper and
 /// bottom S3 subtrees) and every embedded node, invoking `on_leaf` in ascending key order.
 fn walk_and_verify_trie<S, U, F>(
     pack_store: &PackStore<S>,
+    snap: &FinalizedSnapshot,
     owner: Option<B256>,
     expected_root: B256,
     pack_depth: PackDepth,
@@ -1067,11 +1467,12 @@ where
         return Ok(0);
     }
 
-    let mut subtree_cache: HashMap<u32, HashMap<B256, Bytes>> = HashMap::new();
+    let mut subtree_cache: OneEntrySubtreeCache = None;
     let mut nodes_verified: u64 = 0;
 
     walk_hashed_node(
         pack_store,
+        snap,
         owner,
         Nibbles::default(),
         expected_root,
@@ -1088,12 +1489,13 @@ where
 #[allow(clippy::too_many_arguments)]
 fn walk_hashed_node<S, U, F>(
     pack_store: &PackStore<S>,
+    snap: &FinalizedSnapshot,
     owner: Option<B256>,
     path: Nibbles,
     expected_hash: B256,
     pack_depth: PackDepth,
     upper_lookup: &U,
-    subtree_cache: &mut HashMap<u32, HashMap<B256, Bytes>>,
+    subtree_cache: &mut OneEntrySubtreeCache,
     nodes_verified: &mut u64,
     on_leaf: &mut F,
 ) -> Result<(), BootstrapError>
@@ -1131,42 +1533,40 @@ where
         }
         bytes
     } else {
-        let prefix = nibbles_prefix_u32(&path, depth_nibbles);
+        let prefix = nibbles_prefix_u32(&path, depth_nibbles)
+            .expect("path.len() >= depth_nibbles guarantees prefix");
         let key = match owner {
             None => SubtreeKey::Account(prefix),
             Some(o) => SubtreeKey::Storage { owner: o, depth: pack_depth, prefix },
         };
 
-        if !subtree_cache.contains_key(&prefix) {
-            let zstd_bytes = pack_store.get_subtree_zstd(&key)?.ok_or(
-                BootstrapError::MissingSubtree { key, path, expected: expected_hash },
-            )?;
-            let blob = SubtreeBlob::decode_zstd(&zstd_bytes).map_err(|reason| {
-                BootstrapError::CorruptNode {
-                    owner,
-                    path,
-                    expected: expected_hash,
-                    actual: B256::ZERO,
-                    reason: format!("corrupt subtree blob {key:?}: {reason}"),
-                }
-            })?;
-            if blob.root_hash != expected_hash {
-                return Err(BootstrapError::CorruptNode {
-                    owner,
-                    path,
-                    expected: expected_hash,
-                    actual: blob.root_hash,
-                    reason: format!("subtree {key:?} root_hash mismatch"),
-                });
+        let cache_hit = subtree_cache.as_ref().is_some_and(|(p, _)| *p == prefix);
+        if !cache_hit {
+            let ptr = snap.subtree_ptr(&key);
+            if ptr.is_empty() {
+                return Err(BootstrapError::MissingSubtree { key, path, expected: expected_hash });
             }
+            let zstd_bytes = pack_store.get_range_by_ptr(ptr)?;
+            let blob = SubtreeBlob::decode_zstd_checked(
+                &zstd_bytes,
+                expected_hash,
+                MAX_SUBTREE_RAW_BYTES,
+            )
+            .map_err(|reason| BootstrapError::CorruptNode {
+                owner,
+                path,
+                expected: expected_hash,
+                actual: B256::ZERO,
+                reason: format!("corrupt subtree blob {key:?}: {reason}"),
+            })?;
             let mut node_map = HashMap::with_capacity(blob.nodes.len());
             for node in blob.nodes {
                 node_map.insert(keccak256(&node), node);
             }
-            subtree_cache.insert(prefix, node_map);
+            *subtree_cache = Some((prefix, node_map));
         }
 
-        let node_map = subtree_cache.get(&prefix).expect("inserted above");
+        let (_, node_map) = subtree_cache.as_ref().expect("populated above");
         let bytes = node_map.get(&expected_hash).cloned().ok_or_else(|| {
             BootstrapError::CorruptNode {
                 owner,
@@ -1201,6 +1601,7 @@ where
 
     visit_decoded_node(
         pack_store,
+        snap,
         owner,
         path,
         expected_hash,
@@ -1216,13 +1617,14 @@ where
 #[allow(clippy::too_many_arguments)]
 fn visit_decoded_node<S, U, F>(
     pack_store: &PackStore<S>,
+    snap: &FinalizedSnapshot,
     owner: Option<B256>,
     path: Nibbles,
     parent_hash: B256,
     node: TrieNode,
     pack_depth: PackDepth,
     upper_lookup: &U,
-    subtree_cache: &mut HashMap<u32, HashMap<B256, Bytes>>,
+    subtree_cache: &mut OneEntrySubtreeCache,
     nodes_verified: &mut u64,
     on_leaf: &mut F,
 ) -> Result<(), BootstrapError>
@@ -1275,6 +1677,7 @@ where
             match ext.child.as_hash() {
                 Some(h) => walk_hashed_node(
                     pack_store,
+                    snap,
                     owner,
                     child_path,
                     h,
@@ -1308,6 +1711,7 @@ where
                     })?;
                     visit_decoded_node(
                         pack_store,
+                        snap,
                         owner,
                         child_path,
                         parent_hash,
@@ -1340,6 +1744,7 @@ where
                 match child.as_hash() {
                     Some(h) => walk_hashed_node(
                         pack_store,
+                        snap,
                         owner,
                         child_path,
                         h,
@@ -1374,6 +1779,7 @@ where
                             })?;
                         visit_decoded_node(
                             pack_store,
+                            snap,
                             owner,
                             child_path,
                             parent_hash,
@@ -1401,15 +1807,6 @@ where
     }
 }
 
-fn nibbles_prefix_u32(path: &Nibbles, depth_nibbles: usize) -> u32 {
-    debug_assert!(path.len() >= depth_nibbles);
-    let mut prefix: u32 = 0;
-    for i in 0..depth_nibbles {
-        prefix = (prefix << 4) | (path.get_unchecked(i) as u32);
-    }
-    prefix
-}
-
 fn nibbles_to_b256(nibbles: &Nibbles) -> Result<B256, BootstrapError> {
     if nibbles.len() != 64 {
         return Err(BootstrapError::Trie(format!(
@@ -1428,7 +1825,7 @@ fn nibbles_to_b256(nibbles: &Nibbles) -> Result<B256, BootstrapError> {
 }
 
 // ============================================================================
-// Optional Reth Datadir Adapter (`--features reth-export`)
+// Optional Streaming Reth Datadir Adapter (`--features reth-export`)
 // ============================================================================
 
 #[cfg(feature = "reth-export")]
@@ -1450,14 +1847,21 @@ mod reth_adapter {
         storage::HeaderProvider,
         EthPrimitives,
     };
+    use std::collections::VecDeque;
     use std::path::Path;
     use std::sync::Arc;
 
-    /// Read-only [`StateSnapshotSource`] backed by a frozen `reth` datadir.
+    /// Rows buffered per short-lived MDBX cursor chunk (< 1 MiB RAM).
+    const RETH_CHUNK_SIZE: usize = 4_096;
+    /// Bytecodes buffered per chunk (256 × <=24 KiB <= 6 MiB RAM).
+    const RETH_BYTECODE_CHUNK_SIZE: usize = 256;
+
+    /// Read-only streaming [`StateSnapshotSource`] backed by a frozen `reth` datadir.
     ///
     /// Opens `<datadir>/db` (MDBX read-only) and `<datadir>/static_files` at the
     /// finalized tip block recorded in the `Finish` stage checkpoint (or an explicit
-    /// `block_number` that matches the frozen database head).
+    /// `block_number` that matches the frozen database head). Iterators stream in
+    /// bounded chunks directly from MDBX cursors with O(1) memory overhead.
     pub struct RethSnapshotSource {
         db: Arc<DatabaseEnv>,
         block_number: u64,
@@ -1523,6 +1927,273 @@ mod reth_adapter {
         }
     }
 
+    struct RethAccountsIter<'a> {
+        db: &'a DatabaseEnv,
+        last_key: Option<B256>,
+        done: bool,
+        buf: VecDeque<(B256, SnapshotAccount)>,
+    }
+
+    impl<'a> RethAccountsIter<'a> {
+        fn new(db: &'a DatabaseEnv) -> Self {
+            Self {
+                db,
+                last_key: None,
+                done: false,
+                buf: VecDeque::with_capacity(RETH_CHUNK_SIZE),
+            }
+        }
+
+        fn refill(&mut self) -> Result<(), BootstrapError> {
+            let tx = self
+                .db
+                .tx()
+                .map_err(|e| BootstrapError::Source(format!("reth tx for accounts: {e}")))?;
+            let mut cur = tx
+                .cursor_read::<tables::HashedAccounts>()
+                .map_err(|e| BootstrapError::Source(format!("reth HashedAccounts cursor: {e}")))?;
+
+            let mut item = match self.last_key {
+                None => cur
+                    .first()
+                    .map_err(|e| BootstrapError::Source(format!("HashedAccounts first: {e}")))?,
+                Some(prev) => {
+                    let found = cur
+                        .seek(prev)
+                        .map_err(|e| BootstrapError::Source(format!("HashedAccounts seek: {e}")))?;
+                    match found {
+                        Some((k, _)) if k == prev => cur
+                            .next()
+                            .map_err(|e| BootstrapError::Source(format!("HashedAccounts next: {e}")))?,
+                        other => other,
+                    }
+                }
+            };
+
+            let mut count = 0usize;
+            while let Some((hashed_addr, acc)) = item {
+                self.last_key = Some(hashed_addr);
+                self.buf.push_back((
+                    hashed_addr,
+                    SnapshotAccount {
+                        nonce: acc.nonce,
+                        balance: acc.balance,
+                        code_hash: acc.get_bytecode_hash(),
+                    },
+                ));
+                count += 1;
+                if count >= RETH_CHUNK_SIZE {
+                    return Ok(());
+                }
+                item = cur
+                    .next()
+                    .map_err(|e| BootstrapError::Source(format!("HashedAccounts next: {e}")))?;
+            }
+            self.done = true;
+            Ok(())
+        }
+    }
+
+    impl Iterator for RethAccountsIter<'_> {
+        type Item = Result<(B256, SnapshotAccount), BootstrapError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if let Some(item) = self.buf.pop_front() {
+                return Some(Ok(item));
+            }
+            if self.done {
+                return None;
+            }
+            if let Err(e) = self.refill() {
+                self.done = true;
+                return Some(Err(e));
+            }
+            self.buf.pop_front().map(Ok)
+        }
+    }
+
+    struct RethStorageIter<'a> {
+        db: &'a DatabaseEnv,
+        owner: B256,
+        last_subkey: Option<B256>,
+        done: bool,
+        buf: VecDeque<(B256, U256)>,
+    }
+
+    impl<'a> RethStorageIter<'a> {
+        fn open(db: &'a DatabaseEnv, owner: B256) -> Result<Option<Self>, BootstrapError> {
+            let tx = db
+                .tx()
+                .map_err(|e| BootstrapError::Source(format!("reth tx for storage: {e}")))?;
+            let mut cur = tx
+                .cursor_dup_read::<tables::HashedStorages>()
+                .map_err(|e| BootstrapError::Source(format!("reth HashedStorages cursor: {e}")))?;
+            let mut item = cur
+                .seek_exact(owner)
+                .map_err(|e| BootstrapError::Source(format!("HashedStorages seek_exact: {e}")))?;
+            if item.is_none() {
+                return Ok(None);
+            }
+
+            let mut buf = VecDeque::new();
+            let mut last_subkey = None;
+            let mut seen = 0usize;
+            while let Some((_, entry)) = item {
+                last_subkey = Some(entry.key);
+                if !entry.value.is_zero() {
+                    buf.push_back((entry.key, entry.value));
+                }
+                seen += 1;
+                if seen >= RETH_CHUNK_SIZE {
+                    return Ok(Some(Self { db, owner, last_subkey, done: false, buf }));
+                }
+                item = cur
+                    .next_dup()
+                    .map_err(|e| BootstrapError::Source(format!("HashedStorages next_dup: {e}")))?;
+            }
+            Ok(Some(Self { db, owner, last_subkey, done: true, buf }))
+        }
+
+        fn refill(&mut self) -> Result<(), BootstrapError> {
+            let Some(prev_subkey) = self.last_subkey else {
+                self.done = true;
+                return Ok(());
+            };
+            let tx = self
+                .db
+                .tx()
+                .map_err(|e| BootstrapError::Source(format!("reth tx for storage: {e}")))?;
+            let mut cur = tx
+                .cursor_dup_read::<tables::HashedStorages>()
+                .map_err(|e| BootstrapError::Source(format!("reth HashedStorages cursor: {e}")))?;
+
+            let mut item = match cur
+                .seek_by_key_subkey(self.owner, prev_subkey)
+                .map_err(|e| BootstrapError::Source(format!("HashedStorages seek_subkey: {e}")))?
+            {
+                Some(entry) if entry.key == prev_subkey => cur
+                    .next_dup()
+                    .map_err(|e| BootstrapError::Source(format!("HashedStorages next_dup: {e}")))?,
+                Some(entry) => Some((self.owner, entry)),
+                None => None,
+            };
+
+            let mut seen = 0usize;
+            while let Some((_, entry)) = item {
+                self.last_subkey = Some(entry.key);
+                if !entry.value.is_zero() {
+                    self.buf.push_back((entry.key, entry.value));
+                }
+                seen += 1;
+                if seen >= RETH_CHUNK_SIZE {
+                    return Ok(());
+                }
+                item = cur
+                    .next_dup()
+                    .map_err(|e| BootstrapError::Source(format!("HashedStorages next_dup: {e}")))?;
+            }
+            self.done = true;
+            Ok(())
+        }
+    }
+
+    impl Iterator for RethStorageIter<'_> {
+        type Item = Result<(B256, U256), BootstrapError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            loop {
+                if let Some(item) = self.buf.pop_front() {
+                    return Some(Ok(item));
+                }
+                if self.done {
+                    return None;
+                }
+                if let Err(e) = self.refill() {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            }
+        }
+    }
+
+    struct RethBytecodesIter<'a> {
+        db: &'a DatabaseEnv,
+        last_hash: Option<B256>,
+        done: bool,
+        buf: VecDeque<(B256, Bytes)>,
+    }
+
+    impl<'a> RethBytecodesIter<'a> {
+        fn new(db: &'a DatabaseEnv) -> Self {
+            Self {
+                db,
+                last_hash: None,
+                done: false,
+                buf: VecDeque::with_capacity(RETH_BYTECODE_CHUNK_SIZE),
+            }
+        }
+
+        fn refill(&mut self) -> Result<(), BootstrapError> {
+            let tx = self
+                .db
+                .tx()
+                .map_err(|e| BootstrapError::Source(format!("reth tx for bytecodes: {e}")))?;
+            let mut cur = tx
+                .cursor_read::<tables::Bytecodes>()
+                .map_err(|e| BootstrapError::Source(format!("reth Bytecodes cursor: {e}")))?;
+
+            let mut item = match self.last_hash {
+                None => cur
+                    .first()
+                    .map_err(|e| BootstrapError::Source(format!("Bytecodes first: {e}")))?,
+                Some(prev) => {
+                    let found = cur
+                        .seek(prev)
+                        .map_err(|e| BootstrapError::Source(format!("Bytecodes seek: {e}")))?;
+                    match found {
+                        Some((k, _)) if k == prev => cur
+                            .next()
+                            .map_err(|e| BootstrapError::Source(format!("Bytecodes next: {e}")))?,
+                        other => other,
+                    }
+                }
+            };
+
+            let mut count = 0usize;
+            while let Some((code_hash, code)) = item {
+                self.last_hash = Some(code_hash);
+                self.buf.push_back((code_hash, code.original_bytes()));
+                count += 1;
+                if count >= RETH_BYTECODE_CHUNK_SIZE {
+                    return Ok(());
+                }
+                item = cur
+                    .next()
+                    .map_err(|e| BootstrapError::Source(format!("Bytecodes next: {e}")))?;
+            }
+            self.done = true;
+            Ok(())
+        }
+    }
+
+    impl Iterator for RethBytecodesIter<'_> {
+        type Item = Result<(B256, Bytes), BootstrapError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if let Some(item) = self.buf.pop_front() {
+                return Some(Ok(item));
+            }
+            if self.done {
+                return None;
+            }
+            if let Err(e) = self.refill() {
+                self.done = true;
+                return Some(Err(e));
+            }
+            self.buf.pop_front().map(Ok)
+        }
+    }
+
     impl StateSnapshotSource for RethSnapshotSource {
         fn block_number(&self) -> u64 {
             self.block_number
@@ -1546,31 +2217,7 @@ mod reth_adapter {
             Box<dyn Iterator<Item = Result<(B256, SnapshotAccount), BootstrapError>> + '_>,
             BootstrapError,
         > {
-            let tx = self
-                .db
-                .tx()
-                .map_err(|e| BootstrapError::Source(format!("reth tx for accounts: {e}")))?;
-            let mut cur = tx
-                .cursor_read::<tables::HashedAccounts>()
-                .map_err(|e| BootstrapError::Source(format!("reth HashedAccounts cursor: {e}")))?;
-            let mut out = Vec::new();
-            let mut item = cur
-                .first()
-                .map_err(|e| BootstrapError::Source(format!("HashedAccounts first: {e}")))?;
-            while let Some((hashed_addr, acc)) = item {
-                out.push((
-                    hashed_addr,
-                    SnapshotAccount {
-                        nonce: acc.nonce,
-                        balance: acc.balance,
-                        code_hash: acc.get_bytecode_hash(),
-                    },
-                ));
-                item = cur
-                    .next()
-                    .map_err(|e| BootstrapError::Source(format!("HashedAccounts next: {e}")))?;
-            }
-            Ok(Box::new(out.into_iter().map(Ok)))
+            Ok(Box::new(RethAccountsIter::new(&self.db)))
         }
 
         fn contract_storage(
@@ -1580,26 +2227,10 @@ mod reth_adapter {
             Box<dyn Iterator<Item = Result<(B256, U256), BootstrapError>> + '_>,
             BootstrapError,
         > {
-            let tx = self
-                .db
-                .tx()
-                .map_err(|e| BootstrapError::Source(format!("reth tx for storage: {e}")))?;
-            let mut cur = tx
-                .cursor_dup_read::<tables::HashedStorages>()
-                .map_err(|e| BootstrapError::Source(format!("reth HashedStorages cursor: {e}")))?;
-            let mut out = Vec::new();
-            let mut item = cur
-                .seek_exact(owner)
-                .map_err(|e| BootstrapError::Source(format!("HashedStorages seek_exact: {e}")))?;
-            while let Some((_, entry)) = item {
-                if !entry.value.is_zero() {
-                    out.push((entry.key, entry.value));
-                }
-                item = cur
-                    .next_dup()
-                    .map_err(|e| BootstrapError::Source(format!("HashedStorages next_dup: {e}")))?;
+            match RethStorageIter::open(&self.db, owner)? {
+                Some(iter) => Ok(Box::new(iter)),
+                None => Ok(Box::new(std::iter::empty())),
             }
-            Ok(Box::new(out.into_iter().map(Ok)))
         }
 
         fn bytecodes(
@@ -1608,24 +2239,7 @@ mod reth_adapter {
             Box<dyn Iterator<Item = Result<(B256, Bytes), BootstrapError>> + '_>,
             BootstrapError,
         > {
-            let tx = self
-                .db
-                .tx()
-                .map_err(|e| BootstrapError::Source(format!("reth tx for bytecodes: {e}")))?;
-            let mut cur = tx
-                .cursor_read::<tables::Bytecodes>()
-                .map_err(|e| BootstrapError::Source(format!("reth Bytecodes cursor: {e}")))?;
-            let mut out = Vec::new();
-            let mut item = cur
-                .first()
-                .map_err(|e| BootstrapError::Source(format!("Bytecodes first: {e}")))?;
-            while let Some((code_hash, code)) = item {
-                out.push((code_hash, code.original_bytes()));
-                item = cur
-                    .next()
-                    .map_err(|e| BootstrapError::Source(format!("Bytecodes next: {e}")))?;
-            }
-            Ok(Box::new(out.into_iter().map(Ok)))
+            Ok(Box::new(RethBytecodesIter::new(&self.db)))
         }
     }
 }
@@ -1640,17 +2254,17 @@ pub use reth_adapter::RethSnapshotSource;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::PackPtr;
     use crate::packs::{checkpoint_key, decode_checkpoint, encode_checkpoint, pack_key};
     use crate::state::{BalState, ReadView};
     use crate::store::MemObjectStore;
+    use alloy_trie::proof::ProofRetainer;
     use ethlight_tile::{build as build_tile, read as read_tile, Cache, Outcome, MAX_TILE};
     use std::sync::atomic::Ordering;
 
     fn test_config() -> OriginConfig {
         let mut cfg = OriginConfig::default();
         cfg.packs.zstd_level = 1;
-        cfg.packs.checkpoint_every_epochs = 24; // export_snapshot must force checkpointing!
+        cfg.packs.checkpoint_every_epochs = 24;
         cfg
     }
 
@@ -1658,14 +2272,89 @@ mod tests {
         keccak256(tag.to_be_bytes())
     }
 
+    /// Reference `alloy_trie::HashBuilder` + `ProofRetainer` builder used by
+    /// differential tests to assert bit-for-bit MPT equivalence.
+    fn reference_hash_builder(leaves: &[(B256, Vec<u8>)]) -> (B256, BTreeMap<Nibbles, Bytes>) {
+        if leaves.is_empty() {
+            return (EMPTY_ROOT_HASH, BTreeMap::new());
+        }
+        let targets = leaves.iter().map(|(k, _)| Nibbles::unpack(*k));
+        let mut hb = HashBuilder::default().with_proof_retainer(ProofRetainer::from_iter(targets));
+        for (k, v) in leaves {
+            hb.add_leaf(Nibbles::unpack(*k), v);
+        }
+        let root = hb.root();
+        let nodes = hb
+            .take_proof_nodes()
+            .into_nodes_sorted()
+            .into_iter()
+            .filter(|(p, n)| p.is_empty() || n.len() >= 32)
+            .collect();
+        (root, nodes)
+    }
+
+    fn assert_streaming_matches_reference(leaves: &[(B256, Vec<u8>)], label: &str) {
+        let (ref_root, ref_nodes) = reference_hash_builder(leaves);
+
+        let mut emitted: BTreeMap<Nibbles, Bytes> = BTreeMap::new();
+        let mut emitter = StreamingMptEmitter::new();
+        let mut on_node = |path: Nibbles, hash: B256, rlp: Bytes| {
+            assert_eq!(keccak256(&rlp), hash, "{label}: emitted hash mismatch at {path:?}");
+            assert!(
+                emitted.insert(path, rlp).is_none(),
+                "{label}: duplicate emitted node at {path:?}"
+            );
+            Ok(())
+        };
+        for (k, v) in leaves {
+            emitter.add_leaf(Nibbles::unpack(*k), v.clone(), &mut on_node).unwrap();
+        }
+        let stream_root = emitter.finish(&mut on_node).unwrap();
+
+        assert_eq!(stream_root, ref_root, "{label}: root mismatch");
+        assert_eq!(emitted, ref_nodes, "{label}: emitted hashed node set mismatch");
+
+        // Also verify StreamingTrieSink across multiple pack depths produces
+        // valid canonical SubtreeBlobs covering every bottom prefix cleanly.
+        for depth in [PackDepth::D0, PackDepth::D1, PackDepth::D2, PackDepth::D4, PackDepth::D6] {
+            let mut buckets: BTreeMap<u32, SubtreeBlob> = BTreeMap::new();
+            let mut sink = StreamingTrieSink::new(depth, 1);
+            let mut on_sub = |prefix: u32, zstd_bytes: Vec<u8>| {
+                let blob = SubtreeBlob::decode_zstd(&zstd_bytes).unwrap();
+                assert!(
+                    buckets.insert(prefix, blob).is_none(),
+                    "{label} ({depth:?}): duplicate bucket {prefix:#x}"
+                );
+                Ok(())
+            };
+            let mut on_n =
+                |p: Nibbles, h: B256, r: Bytes| sink.on_node(p, h, r, &mut on_sub);
+            let mut em2 = StreamingMptEmitter::new();
+            for (k, v) in leaves {
+                em2.add_leaf(Nibbles::unpack(*k), v.clone(), &mut on_n).unwrap();
+            }
+            let root2 = em2.finish(&mut on_n).unwrap();
+            drop(on_n);
+            sink.flush_current_bucket(&mut on_sub).unwrap();
+            drop(on_sub);
+            assert_eq!(root2, ref_root, "{label} ({depth:?}): sink root mismatch");
+
+            // Total unique hashed nodes across upper + all bottom subtrees must equal ref_nodes.len().
+            let bottom_nodes: usize = buckets.values().map(|b| b.nodes.len()).sum();
+            assert_eq!(
+                sink.upper.len() + bottom_nodes,
+                ref_nodes.len(),
+                "{label} ({depth:?}): total split node count mismatch"
+            );
+        }
+    }
+
     /// Build a rich synthetic snapshot exercising:
     /// - Regular EOAs
-    /// - Two accounts colliding on the first 6 nibbles (`0xabcdef...`) so depth-6 account
-    ///   bottom `SubtreeBlob`s are generated and exercised
+    /// - Three accounts colliding on the first 6 nibbles (`0xabcdef...`) -> depth-6 account subtree
     /// - A contract with bytecode and empty storage
     /// - A `PackDepth::D0` contract (24 storage slots + bytecode)
-    /// - A `PackDepth::D2` contract (300 storage slots >= 256 + bytecode, producing both
-    ///   `upper_storage` nodes and multiple `D2` bottom storage subtrees)
+    /// - A `PackDepth::D1` contract (300 storage slots in `257..=4096` + bytecode)
     /// - A second `D0` contract sharing the exact same bytecode (verifies deduplication)
     fn rich_snapshot() -> (
         MemSnapshotSource,
@@ -1675,8 +2364,7 @@ mod tests {
         B256,
         Vec<(B256, U256)>,
     ) {
-        let raw_header = Bytes::from_static(b"ethlight-bootstrap-anchor-header-block-42000");
-        let mut src = MemSnapshotSource::new(42_000, raw_header);
+        let mut src = MemSnapshotSource::new_synthetic(42_000);
 
         // 1. Regular EOAs
         for i in 1u8..=8 {
@@ -1699,7 +2387,6 @@ mod tests {
         owner_c2[3] = 0x02;
         src.insert_account(owner_c2, SnapshotAccount::eoa(9, U256::from(99_999u64)));
 
-        // Third colliding account deeper under `0xabcdef01...` to force multi-level depth-6 subtree.
         let mut owner_c3 = B256::repeat_byte(0x33);
         owner_c3[0] = 0xab;
         owner_c3[1] = 0xcd;
@@ -1718,8 +2405,9 @@ mod tests {
             std::iter::empty(),
         );
 
-        // 4. D0 contract (24 slots < 256)
-        let code_d0 = Bytes::from_static(&[0x60, 0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
+        // 4. D0 contract (24 slots <= 256)
+        let code_d0 =
+            Bytes::from_static(&[0x60, 0x42, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
         let d0_slots: Vec<(B256, U256)> = (1u64..=24)
             .map(|i| (hashed_slot(10_000 + i), U256::from(i * 12345 + 1)))
             .collect();
@@ -1743,43 +2431,122 @@ mod tests {
             d0_dup_slots,
         );
 
-        // 6. D2 contract (300 slots >= 256, < 4096)
-        let code_d2 = Bytes::from_static(&[0x60, 0x01, 0x60, 0x02, 0x01, 0x00, 0xfe]);
-        let d2_slots: Vec<(B256, U256)> = (1u64..=300)
+        // 6. D1 contract (540 slots in 513..=8192)
+        let code_d1 = Bytes::from_static(&[0x60, 0x01, 0x60, 0x02, 0x01, 0x00, 0xfe]);
+        let d1_slots: Vec<(B256, U256)> = (1u64..=540)
             .map(|i| (hashed_slot(30_000 + i), U256::from(i * 77_777 + 3)))
             .collect();
-        let d2_owner = src.insert_contract(
+        let d1_owner = src.insert_contract(
             Address::repeat_byte(0x60),
             4,
             U256::from(10_000u64),
-            code_d2,
-            d2_slots.clone(),
+            code_d1,
+            d1_slots.clone(),
         );
 
         src.finalize_state_root();
 
         let all_accounts: Vec<(B256, SnapshotAccount)> =
             src.accounts.iter().map(|(&k, &v)| (k, v)).collect();
-        (src, all_accounts, d0_owner, d0_slots, d2_owner, d2_slots)
+        (src, all_accounts, d0_owner, d0_slots, d1_owner, d1_slots)
     }
 
     #[test]
     fn choose_storage_pack_depth_boundaries() {
         assert_eq!(choose_storage_pack_depth(0), PackDepth::D0);
         assert_eq!(choose_storage_pack_depth(1), PackDepth::D0);
-        assert_eq!(choose_storage_pack_depth(255), PackDepth::D0);
-        assert_eq!(choose_storage_pack_depth(256), PackDepth::D2);
-        assert_eq!(choose_storage_pack_depth(4_095), PackDepth::D2);
-        assert_eq!(choose_storage_pack_depth(4_096), PackDepth::D4);
-        assert_eq!(choose_storage_pack_depth(65_535), PackDepth::D4);
-        assert_eq!(choose_storage_pack_depth(65_536), PackDepth::D6);
-        assert_eq!(choose_storage_pack_depth(10_000_000), PackDepth::D6);
+        assert_eq!(choose_storage_pack_depth(512), PackDepth::D0);
+        assert_eq!(choose_storage_pack_depth(513), PackDepth::D1);
+        assert_eq!(choose_storage_pack_depth(8_192), PackDepth::D1);
+        assert_eq!(choose_storage_pack_depth(8_193), PackDepth::D2);
+        assert_eq!(choose_storage_pack_depth(131_072), PackDepth::D2);
+        assert_eq!(choose_storage_pack_depth(131_073), PackDepth::D3);
+        assert_eq!(choose_storage_pack_depth(2_097_152), PackDepth::D3);
+        assert_eq!(choose_storage_pack_depth(2_097_153), PackDepth::D4);
+        assert_eq!(choose_storage_pack_depth(33_554_432), PackDepth::D4);
+        assert_eq!(choose_storage_pack_depth(33_554_433), PackDepth::D5);
+        assert_eq!(choose_storage_pack_depth(250_000_000), PackDepth::D5);
+    }
+
+    #[test]
+    fn streaming_mpt_emitter_matches_hash_builder_differential() {
+        // 1. Empty trie
+        assert_streaming_matches_reference(&[], "empty");
+
+        // 2. Single short leaf and single long leaf
+        assert_streaming_matches_reference(
+            &[(B256::repeat_byte(0x42), alloy_rlp::encode(U256::from(1u64)))],
+            "single-short",
+        );
+        assert_streaming_matches_reference(
+            &[(B256::repeat_byte(0x42), vec![0xaa; 80])],
+            "single-long",
+        );
+
+        // 3. Embedded-node torture: keys colliding on 63 nibbles (producing <32 B
+        //    embedded leaves AND <32 B embedded branch AND embedded extension!).
+        let mut emb = BTreeMap::new();
+        let mut k0 = B256::repeat_byte(0xaa);
+        k0[31] = 0xa0;
+        let mut k1 = B256::repeat_byte(0xaa);
+        k1[31] = 0xa1;
+        emb.insert(k0, alloy_rlp::encode(U256::from(1u64)));
+        emb.insert(k1, alloy_rlp::encode(U256::from(2u64)));
+        let emb_vec: Vec<_> = emb.iter().map(|(k, v)| (*k, v.clone())).collect();
+        assert_streaming_matches_reference(&emb_vec, "embedded-63-nibble-pair");
+
+        // Add another pair at 62-nibble collision (extension -> embedded branch -> embedded leaves!)
+        let mut k2 = B256::repeat_byte(0xaa);
+        k2[31] = 0xb0;
+        let mut k3 = B256::repeat_byte(0xaa);
+        k3[31] = 0xb1;
+        emb.insert(k2, alloy_rlp::encode(U256::from(3u64)));
+        emb.insert(k3, alloy_rlp::encode(U256::from(4u64)));
+        // Plus an unrelated distant key to force a root branch + deep extension chain!
+        emb.insert(B256::repeat_byte(0x01), alloy_rlp::encode(U256::from(9u64)));
+        let emb_vec2: Vec<_> = emb.into_iter().collect();
+        assert_streaming_matches_reference(&emb_vec2, "embedded-deep-chain");
+
+        // 4. All 16 root nibbles populated + shared prefix clusters at depths 1, 2, 5, 6, 7.
+        let mut structured = BTreeMap::new();
+        for n in 0u8..16 {
+            let mut k = B256::ZERO;
+            k[0] = n << 4;
+            structured.insert(k, alloy_rlp::encode(U256::from(n as u64 + 1)));
+        }
+        for i in 0u8..20 {
+            let mut k = B256::repeat_byte(0x55);
+            k[0] = 0x12;
+            k[1] = 0x34;
+            k[2] = 0x56;
+            k[3] = i;
+            structured.insert(k, vec![i; (i as usize % 40) + 1]);
+        }
+        let struct_vec: Vec<_> = structured.into_iter().collect();
+        assert_streaming_matches_reference(&struct_vec, "structured-collisions");
+
+        // 5. Large pseudo-random 600-leaf trie (mixed short and long values).
+        let mut random = BTreeMap::new();
+        for i in 0u64..600 {
+            let k = keccak256(i.to_be_bytes());
+            let v = if i % 3 == 0 {
+                alloy_rlp::encode(U256::from(i + 1))
+            } else {
+                let mut payload = Vec::with_capacity(48);
+                payload.extend_from_slice(keccak256((i + 10_000).to_be_bytes()).as_slice());
+                payload.extend_from_slice(&i.to_be_bytes());
+                payload
+            };
+            random.insert(k, v);
+        }
+        let rand_vec: Vec<_> = random.into_iter().collect();
+        assert_streaming_matches_reference(&rand_vec, "random-600");
     }
 
     #[test]
     fn export_and_verify_empty_state_snapshot() {
         let store = Arc::new(MemObjectStore::new());
-        let src = MemSnapshotSource::new(0, Bytes::from_static(b"genesis-empty-header"));
+        let src = MemSnapshotSource::new_synthetic(0);
         assert_eq!(src.state_root(), EMPTY_ROOT_HASH);
 
         let exp = export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
@@ -1793,7 +2560,9 @@ mod tests {
         assert_eq!(exp.bytecodes_exported, 0);
         assert_eq!(exp.manifest_seq, 1);
 
-        let ver = verify_snapshot(Arc::clone(&store), test_config(), false).unwrap();
+        let ver =
+            verify_snapshot(Arc::clone(&store), test_config(), false, Some(src.block_hash()))
+                .unwrap();
         assert_eq!(ver.block_number, 0);
         assert_eq!(ver.block_hash, src.block_hash());
         assert_eq!(ver.state_root, EMPTY_ROOT_HASH);
@@ -1805,8 +2574,8 @@ mod tests {
     }
 
     #[test]
-    fn export_and_verify_roundtrip_eoa_d0_d2_and_empty_account_check() {
-        let (mut src, _, d0_owner, _, d2_owner, _) = rich_snapshot();
+    fn export_and_verify_roundtrip_eoa_d0_d1_and_empty_account_check() {
+        let (mut src, _, d0_owner, _, d1_owner, _) = rich_snapshot();
 
         // Also insert an explicit legacy EIP-161 empty account to verify bootstrap handles it
         // faithfully without breaking state_root or verification.
@@ -1817,31 +2586,34 @@ mod tests {
         let store = Arc::new(MemObjectStore::new());
         let exp = export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
 
-        // 8 EOAs + 3 colliding EOAs + 1 code-only + 2 D0 contracts + 1 D2 contract + 1 legacy empty = 16
+        // 8 EOAs + 3 colliding EOAs + 1 code-only + 2 D0 contracts + 1 D1 contract + 1 legacy empty = 16
         assert_eq!(exp.accounts_exported, 16);
-        // 2 D0 contracts + 1 D2 contract have non-empty storage
         assert_eq!(exp.contracts_exported, 3);
-        // 3 colliding accounts share 0xabcdef prefix -> 1 depth-6 account subtree
         assert_eq!(exp.account_subtrees, 1);
-        // 2 D0 subtrees (1 each) + many D2 subtrees
-        assert!(exp.storage_subtrees > 2, "expected D2 storage subtrees, got {}", exp.storage_subtrees);
-        // 3 unique non-empty bytecodes (code_empty_stor, code_d0 deduplicated, code_d2)
+        assert!(
+            exp.storage_subtrees > 2,
+            "expected D1 storage subtrees, got {}",
+            exp.storage_subtrees
+        );
         assert_eq!(exp.bytecodes_exported, 3);
         assert_eq!(exp.manifest_seq, 1);
 
-        // Verify PackStore recovered cleanly with initial checkpoint + expected PackDepths.
         let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
         let manifest = ps.manifest();
+        let snap = ps.snapshot();
         assert_eq!(manifest.latest_checkpoint_seq, Some(1));
         assert!(manifest.packs_since_checkpoint.is_empty());
-        assert_eq!(ps.all_contract_meta()[&d0_owner].depth, PackDepth::D0);
-        assert_eq!(ps.all_contract_meta()[&d2_owner].depth, PackDepth::D2);
-        assert!(!ps.upper_account_snapshot().is_empty());
-        assert!(ps.upper_storage_snapshot().keys().any(|(o, _)| *o == d2_owner));
-        assert!(!ps.upper_storage_snapshot().keys().any(|(o, _)| *o == d0_owner));
+        assert_eq!(snap.contract_meta(&d0_owner).unwrap().depth, PackDepth::D0);
+        assert_eq!(snap.contract_meta(&d0_owner).unwrap().approx_leaves, 24);
+        assert_eq!(snap.contract_meta(&d1_owner).unwrap().depth, PackDepth::D1);
+        assert_eq!(snap.contract_meta(&d1_owner).unwrap().approx_leaves, 540);
+        assert!(!snap.upper_account.is_empty());
+        assert!(snap.upper_storage.contains_key(&d1_owner));
+        assert!(!snap.upper_storage.contains_key(&d0_owner));
 
-        // Exhaustive verification must pass with exact matching counts.
-        let ver = verify_snapshot(Arc::clone(&store), test_config(), false).unwrap();
+        let ver =
+            verify_snapshot(Arc::clone(&store), test_config(), false, Some(src.block_hash()))
+                .unwrap();
         assert_eq!(ver.block_number, exp.block_number);
         assert_eq!(ver.block_hash, exp.block_hash);
         assert_eq!(ver.state_root, exp.state_root);
@@ -1853,33 +2625,62 @@ mod tests {
     }
 
     #[test]
+    fn export_rolling_multi_pack_staging_commits_single_manifest_and_verifies() {
+        let (src, _, _, _, _, _) = rich_snapshot();
+        let store = Arc::new(MemObjectStore::new());
+
+        // Force tiny 1 KiB packs so rolling staging emits multiple mutable packs
+        // AND commits manifest.json strictly once at seq=1.
+        let exp = export_snapshot_with_pack_target(
+            Arc::clone(&store),
+            test_config(),
+            &src,
+            false,
+            1024,
+        )
+        .unwrap();
+        assert_eq!(exp.manifest_seq, 1);
+
+        let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
+        let manifest = ps.manifest();
+        let mut_pack_count = manifest
+            .active_packs
+            .iter()
+            .filter(|p| p.kind == PackKind::Mutable)
+            .count();
+        assert!(
+            mut_pack_count >= 2,
+            "expected rolling multi-pack export to produce >=2 mutable packs, got {mut_pack_count}"
+        );
+        assert_eq!(manifest.seq, 1);
+        assert_eq!(manifest.latest_checkpoint_seq, Some(1));
+        assert!(manifest.packs_since_checkpoint.is_empty());
+
+        let ver =
+            verify_snapshot(Arc::clone(&store), test_config(), false, Some(src.block_hash()))
+                .unwrap();
+        assert_eq!(ver.accounts_verified, exp.accounts_exported);
+        assert_eq!(ver.contracts_verified, exp.contracts_exported);
+        assert_eq!(ver.bytecodes_verified, exp.bytecodes_exported);
+    }
+
+    #[test]
     fn exported_state_serves_verifiable_tiles_via_bal_state() {
-        let (src, all_accounts, d0_owner, d0_slots, d2_owner, d2_slots) = rich_snapshot();
+        let (src, all_accounts, d0_owner, d0_slots, d1_owner, d1_slots) = rich_snapshot();
         let store = Arc::new(MemObjectStore::new());
         let cfg = test_config();
 
         let exp = export_snapshot(Arc::clone(&store), cfg.clone(), &src, false).unwrap();
 
-        // Recover PackStore and mount directly into BalState.
         let pack_store = PackStore::recover_sparse(Arc::clone(&store), cfg.clone()).unwrap();
-        let manifest = pack_store.manifest();
-        let view = ReadView::new(
-            manifest.finalized_number,
-            manifest.finalized_hash,
-            manifest.finalized_state_root,
-            pack_store.upper_account_snapshot(),
-            pack_store.upper_storage_snapshot(),
-        );
+        let view = ReadView::from_snapshot(pack_store.snapshot());
         let state = BalState::new(pack_store, cfg, view);
 
-        // Verify anchor header and every deployed bytecode through BalState.
         assert_eq!(state.get_header(&exp.block_hash).unwrap(), Some(src.raw_header()));
         for (ch, code) in &src.bytecodes {
             assert_eq!(state.get_bytecode(ch).unwrap(), Some(code.clone()));
         }
 
-        // Walk & verify EVERY account and EVERY storage slot (D0 + D2) using ethlight_tile::read
-        // under both MAX_TILE and a tight 600-byte tile limit to exercise multi-tile traversal.
         for max_tile in [600usize, MAX_TILE] {
             let mut cache = Cache::default();
             let acct_src = state.tile_source(None);
@@ -1901,9 +2702,8 @@ mod tests {
                 assert_eq!(decoded.balance, expected_acc.balance);
                 assert_eq!(decoded.code_hash, expected_acc.code_hash);
 
-                // If this is the D0 or D2 contract, verify every single storage slot via tiles.
-                if owner == d0_owner || owner == d2_owner {
-                    let slots = if owner == d0_owner { &d0_slots } else { &d2_slots };
+                if owner == d0_owner || owner == d1_owner {
+                    let slots = if owner == d0_owner { &d0_slots } else { &d1_slots };
                     let stor_src = state.tile_source(Some(owner));
                     for &(hslot, val) in slots {
                         let s_out = read_tile(
@@ -1920,7 +2720,6 @@ mod tests {
                             "storage slot {hslot:#x} mismatch for {owner:#x} (max_tile={max_tile})"
                         );
                     }
-                    // Prove absence of a non-existent storage slot.
                     let missing_slot = hashed_slot(999_999);
                     let s_abs = read_tile(
                         decoded.storage_root,
@@ -1934,7 +2733,6 @@ mod tests {
                 }
             }
 
-            // Prove absence of a non-existent account.
             let missing_acct = keccak256(Address::repeat_byte(0xdd));
             let abs = read_tile(
                 exp.state_root,
@@ -1958,7 +2756,7 @@ mod tests {
             export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
 
             let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
-            let ptr = ps.subtree_ptr(&SubtreeKey::Account(0x00ab_cdef));
+            let ptr = ps.snapshot().subtree_ptr(&SubtreeKey::Account(0x00ab_cdef));
             assert!(!ptr.is_empty(), "expected depth-6 account subtree at 0xabcdef");
 
             let key = pack_key(ptr.pack_id);
@@ -1967,9 +2765,13 @@ mod tests {
             obj.bytes[flip_at] ^= 0x01;
             store.put_object(&key, obj.bytes).unwrap();
 
-            let err = verify_snapshot(Arc::clone(&store), test_config(), false).unwrap_err();
+            let err =
+                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
             assert!(
-                matches!(err, BootstrapError::CorruptNode { owner: None, .. } | BootstrapError::Store(_)),
+                matches!(
+                    err,
+                    BootstrapError::CorruptNode { owner: None, .. } | BootstrapError::Store(_)
+                ),
                 "unexpected error for corrupt account subtree: {err:?}"
             );
         }
@@ -1980,7 +2782,7 @@ mod tests {
             export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
 
             let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
-            let ptr = ps.subtree_ptr(&SubtreeKey::Storage {
+            let ptr = ps.snapshot().subtree_ptr(&SubtreeKey::Storage {
                 owner: d0_owner,
                 depth: PackDepth::D0,
                 prefix: 0,
@@ -1993,7 +2795,8 @@ mod tests {
             obj.bytes[flip_at] ^= 0xff;
             store.put_object(&key, obj.bytes).unwrap();
 
-            let err = verify_snapshot(Arc::clone(&store), test_config(), false).unwrap_err();
+            let err =
+                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -2015,7 +2818,7 @@ mod tests {
             export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
 
             let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
-            let ptr = ps.immutable_ptr(ImmutableKind::Bytecode, &target_code_hash);
+            let ptr = ps.snapshot().immutable_ptr(ImmutableKind::Bytecode, &target_code_hash);
             assert!(!ptr.is_empty());
 
             let key = pack_key(ptr.pack_id);
@@ -2024,7 +2827,8 @@ mod tests {
             obj.bytes[flip_at] ^= 0x55;
             store.put_object(&key, obj.bytes).unwrap();
 
-            let err = verify_snapshot(Arc::clone(&store), test_config(), false).unwrap_err();
+            let err =
+                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -2044,26 +2848,27 @@ mod tests {
             let ckpt_key = checkpoint_key(ckpt_seq);
             let ckpt_obj = store.get_object(&ckpt_key).unwrap();
             let mut ckpt = decode_checkpoint(&ckpt_obj.bytes, ckpt_seq).unwrap();
-            ckpt.immutables
-                .retain(|&((kind, hash), _)| !(kind == ImmutableKind::Bytecode && hash == target_code_hash));
+            ckpt.immutables.retain(|&((kind, hash), _)| {
+                !(kind == ImmutableKind::Bytecode && hash == target_code_hash)
+            });
             let reencoded = encode_checkpoint(&ckpt, 1).unwrap();
             store.put_object(&ckpt_key, reencoded).unwrap();
 
-            let err = verify_snapshot(Arc::clone(&store), test_config(), false).unwrap_err();
+            let err =
+                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
             assert!(
                 matches!(err, BootstrapError::MissingBytecode { code_hash } if code_hash == target_code_hash),
                 "expected MissingBytecode, got: {err:?}"
             );
         }
 
-        // Subcase C: point bytecode PackPtr at a different immutable entry (valid zstd, wrong bytes)
-        // -> CorruptBytecode!
+        // Subcase C: point bytecode PackPtr at header -> CorruptBytecode!
         {
             let store = Arc::new(MemObjectStore::new());
             export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
 
             let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
-            let header_ptr: PackPtr = ps.immutable_ptr(ImmutableKind::Header, &src.block_hash());
+            let header_ptr = ps.snapshot().immutable_ptr(ImmutableKind::Header, &src.block_hash());
             let ckpt_seq = ps.manifest().latest_checkpoint_seq.unwrap();
             let ckpt_key = checkpoint_key(ckpt_seq);
             let ckpt_obj = store.get_object(&ckpt_key).unwrap();
@@ -2076,7 +2881,8 @@ mod tests {
             let reencoded = encode_checkpoint(&ckpt, 1).unwrap();
             store.put_object(&ckpt_key, reencoded).unwrap();
 
-            let err = verify_snapshot(Arc::clone(&store), test_config(), false).unwrap_err();
+            let err =
+                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -2084,6 +2890,88 @@ mod tests {
                         if expected == target_code_hash && actual == src.block_hash()
                 ),
                 "expected CorruptBytecode, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_rejects_header_number_state_root_expected_hash_and_missing_contract_meta() {
+        let (src, _, d0_owner, _, _, _) = rich_snapshot();
+
+        // Subcase 1: expected_block_hash mismatch
+        {
+            let store = Arc::new(MemObjectStore::new());
+            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+            let wrong_hash = B256::repeat_byte(0x99);
+            let err =
+                verify_snapshot(Arc::clone(&store), test_config(), false, Some(wrong_hash))
+                    .unwrap_err();
+            assert!(
+                matches!(err, BootstrapError::CorruptHeader { expected, actual } if expected == wrong_hash && actual == src.block_hash()),
+                "expected CorruptHeader for expected_block_hash mismatch, got: {err:?}"
+            );
+        }
+
+        // Subcase 2: anchor header number mismatch vs manifest.finalized_number
+        {
+            let store = Arc::new(MemObjectStore::new());
+            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+
+            let m_obj = store.get_object(crate::packs::MANIFEST_KEY).unwrap();
+            let mut manifest: Manifest = serde_json::from_slice(&m_obj.bytes).unwrap();
+            manifest.finalized_number += 1;
+            store
+                .put_object(crate::packs::MANIFEST_KEY, serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+
+            let err =
+                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
+            assert!(
+                matches!(err, BootstrapError::InvalidSnapshot(ref msg) if msg.contains("anchor header number")),
+                "expected InvalidSnapshot for header number mismatch, got: {err:?}"
+            );
+        }
+
+        // Subcase 3: anchor header state_root mismatch vs manifest.finalized_state_root
+        {
+            let store = Arc::new(MemObjectStore::new());
+            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+
+            let m_obj = store.get_object(crate::packs::MANIFEST_KEY).unwrap();
+            let mut manifest: Manifest = serde_json::from_slice(&m_obj.bytes).unwrap();
+            manifest.finalized_state_root = B256::repeat_byte(0x77);
+            store
+                .put_object(crate::packs::MANIFEST_KEY, serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+
+            let err =
+                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
+            assert!(
+                matches!(err, BootstrapError::StateRootMismatch { expected, actual }
+                    if expected == src.state_root() && actual == B256::repeat_byte(0x77)),
+                "expected StateRootMismatch for header/manifest state_root mismatch, got: {err:?}"
+            );
+        }
+
+        // Subcase 4: missing ContractMeta in checkpoint for a contract with non-empty storage
+        {
+            let store = Arc::new(MemObjectStore::new());
+            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+
+            let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
+            let ckpt_seq = ps.manifest().latest_checkpoint_seq.unwrap();
+            let ckpt_key = checkpoint_key(ckpt_seq);
+            let ckpt_obj = store.get_object(&ckpt_key).unwrap();
+            let mut ckpt = decode_checkpoint(&ckpt_obj.bytes, ckpt_seq).unwrap();
+            ckpt.contract_meta.retain(|&(owner, _)| owner != d0_owner);
+            let reencoded = encode_checkpoint(&ckpt, 1).unwrap();
+            store.put_object(&ckpt_key, reencoded).unwrap();
+
+            let err =
+                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
+            assert!(
+                matches!(err, BootstrapError::InvalidSnapshot(ref msg) if msg.contains("missing ContractMeta")),
+                "expected InvalidSnapshot for missing ContractMeta, got: {err:?}"
             );
         }
     }

@@ -140,16 +140,18 @@ SubtreeBlob (before zstd):
 
 ### 4.3 Per-Contract Adaptive Storage Pack Depth
 
-Each contract with non-empty storage has a recorded `pack_depth ∈ {0, 2, 4, 6}` in the contract metadata table (`~10M` contracts max; only contracts with storage need entries):
+Each contract with non-empty storage has a recorded `pack_depth ∈ {0, 1, 2, 3, 4, 5}` in durable `ContractMeta` (`~28.9M` mainnet contracts with storage), targeting `≤ 512` leaves per bottom subtree bucket:
 
-| `pack_depth` | Bucket count | Target slot count | Trigger to split (grow) | Trigger to merge (shrink) |
-| ---: | ---: | ---: | --- | --- |
-| `0` | 1 (whole trie) | `≤ 150` slots | blob > `16 KiB` or `> 256` leaves | — |
-| `2` | `256` (1-byte prefix) | `151 – 6,400` | any child blob > `32 KiB` or `> 512` leaves | `< 64` total leaves |
-| `4` | `65,536` (2-byte prefix) | `6,401 – 1.6M` | any child blob > `32 KiB` or `> 512` leaves | `< 2,048` total leaves |
-| `6` | `16.8M` (3-byte prefix) | `> 1.6M` | — (rare >16 KB subtrees sliced on tile build) | `< 500,000` total leaves |
+| `pack_depth` | Bucket count | Max slot count (`512/bkt`) | Typical bottom blob (zstd) |
+| ---: | ---: | ---: | --- |
+| `0` | `1` (whole trie) | `≤ 512` | `0.1 – 18 KiB` |
+| `1` | `16` (1 nibble) | `513 – 8,192` | `1 – 18 KiB` |
+| `2` | `256` (1 byte) | `8,193 – 131,072` | `1 – 18 KiB` |
+| `3` | `4,096` (3 nibbles) | `131,073 – 2,097,152` | `1 – 18 KiB` |
+| `4` | `65,536` (2 bytes) | `2,097,153 – 33,554,432` | `1 – 18 KiB` |
+| `5` | `1,048,576` (5 nibbles) | `> 33,554,432` (XEN ~193 slots/bkt) | `~7 KiB` |
 
-Hysteresis between split and merge prevents thrashing on boundary contracts. When a contract splits from `d → d+2` during a finalized epoch flush, its old `d`-depth blobs are logically deleted (freeing live bytes for GC) and replaced by its `d+2` blobs + new upper nodes in RAM.
+*(Measured across 28.9M mainnet contracts / 1.58B slots: allowing every nibble depth `0..=5` at `512` slots/bucket reduces total mainnet storage RAM from **27.3 GiB** under even-only `{0,2,4,6}` at `150`/bucket down to **~2.71 GiB** — `425 MiB` upper storage + `2.29 GiB` storage pointers — fitting cleanly inside a 7.6 GiB VPS. When a contract grows past its depth threshold during a finalized epoch flush, a single generic `resplit(owner, old_depth → new_depth)` tombstones old-depth blobs and replaces them with `new_depth` blobs + upper nodes; shrinking/merging is omitted for simplicity.)*
 
 ---
 

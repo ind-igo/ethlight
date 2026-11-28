@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -545,6 +546,37 @@ pub struct ResolvedTarget {
     pub url: String,
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode percent-encoded bytes from a `url::Url` path so joining with an unencoded
+/// bucket/key never double-encodes `%XX` sequences already present in the endpoint URL.
+fn percent_decode_path(path: &str) -> Result<String, StoreError> {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|e| {
+        StoreError::Backend(format!("S3 endpoint path contains invalid UTF-8 escape: {e}"))
+    })
+}
+
 /// Construct the S3 request URL, `Host` header, and raw/canonical path for `key`.
 pub fn build_target(
     endpoint: &Url,
@@ -558,7 +590,7 @@ pub fn build_target(
     let raw_host = endpoint
         .host_str()
         .ok_or_else(|| StoreError::Backend("S3 endpoint is missing a host".into()))?;
-    let base_path = endpoint.path().trim_end_matches('/');
+    let base_path = percent_decode_path(endpoint.path().trim_end_matches('/'))?;
 
     let (host_name, raw_path) = if path_style {
         (raw_host.to_owned(), format!("{base_path}/{bucket}/{full_key}"))
@@ -582,6 +614,44 @@ pub fn build_target(
         host,
         url,
     })
+}
+
+/// Validate an HTTP `Content-Range` header on a `206 Partial Content` response,
+/// ensuring it matches `bytes {expected_start}-{expected_end}/...`.
+pub fn validate_content_range(
+    header_val: &str,
+    expected_start: u64,
+    expected_end: u64,
+) -> Result<(), StoreError> {
+    let trimmed = header_val.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes ") {
+        return Err(StoreError::Backend(format!(
+            "invalid Content-Range header '{header_val}' (expected 'bytes {expected_start}-{expected_end}/...')"
+        )));
+    }
+    let rest = trimmed[6..].trim_start();
+    let (range_part, _total_part) = rest.split_once('/').ok_or_else(|| {
+        StoreError::Backend(format!(
+            "invalid Content-Range header '{header_val}' (missing '/')"
+        ))
+    })?;
+    let (start_str, end_str) = range_part.trim().split_once('-').ok_or_else(|| {
+        StoreError::Backend(format!(
+            "invalid Content-Range header '{header_val}' (missing '-')"
+        ))
+    })?;
+    let actual_start = start_str.trim().parse::<u64>().map_err(|_| {
+        StoreError::Backend(format!("invalid Content-Range start in '{header_val}'"))
+    })?;
+    let actual_end = end_str.trim().parse::<u64>().map_err(|_| {
+        StoreError::Backend(format!("invalid Content-Range end in '{header_val}'"))
+    })?;
+    if actual_start != expected_start || actual_end != expected_end {
+        return Err(StoreError::Backend(format!(
+            "Content-Range mismatch: got bytes {actual_start}-{actual_end}, expected bytes {expected_start}-{expected_end}"
+        )));
+    }
+    Ok(())
 }
 
 /// Format an inclusive HTTP `Range: bytes=start-end` header for `offset..offset + len`,
@@ -762,11 +832,17 @@ impl S3ObjectStore {
         let endpoint = Url::parse(&config.endpoint)
             .map_err(|e| StoreError::Backend(format!("invalid S3 endpoint: {e}")))?;
         let normalized_prefix = normalize_prefix(&config.prefix);
+        let connect_timeout = Duration::from_secs(10.min(config.timeout_secs));
+        let recv_resp_timeout = Duration::from_secs(config.timeout_secs);
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
             .accept_encoding(ureq::config::AutoHeaderValue::None)
-            .timeout_global(Some(Duration::from_secs(config.timeout_secs)))
+            .timeout_global(None)
+            .timeout_connect(Some(connect_timeout))
+            .timeout_recv_response(Some(recv_resp_timeout))
+            .timeout_send_body(None)
+            .timeout_recv_body(None)
             .build()
             .into();
 
@@ -808,6 +884,45 @@ impl S3ObjectStore {
     /// Borrow the underlying [`S3ClientConfig`].
     pub fn config(&self) -> &S3ClientConfig {
         &self.config
+    }
+
+    /// Probe that this S3 backend genuinely enforces `If-None-Match: *` conditional PUTs.
+    ///
+    /// Uploads a tiny unique probe object twice with `If-None-Match: *` (expecting `Ok`
+    /// then `Err(StoreError::PreconditionFailed)`), then deletes the probe object.
+    /// Returns an error if the backend silently ignores conditional headers.
+    pub fn probe_conditional_put(&self) -> Result<(), StoreError> {
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id();
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut h = Sha256::new();
+        h.update(nanos.to_le_bytes());
+        h.update(pid.to_le_bytes());
+        h.update(seq.to_le_bytes());
+        let suffix = hex::encode(h.finalize());
+        let probe_key = format!("_ethlight_cas_probe_{}", &suffix[..16]);
+
+        self.put_conditional(&probe_key, b"probe".to_vec(), None)?;
+        let second = self.put_conditional(&probe_key, b"probe2".to_vec(), None);
+        let cleanup = self.delete_object(&probe_key);
+
+        match second {
+            Err(StoreError::PreconditionFailed(_)) => {
+                if let Err(e) = cleanup {
+                    warn!(key = %probe_key, error = %e, "failed to delete CAS probe object");
+                }
+                Ok(())
+            }
+            Ok(_) => Err(StoreError::Backend(
+                "S3 backend ignored If-None-Match: * conditional PUT (CAS fencing unsupported)"
+                    .into(),
+            )),
+            Err(e) => Err(e),
+        }
     }
 
     /// Resolve the HTTP target URL, `Host`, and paths for `key`.
@@ -998,12 +1113,17 @@ impl ObjectStore for S3ObjectStore {
         }
         let range_header = format_range_header(offset, len)?;
         let expected_len = len as usize;
+        let expected_end = offset + len - 1;
 
         self.execute_with_retry(S3Op::GetRange, key, || {
             let extra = [("range", range_header.as_str())];
             let signed = self.sign_for_target("GET", &target, &extra, EMPTY_PAYLOAD_SHA256);
             let mut resp = self.send_without_body("GET", &target, &signed)?;
             check_status(S3Op::GetRange, key, &mut resp)?;
+
+            if let Some(cr) = header_str(&resp, "content-range") {
+                validate_content_range(&cr, offset, expected_end).map_err(AttemptError::Fatal)?;
+            }
 
             let bytes = match resp
                 .body_mut()
@@ -1038,7 +1158,13 @@ impl ObjectStore for S3ObjectStore {
             let signed = self.sign_for_target("PUT", &target, &[], &payload_sha256);
             let mut resp = self.send_put(&target, &signed, &body)?;
             check_status(S3Op::Put, key, &mut resp)?;
-            Ok(header_str(&resp, "etag").unwrap_or_default())
+            header_str(&resp, "etag")
+                .filter(|e| !e.is_empty())
+                .ok_or_else(|| {
+                    AttemptError::Fatal(StoreError::Backend(
+                        "S3 PUT response missing ETag".into(),
+                    ))
+                })
         })
     }
 
@@ -1060,7 +1186,13 @@ impl ObjectStore for S3ObjectStore {
             let signed = self.sign_for_target("PUT", &target, &extra, &payload_sha256);
             let mut resp = self.send_put(&target, &signed, &body)?;
             check_status(S3Op::PutConditional, key, &mut resp)?;
-            Ok(header_str(&resp, "etag").unwrap_or_default())
+            header_str(&resp, "etag")
+                .filter(|e| !e.is_empty())
+                .ok_or_else(|| {
+                    AttemptError::Fatal(StoreError::Backend(
+                        "S3 PUT response missing ETag".into(),
+                    ))
+                })
         })
     }
 
@@ -1300,12 +1432,34 @@ mod tests {
         assert_eq!(t4.host, "bkt.s3.internal:8443");
         assert_eq!(t4.url, "https://bkt.s3.internal:8443/k");
 
+        // Endpoint with already percent-encoded base path MUST NOT double-encode (`%20` -> `%2520`).
+        let proxy = Url::parse("https://proxy.example.com/my%20prefix/a%2Bb/").unwrap();
+        let t5 = build_target(&proxy, "bkt", "ns", true, "dir/file name.bin").unwrap();
+        assert_eq!(t5.raw_path, "/my prefix/a+b/bkt/ns/dir/file name.bin");
+        assert_eq!(t5.canonical_uri, "/my%20prefix/a%2Bb/bkt/ns/dir/file%20name.bin");
+        assert_eq!(
+            t5.url,
+            "https://proxy.example.com/my%20prefix/a%2Bb/bkt/ns/dir/file%20name.bin"
+        );
+
         // Prefix normalization edge cases.
         assert_eq!(normalize_prefix(""), "");
         assert_eq!(normalize_prefix("///"), "");
         assert_eq!(normalize_prefix("/a/b/"), "a/b");
         assert!(resolve_object_key("prod", "").is_err());
         assert!(resolve_object_key("prod", "///").is_err());
+    }
+
+    #[test]
+    fn content_range_validation_accepts_exact_and_rejects_mismatch() {
+        assert!(validate_content_range("bytes 0-9/100", 0, 9).is_ok());
+        assert!(validate_content_range("bytes 100-124/*", 100, 124).is_ok());
+        assert!(validate_content_range("BYTES 4-9/16", 4, 9).is_ok());
+        assert!(validate_content_range("bytes 0-8/100", 0, 9).is_err());
+        assert!(validate_content_range("bytes 1-9/100", 0, 9).is_err());
+        assert!(validate_content_range("bytes */100", 0, 9).is_err());
+        assert!(validate_content_range("items 0-9/100", 0, 9).is_err());
+        assert!(validate_content_range("bytes 0-9", 0, 9).is_err());
     }
 
     #[test]
@@ -1540,6 +1694,19 @@ mod tests {
                 if path.ends_with("/oversized-206-range") {
                     return Ok(build_resp(206, &[], b"0123456789abcdef".to_vec()));
                 }
+                if path.ends_with("/bad-content-range") {
+                    return Ok(build_resp(
+                        206,
+                        &[("Content-Range", "bytes 10-13/100")],
+                        b"abcd".to_vec(),
+                    ));
+                }
+                if path.ends_with("/missing-etag-put") {
+                    return Ok(build_resp(200, &[], Vec::new()));
+                }
+                if path.ends_with("/empty-etag-put") {
+                    return Ok(build_resp(200, &[("ETag", "   ")], Vec::new()));
+                }
                 if path.ends_with("/conflict-409") {
                     self.counter.fetch_add(1, Ordering::SeqCst);
                     return Ok(build_resp(409, &[], b"conflict".to_vec()));
@@ -1578,7 +1745,12 @@ mod tests {
                                 if end >= data.len() || start > end {
                                     Ok(build_resp(416, &[], Vec::new()))
                                 } else {
-                                    Ok(build_resp(206, &[], data[start..=end].to_vec()))
+                                    let cr = format!("bytes {start}-{end}/{}", data.len());
+                                    Ok(build_resp(
+                                        206,
+                                        &[("Content-Range", cr.as_str())],
+                                        data[start..=end].to_vec(),
+                                    ))
                                 }
                             } else {
                                 Ok(build_resp(200, &[("ETag", etag.as_str())], data.clone()))
@@ -1671,6 +1843,27 @@ mod tests {
             store.get_range("oversized-206-range", 0, 8),
             Err(StoreError::Backend(_))
         ));
+        // Server returning 206 with mismatched Content-Range -> Backend error
+        assert!(matches!(
+            store.get_range("bad-content-range", 0, 4),
+            Err(StoreError::Backend(_))
+        ));
+        // PUT / conditional PUT missing or empty ETag -> Backend error
+        assert_eq!(
+            store.put_object("missing-etag-put", b"x".to_vec()),
+            Err(StoreError::Backend("S3 PUT response missing ETag".into()))
+        );
+        assert_eq!(
+            store.put_conditional("empty-etag-put", b"x".to_vec(), None),
+            Err(StoreError::Backend("S3 PUT response missing ETag".into()))
+        );
+
+        // probe_conditional_put succeeds on compliant mock backend and cleans up probe key
+        store.probe_conditional_put().unwrap();
+        assert!(
+            state.lock().unwrap().objects.keys().all(|k| !k.contains("_ethlight_cas_probe_")),
+            "probe_conditional_put must delete its probe object"
+        );
 
         // 3. put_conditional (If-None-Match: * and If-Match)
         let m_etag1 = store
@@ -1721,5 +1914,54 @@ mod tests {
             store.get_object("packs/00000001.pack"),
             Err(StoreError::NotFound("packs/00000001.pack".into()))
         );
+    }
+
+    #[test]
+    fn probe_conditional_put_rejects_backend_ignoring_if_none_match() {
+        struct BrokenCasS3;
+
+        impl ureq::middleware::Middleware for BrokenCasS3 {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _next: ureq::middleware::MiddlewareNext,
+            ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let method = req.method().as_str();
+                let resp = match method {
+                    // Always returns 200 OK even when If-None-Match: * should fail!
+                    "PUT" => ureq::http::Response::builder()
+                        .status(200)
+                        .header("ETag", "\"broken\"")
+                        .body(ureq::Body::builder().data(Vec::new()))
+                        .unwrap(),
+                    "DELETE" => ureq::http::Response::builder()
+                        .status(204)
+                        .body(ureq::Body::builder().data(Vec::new()))
+                        .unwrap(),
+                    _ => ureq::http::Response::builder()
+                        .status(405)
+                        .body(ureq::Body::builder().data(Vec::new()))
+                        .unwrap(),
+                };
+                Ok(resp)
+            }
+        }
+
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .middleware(BrokenCasS3)
+            .build()
+            .into();
+        let cfg = S3ClientConfig::new(
+            "http://127.0.0.1:9000",
+            "test-bucket",
+            "auto",
+            "ak",
+            "sk",
+        );
+        let store = S3ObjectStore::with_agent(cfg, agent).unwrap();
+        let err = store.probe_conditional_put().unwrap_err();
+        assert!(matches!(err, StoreError::Backend(_)), "got {err:?}");
     }
 }

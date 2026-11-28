@@ -265,6 +265,31 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Dispatch one `tiny_http` method + raw URL (with optional `?query`) against
+/// [`BalState`] with `catch_unwind` panic isolation and optional `X-Origin-Secret`
+/// enforcement (leaving `/healthz` accessible for health probes).
+fn dispatch_http_authorized<'a, B: FinalizedBackend>(
+    state: &BalState<B>,
+    method: &tiny_http::Method,
+    url: &str,
+    origin_secret_header: impl IntoIterator<Item = &'a str>,
+    expected_secret: Option<&str>,
+) -> Response {
+    let path = url.split_once('?').map_or(url, |(p, _)| p);
+    let authorized = match expected_secret {
+        None => true,
+        Some(_) if path == "/healthz" => true,
+        Some(expected) => origin_secret_header
+            .into_iter()
+            .any(|v| constant_time_eq(v.as_bytes(), expected.as_bytes())),
+    };
+    if authorized {
+        dispatch_http(state, method, url)
+    } else {
+        Response::error(403)
+    }
+}
+
+/// Dispatch one `tiny_http` method + raw URL (with optional `?query`) against
 /// [`BalState`] with `catch_unwind` panic isolation.
 fn dispatch_http<B: FinalizedBackend>(
     state: &BalState<B>,
@@ -320,20 +345,18 @@ pub fn spawn_http_with_config<B: FinalizedBackend + 'static>(
         let secret = Arc::clone(&secret);
         workers.push(thread::spawn(move || {
             for req in server.incoming_requests() {
-                let path = req.url().split_once('?').map_or(req.url(), |(p, _)| p);
-                let authorized = match secret.as_deref() {
-                    None => true,
-                    Some(_) if path == "/healthz" => true,
-                    Some(expected) => req.headers().iter().any(|h| {
-                        h.field.equiv("X-Origin-Secret")
-                            && constant_time_eq(h.value.as_str().as_bytes(), expected.as_bytes())
-                    }),
-                };
-                let r = if authorized {
-                    dispatch_http(&state, req.method(), req.url())
-                } else {
-                    Response::error(403)
-                };
+                let header_vals = req
+                    .headers()
+                    .iter()
+                    .filter(|h| h.field.equiv("X-Origin-Secret"))
+                    .map(|h| h.value.as_str());
+                let r = dispatch_http_authorized(
+                    &state,
+                    req.method(),
+                    req.url(),
+                    header_vals,
+                    secret.as_deref(),
+                );
                 let mut res = tiny_http::Response::from_data(r.body).with_status_code(r.status);
                 for (k, v) in r.headers {
                     res.add_header(tiny_http::Header::from_bytes(k, v).expect("static header"));
@@ -362,7 +385,7 @@ pub fn serve_http<B: FinalizedBackend + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{ContractMeta, PackDepth, SubtreeBlob, SubtreeKey};
+    use crate::codec::{ContractMeta, PackDepth, PackPtr, SubtreeBlob, SubtreeKey};
     use crate::config::OriginConfig;
     use crate::state::{BlockLayer, HealthStatus, ReadView};
     use crate::store::ImmutableKind;
@@ -382,14 +405,23 @@ mod tests {
     }
 
     impl FinalizedBackend for TestBackend {
-        fn get_subtree_zstd(&self, key: &SubtreeKey) -> Result<Option<Vec<u8>>, StoreError> {
+        fn get_subtree_zstd(
+            &self,
+            key: &SubtreeKey,
+            _ptr: Option<PackPtr>,
+        ) -> Result<Option<Vec<u8>>, StoreError> {
             if self.fail.load(Ordering::Relaxed) {
                 return Err(StoreError::Backend("s3 503".into()));
             }
             Ok(self.subtrees.read().get(key).cloned())
         }
 
-        fn get_immutable(&self, kind: ImmutableKind, hash: &B256) -> Result<Option<Bytes>, StoreError> {
+        fn get_immutable(
+            &self,
+            kind: ImmutableKind,
+            hash: &B256,
+            _ptr: Option<PackPtr>,
+        ) -> Result<Option<Bytes>, StoreError> {
             if self.fail.load(Ordering::Relaxed) {
                 return Err(StoreError::Backend("s3 503".into()));
             }
@@ -483,6 +515,7 @@ mod tests {
                 bytecodes: HashMap::new(),
                 raw_header,
                 raw_bal,
+                transition: None,
             })
             .unwrap();
 
@@ -685,10 +718,19 @@ mod tests {
         // Panic inside backend is caught by `catch_unwind` and returns 500 no-store.
         struct PanickingBackend;
         impl FinalizedBackend for PanickingBackend {
-            fn get_subtree_zstd(&self, _key: &SubtreeKey) -> Result<Option<Vec<u8>>, StoreError> {
+            fn get_subtree_zstd(
+                &self,
+                _key: &SubtreeKey,
+                _ptr: Option<PackPtr>,
+            ) -> Result<Option<Vec<u8>>, StoreError> {
                 panic!("simulated backend panic")
             }
-            fn get_immutable(&self, _kind: ImmutableKind, _hash: &B256) -> Result<Option<Bytes>, StoreError> {
+            fn get_immutable(
+                &self,
+                _kind: ImmutableKind,
+                _hash: &B256,
+                _ptr: Option<PackPtr>,
+            ) -> Result<Option<Bytes>, StoreError> {
                 panic!("simulated immutable panic")
             }
             fn contract_meta(&self, _owner: &B256) -> Option<ContractMeta> {
@@ -707,5 +749,69 @@ mod tests {
         );
         assert_eq!(r500.status, 500);
         assert_eq!(r500.header("Cache-Control"), Some(CACHE_NO_STORE));
+    }
+
+    #[test]
+    fn origin_secret_enforces_403_no_store_while_allowing_healthz() {
+        let (state, acct_root, _, _, _, _, _) = make_fixture();
+        let secret = "super-secret-cdn-token";
+        let tile_url = format!("/v1/a/-/{}?block=1", hex(acct_root));
+
+        // 1. Missing X-Origin-Secret -> 403 no-store.
+        let r_missing = dispatch_http_authorized(
+            &state,
+            &tiny_http::Method::Get,
+            &tile_url,
+            std::iter::empty(),
+            Some(secret),
+        );
+        assert_eq!(r_missing.status, 403);
+        assert_eq!(r_missing.header("Cache-Control"), Some(CACHE_NO_STORE));
+
+        // 2. Wrong X-Origin-Secret -> 403 no-store.
+        let r_wrong = dispatch_http_authorized(
+            &state,
+            &tiny_http::Method::Get,
+            &tile_url,
+            ["wrong-secret"],
+            Some(secret),
+        );
+        assert_eq!(r_wrong.status, 403);
+        assert_eq!(r_wrong.header("Cache-Control"), Some(CACHE_NO_STORE));
+
+        // 3. Matching X-Origin-Secret -> 200 immutable with valid tile body.
+        let r_ok = dispatch_http_authorized(
+            &state,
+            &tiny_http::Method::Get,
+            &tile_url,
+            [secret],
+            Some(secret),
+        );
+        assert_eq!(r_ok.status, 200);
+        assert_eq!(r_ok.header("Cache-Control"), Some(CACHE_IMMUTABLE));
+        check(&acct_root, &r_ok.body, MAX_TILE).unwrap();
+
+        // 4. /healthz remains accessible without X-Origin-Secret (200 no-store).
+        let r_hz = dispatch_http_authorized(
+            &state,
+            &tiny_http::Method::Get,
+            "/healthz",
+            std::iter::empty(),
+            Some(secret),
+        );
+        assert_eq!(r_hz.status, 200);
+        assert_eq!(r_hz.header("Cache-Control"), Some(CACHE_NO_STORE));
+        let parsed: HealthStatus = serde_json::from_slice(&r_hz.body).unwrap();
+        assert_eq!(parsed.status, "ok");
+
+        // 5. No configured secret -> open access to /v1/*.
+        let r_open = dispatch_http_authorized(
+            &state,
+            &tiny_http::Method::Get,
+            &tile_url,
+            std::iter::empty(),
+            None,
+        );
+        assert_eq!(r_open.status, 200);
     }
 }

@@ -77,8 +77,8 @@ impl OriginConfig {
         if self.state.retention_blocks < self.packs.epoch_flush_blocks {
             return Err("state.retention_blocks must be >= packs.epoch_flush_blocks".into());
         }
-        if self.state.unfinalized_spill_blocks == 0 {
-            return Err("state.unfinalized_spill_blocks must be > 0".into());
+        if self.state.max_unfinalized_blocks == 0 {
+            return Err("state.max_unfinalized_blocks must be > 0".into());
         }
         Ok(())
     }
@@ -167,12 +167,13 @@ impl Default for S3Config {
 pub struct StateConfig {
     /// Recent finalized/intermediate node retention window in RAM (blocks).
     pub retention_blocks: u64,
-    /// Spill older unfinalized layers to NVMe WAL if non-finality exceeds this depth.
-    pub unfinalized_spill_blocks: u64,
+    /// Maximum unfinalized blocks kept in RAM before marking `/healthz` degraded.
+    #[serde(alias = "unfinalized_spill_blocks")]
+    pub max_unfinalized_blocks: u64,
 }
 
 impl Default for StateConfig {
     fn default() -> Self {
-        Self { retention_blocks: 256, unfinalized_spill_blocks: 128 }
+        Self { retention_blocks: 256, max_unfinalized_blocks: 512 }
     }
 }

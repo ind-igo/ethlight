@@ -1,7 +1,4 @@
 //! Shared storage/wire types for `ethlight-bal` (`docs/origin-spec.md` §4–§5).
-//!
-//! Defines the stable boundary shared across `trie_upd`, `packs`, `nvme`,
-//! `state`, and `bootstrap` so M2 modules can be developed in parallel.
 
 use alloy_primitives::{keccak256, Bytes, B256};
 use serde::{Deserialize, Serialize};
@@ -13,13 +10,19 @@ pub const SUBTREE_BLOB_VERSION: u8 = 1;
 /// Number of depth-6 account subtree slots (`16^6`).
 pub const ACCOUNT_SUBTREE_COUNT: usize = 1 << 24;
 
-/// Adaptive storage pack depth (`docs/origin-spec.md` §4.3).
+/// Adaptive storage pack depth in nibbles (`0..=6`).
+///
+/// Allowing every nibble depth `0..=6` narrows the bucket-count step from 256×
+/// down to 16× so upper-trie RAM stays tight while bottom blobs stay compact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum PackDepth {
     D0 = 0,
+    D1 = 1,
     D2 = 2,
+    D3 = 3,
     D4 = 4,
+    D5 = 5,
     D6 = 6,
 }
 
@@ -28,22 +31,36 @@ impl PackDepth {
         self as usize
     }
 
+    pub const fn max_buckets(self) -> u32 {
+        1u32 << (4 * (self as u32))
+    }
+
     pub fn from_u8(v: u8) -> Result<Self, String> {
         match v {
             0 => Ok(Self::D0),
+            1 => Ok(Self::D1),
             2 => Ok(Self::D2),
+            3 => Ok(Self::D3),
             4 => Ok(Self::D4),
+            5 => Ok(Self::D5),
             6 => Ok(Self::D6),
             _ => Err(format!("invalid pack depth: {v}")),
         }
     }
 
-    /// Extract the packed prefix integer for a hashed storage slot key.
+    /// Extract the packed prefix integer (big-endian nibbles) for a hashed key.
     pub fn prefix_of(self, hashed_key: &B256) -> u32 {
         match self {
             Self::D0 => 0,
+            Self::D1 => (hashed_key[0] >> 4) as u32,
             Self::D2 => hashed_key[0] as u32,
+            Self::D3 => ((hashed_key[0] as u32) << 4) | ((hashed_key[1] >> 4) as u32),
             Self::D4 => ((hashed_key[0] as u32) << 8) | (hashed_key[1] as u32),
+            Self::D5 => {
+                ((hashed_key[0] as u32) << 12)
+                    | ((hashed_key[1] as u32) << 4)
+                    | ((hashed_key[2] >> 4) as u32)
+            }
             Self::D6 => {
                 ((hashed_key[0] as u32) << 16)
                     | ((hashed_key[1] as u32) << 8)
@@ -75,6 +92,8 @@ impl SubtreeKey {
 /// Direct offset pointer into an immutable S3 pack file (`packs/<pack_id:08x>.pack`).
 ///
 /// 12 bytes fixed size → 201 MiB flat array for all `2^24` depth-6 account slots.
+/// Within a single bucket deployment, a non-empty `PackPtr` is an **immutable
+/// content address** (pack IDs are monotonically allocated with `If-None-Match: *`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
 pub struct PackPtr {
@@ -94,24 +113,37 @@ impl PackPtr {
     }
 }
 
-/// Per-contract metadata tracked for adaptive storage packing and Pareto pinning.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Durable per-contract structural metadata persisted in S3 packs & checkpoints.
+///
+/// Local NVMe pinning/EWMA statistics live separately in [`PinStats`] so
+/// host-local cache telemetry never pollutes S3 packs or checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContractMeta {
     pub depth: PackDepth,
     pub approx_leaves: u64,
     pub approx_zstd_bytes: u64,
+}
+
+impl ContractMeta {
+    pub const fn new(depth: PackDepth, approx_leaves: u64, approx_zstd_bytes: u64) -> Self {
+        Self { depth, approx_leaves, approx_zstd_bytes }
+    }
+}
+
+/// Host-local Pareto pinning & EWMA miss-density statistics tracked in [`crate::nvme::NvmeTier`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PinStats {
     pub pinned: bool,
+    pub approx_zstd_bytes: u64,
     pub ewma_misses: f64,
     pub ewma_last_block: u64,
 }
 
-impl ContractMeta {
-    pub fn new(depth: PackDepth, approx_leaves: u64, approx_zstd_bytes: u64) -> Self {
+impl PinStats {
+    pub const fn new(approx_zstd_bytes: u64) -> Self {
         Self {
-            depth,
-            approx_leaves,
-            approx_zstd_bytes,
             pinned: false,
+            approx_zstd_bytes,
             ewma_misses: 0.0,
             ewma_last_block: 0,
         }
@@ -175,17 +207,7 @@ impl SubtreeBlob {
         expected_root: Option<B256>,
         max_raw_bytes: usize,
     ) -> Result<Self, String> {
-        use std::io::Read as _;
-        let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
-            .map_err(|e| format!("zstd decoder init: {e}"))?;
-        let mut raw = Vec::new();
-        let mut limited = (&mut decoder).take((max_raw_bytes as u64).saturating_add(1));
-        limited
-            .read_to_end(&mut raw)
-            .map_err(|e| format!("zstd decode subtree: {e}"))?;
-        if raw.len() > max_raw_bytes {
-            return Err(format!("subtree blob exceeds max raw size {max_raw_bytes} bytes"));
-        }
+        let raw = crate::trie_util::decode_zstd_bounded(compressed, max_raw_bytes, "subtree blob")?;
         if raw.len() < 33 {
             return Err(format!("subtree blob truncated ({} bytes)", raw.len()));
         }
@@ -243,14 +265,17 @@ mod tests {
     }
 
     #[test]
-    fn prefix_extraction_matches_depths() {
+    fn prefix_extraction_matches_all_depths() {
         let mut h = B256::ZERO;
         h[0] = 0xab;
         h[1] = 0xcd;
         h[2] = 0xef;
         assert_eq!(PackDepth::D0.prefix_of(&h), 0);
+        assert_eq!(PackDepth::D1.prefix_of(&h), 0xa);
         assert_eq!(PackDepth::D2.prefix_of(&h), 0xab);
+        assert_eq!(PackDepth::D3.prefix_of(&h), 0xabc);
         assert_eq!(PackDepth::D4.prefix_of(&h), 0xabcd);
+        assert_eq!(PackDepth::D5.prefix_of(&h), 0xabcde);
         assert_eq!(PackDepth::D6.prefix_of(&h), 0xabcdef);
     }
 }

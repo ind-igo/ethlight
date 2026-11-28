@@ -10,14 +10,20 @@ use ethlight_bal::nvme::NvmeTier;
 use ethlight_bal::packs::PackStore;
 use ethlight_bal::s3::{S3ClientConfig, S3ObjectStore};
 use ethlight_bal::state::{BalState, ReadView};
+use ethlight_bal::store::FinalizedBackend;
 use ethlight_bal::tiered::TieredBackend;
 use ethlight_bal::OriginConfig;
 use ethlight_head::{HeadState, Network};
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const CHECKPOINT_FILENAME: &str = "beacon_checkpoint.txt";
 
 #[derive(Debug, Parser)]
 #[command(
@@ -55,10 +61,11 @@ enum Command {
         /// HTTP worker thread count.
         #[arg(long, default_value_t = 16)]
         http_threads: usize,
-        /// Local NVMe directory for pinned contracts, split LRUs, and non-finality WAL.
+        /// Local NVMe directory for pinned contracts, split LRUs, and persisted beacon checkpoint.
         #[arg(long)]
         nvme_dir: PathBuf,
-        /// Optional shared `X-Origin-Secret` header value required on non-`/healthz` requests.
+        /// Optional shared `X-Origin-Secret` header value required on non-`/healthz` requests
+        /// (prefer `ETHLIGHT_ORIGIN_SECRET` env var to avoid exposing secrets in `ps`).
         #[arg(long)]
         origin_secret: Option<String>,
         /// Poll interval in seconds for the beacon sync loop.
@@ -67,6 +74,9 @@ enum Command {
         /// Use sparse account pointer table (recommended for Sepolia/testnets; false = dense 201 MiB table for mainnet).
         #[arg(long)]
         sparse_accounts: bool,
+        /// Skip the startup S3 conditional-PUT (`If-None-Match`) capability probe.
+        #[arg(long)]
+        skip_cas_probe: bool,
         /// S3 overrides (otherwise loaded from ETHLIGHT_S3_* / AWS_* env vars).
         #[command(flatten)]
         s3: S3Args,
@@ -80,6 +90,9 @@ enum Command {
         /// Use sparse account pointer table during verification.
         #[arg(long)]
         sparse_accounts: bool,
+        /// Optional expected anchor block hash (0x-prefixed or 64 hex) asserted against `manifest.json`.
+        #[arg(long)]
+        expect_block_hash: Option<String>,
         #[command(flatten)]
         s3: S3Args,
     },
@@ -98,6 +111,9 @@ enum Command {
         /// Use sparse account pointer table during export.
         #[arg(long)]
         sparse_accounts: bool,
+        /// Skip the startup S3 conditional-PUT (`If-None-Match`) capability probe.
+        #[arg(long)]
+        skip_cas_probe: bool,
         #[command(flatten)]
         s3: S3Args,
     },
@@ -110,7 +126,7 @@ enum Command {
     },
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Default, clap::Args)]
 struct S3Args {
     #[arg(long)]
     s3_endpoint: Option<String>,
@@ -126,24 +142,24 @@ struct S3Args {
 
 impl S3Args {
     fn build_client_config(&self) -> Result<S3ClientConfig, String> {
-        let mut cfg = S3ClientConfig::from_env().map_err(|e| e.to_string())?;
-        if let Some(ref ep) = self.s3_endpoint {
-            cfg.endpoint = ep.clone();
-        }
-        if let Some(ref b) = self.s3_bucket {
-            cfg.bucket = b.clone();
-        }
-        if let Some(ref r) = self.s3_region {
-            cfg.region = r.clone();
-        }
-        if let Some(ref p) = self.s3_prefix {
-            cfg.prefix = p.clone();
-        }
-        if self.s3_virtual_hosted {
-            cfg.path_style = false;
-        }
-        cfg.validate().map_err(|e| e.to_string())?;
-        Ok(cfg)
+        self.build_client_config_with(|k| std::env::var(k).ok())
+    }
+
+    /// Merge CLI overrides with environment variables BEFORE validation so
+    /// `--s3-endpoint` / `--s3-bucket` work even when env vars are unset.
+    fn build_client_config_with<F>(&self, env_get: F) -> Result<S3ClientConfig, String>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        S3ClientConfig::from_env_with(|key| match key {
+            "ETHLIGHT_S3_ENDPOINT" => self.s3_endpoint.clone().or_else(|| env_get(key)),
+            "ETHLIGHT_S3_BUCKET" => self.s3_bucket.clone().or_else(|| env_get(key)),
+            "ETHLIGHT_S3_REGION" => self.s3_region.clone().or_else(|| env_get(key)),
+            "ETHLIGHT_S3_PREFIX" => self.s3_prefix.clone().or_else(|| env_get(key)),
+            "ETHLIGHT_S3_PATH_STYLE" if self.s3_virtual_hosted => Some("false".to_owned()),
+            _ => env_get(key),
+        })
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -163,14 +179,160 @@ fn load_origin_config(path: Option<&PathBuf>, compact: bool) -> Result<OriginCon
 }
 
 fn parse_b256_hex(s: &str) -> Result<B256, String> {
-    let stripped = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
-    stripped.parse::<B256>().map_err(|e| format!("invalid B256 hex '{s}': {e}"))
+    let trimmed = s.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    stripped.parse::<B256>().map_err(|e| format!("invalid B256 hex '{trimmed}': {e}"))
 }
 
 fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+// ============================================================================
+// Persisted Verified Beacon Checkpoint (`<nvme_dir>/beacon_checkpoint.txt`)
+// ============================================================================
+
+fn load_persisted_checkpoint(path: &Path) -> Option<B256> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "failed reading persisted beacon checkpoint");
+            return None;
+        }
+    };
+    match parse_b256_hex(&raw) {
+        Ok(cp) if !cp.is_zero() => Some(cp),
+        Ok(_) => {
+            tracing::warn!(path = %path.display(), "ignoring zero persisted beacon checkpoint");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "ignoring corrupt persisted beacon checkpoint");
+            None
+        }
+    }
+}
+
+fn save_persisted_checkpoint(path: &Path, cp: B256) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create checkpoint dir {}: {e}", parent.display()))?;
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp_path = PathBuf::from(tmp);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("open {}: {e}", tmp_path.display()))?;
+    file.write_all(format!("{cp:#x}\n").as_bytes())
+        .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+    file.sync_all().map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
+    drop(file);
+    fs::rename(&tmp_path, path)
+        .map_err(|e| format!("rename {} -> {}: {e}", tmp_path.display(), path.display()))?;
+    Ok(())
+}
+
+/// Compute the canonical SSZ `hash_tree_root` of an Ethereum `BeaconBlockHeader`:
+/// `(slot: u64, proposer_index: u64, parent_root: B256, state_root: B256, body_root: B256)`.
+fn beacon_block_header_ssz_root(
+    slot: u64,
+    proposer_index: u64,
+    parent_root: B256,
+    state_root: B256,
+    body_root: B256,
+) -> B256 {
+    let mut c0 = [0u8; 32];
+    c0[..8].copy_from_slice(&slot.to_le_bytes());
+    let mut c1 = [0u8; 32];
+    c1[..8].copy_from_slice(&proposer_index.to_le_bytes());
+    let zero = [0u8; 32];
+
+    let hash_pair = |a: &[u8; 32], b: &[u8; 32]| -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(a);
+        h.update(b);
+        h.finalize().into()
+    };
+
+    let h01 = hash_pair(&c0, &c1);
+    let h23 = hash_pair(parent_root.as_ref(), state_root.as_ref());
+    let h45 = hash_pair(body_root.as_ref(), &zero);
+    let h67 = hash_pair(&zero, &zero);
+    let h03 = hash_pair(&h01, &h23);
+    let h47 = hash_pair(&h45, &h67);
+    B256::from(hash_pair(&h03, &h47))
+}
+
+/// Extract `(finalized_beacon_slot, finalized_beacon_block_root)` from a
+/// sync-committee-verified `/head/finality` JSON payload stored in `BalState`.
+fn extract_finalized_beacon_checkpoint(finality_json: &[u8]) -> Option<(u64, B256)> {
+    let v: serde_json::Value = serde_json::from_slice(finality_json).ok()?;
+    let b = &v["data"]["finalized_header"]["beacon"];
+    let slot: u64 = b["slot"].as_str()?.parse().ok()?;
+    let proposer_index: u64 = b["proposer_index"].as_str()?.parse().ok()?;
+    let parent_root = parse_b256_hex(b["parent_root"].as_str()?).ok()?;
+    let state_root = parse_b256_hex(b["state_root"].as_str()?).ok()?;
+    let body_root = parse_b256_hex(b["body_root"].as_str()?).ok()?;
+    if slot == 0 {
+        return None;
+    }
+    Some((
+        slot,
+        beacon_block_header_ssz_root(slot, proposer_index, parent_root, state_root, body_root),
+    ))
+}
+
+fn try_persist_latest_checkpoint<B: FinalizedBackend>(
+    state: &BalState<B>,
+    checkpoint_file: &Path,
+    last_slot: &mut u64,
+    last_cp: &mut B256,
+) {
+    let Some(finality_json) = state.head_files.read().finality.clone() else {
+        return;
+    };
+    let Some((slot, root)) = extract_finalized_beacon_checkpoint(&finality_json) else {
+        return;
+    };
+    if slot > *last_slot && root != *last_cp {
+        match save_persisted_checkpoint(checkpoint_file, root) {
+            Ok(()) => {
+                *last_slot = slot;
+                *last_cp = root;
+                tracing::info!(
+                    slot,
+                    checkpoint = %root,
+                    path = %checkpoint_file.display(),
+                    "persisted updated verified beacon checkpoint"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    slot,
+                    checkpoint = %root,
+                    error = %e,
+                    "failed persisting updated beacon checkpoint"
+                );
+            }
+        }
+    }
+}
+
+fn register_shutdown_signals(shutdown: &Arc<AtomicBool>) -> Result<(), String> {
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(shutdown))
+        .map_err(|e| format!("register SIGINT handler: {e}"))?;
+    #[cfg(unix)]
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(shutdown))
+        .map_err(|e| format!("register SIGTERM handler: {e}"))?;
+    Ok(())
 }
 
 fn run() -> Result<(), String> {
@@ -191,12 +353,16 @@ fn run() -> Result<(), String> {
             Ok(())
         }
 
-        Command::Verify { config, sparse_accounts, s3 } => {
+        Command::Verify { config, sparse_accounts, expect_block_hash, s3 } => {
             let origin_cfg = load_origin_config(config.as_ref(), false)?;
+            let expected_hash = match expect_block_hash {
+                Some(ref s) => Some(parse_b256_hex(s)?),
+                None => None,
+            };
             let s3_cfg = s3.build_client_config()?;
             let store = Arc::new(S3ObjectStore::new(s3_cfg).map_err(|e| e.to_string())?);
             tracing::info!("verifying S3 snapshot...");
-            let report = verify_snapshot(store, origin_cfg, !sparse_accounts)
+            let report = verify_snapshot(store, origin_cfg, !sparse_accounts, expected_hash)
                 .map_err(|e| format!("verification failed: {e}"))?;
             tracing::info!(
                 block = report.block_number,
@@ -212,13 +378,21 @@ fn run() -> Result<(), String> {
             Ok(())
         }
 
-        Command::Export { config, reth_datadir, block, sparse_accounts, s3 } => {
+        Command::Export { config, reth_datadir, block, sparse_accounts, skip_cas_probe, s3 } => {
             #[cfg(feature = "reth-export")]
             {
                 use ethlight_bal::bootstrap::StateSnapshotSource;
                 let origin_cfg = load_origin_config(config.as_ref(), false)?;
                 let s3_cfg = s3.build_client_config()?;
                 let store = Arc::new(S3ObjectStore::new(s3_cfg).map_err(|e| e.to_string())?);
+                if !skip_cas_probe {
+                    tracing::info!("probing S3 conditional-PUT (If-None-Match) support...");
+                    store.probe_conditional_put().map_err(|e| {
+                        format!(
+                            "S3 conditional-PUT probe failed (single-writer fencing requires If-None-Match/If-Match): {e}"
+                        )
+                    })?;
+                }
                 let src = ethlight_bal::bootstrap::RethSnapshotSource::open(&reth_datadir, block)
                     .map_err(|e| format!("open reth datadir: {e}"))?;
                 tracing::info!(
@@ -248,7 +422,7 @@ fn run() -> Result<(), String> {
             }
             #[cfg(not(feature = "reth-export"))]
             {
-                let _ = (config, reth_datadir, block, sparse_accounts, s3);
+                let _ = (config, reth_datadir, block, sparse_accounts, skip_cas_probe, s3);
                 Err(
                     "reth export requires building with `--features reth-export` (keeps production serve binary execution-free)"
                         .into(),
@@ -268,13 +442,23 @@ fn run() -> Result<(), String> {
             origin_secret,
             poll_secs,
             sparse_accounts,
+            skip_cas_probe,
             s3,
         } => {
             let origin_cfg = load_origin_config(config.as_ref(), compact)?;
             let net = Network::from_name(&network)?;
-            let cp = parse_b256_hex(&checkpoint)?;
+            let cli_cp = parse_b256_hex(&checkpoint)?;
             let s3_cfg = s3.build_client_config()?;
             let store = Arc::new(S3ObjectStore::new(s3_cfg).map_err(|e| e.to_string())?);
+
+            if !skip_cas_probe {
+                tracing::info!("probing S3 conditional-PUT (If-None-Match) support...");
+                store.probe_conditional_put().map_err(|e| {
+                    format!(
+                        "S3 conditional-PUT probe failed (single-writer fencing requires If-None-Match/If-Match): {e}"
+                    )
+                })?;
+            }
 
             tracing::info!("recovering finalized PackStore from S3...");
             let packs = if sparse_accounts {
@@ -290,8 +474,10 @@ fn run() -> Result<(), String> {
             };
 
             let manifest = packs.manifest();
+            let deployment_id = packs.deployment_id();
             tracing::info!(
                 seq = manifest.seq,
+                deployment_id = %deployment_id,
                 finalized_block = manifest.finalized_number,
                 finalized_hash = %manifest.finalized_hash,
                 state_root = %manifest.finalized_state_root,
@@ -299,31 +485,82 @@ fn run() -> Result<(), String> {
             );
 
             let nvme = Arc::new(
-                NvmeTier::open(&nvme_dir, origin_cfg.nvme.clone())
+                NvmeTier::open(&nvme_dir, origin_cfg.nvme.clone(), deployment_id)
                     .map_err(|e| format!("open NvmeTier: {e}"))?,
             );
             let backend = Arc::new(TieredBackend::new(nvme, Arc::clone(&packs)));
 
-            let initial_view = ReadView::new(
-                manifest.finalized_number,
-                manifest.finalized_hash,
-                manifest.finalized_state_root,
-                packs.upper_account_snapshot(),
-                packs.upper_storage_snapshot(),
-            );
-            let state = Arc::new(
-                BalState::new(Arc::clone(&backend), origin_cfg.clone(), initial_view)
-                    .with_spill_dir(nvme_dir.join("spill")),
-            );
+            let initial_view = ReadView::from_snapshot(packs.snapshot());
+            let state = Arc::new(BalState::new(Arc::clone(&backend), origin_cfg.clone(), initial_view));
 
+            // Bootstrap beacon light client: try persisted checkpoint first so restarts
+            // >14 days after initial deploy succeed, falling back to `--checkpoint`.
             let beacon_client = HttpBeaconSource::with_default_timeout(&beacon);
-            let bootstrap_json = beacon_client
-                .fetch_bootstrap(cp)
-                .map_err(|e| format!("fetch beacon bootstrap: {e}"))?;
-            let head = HeadState::from_bootstrap(net, cp, &bootstrap_json, Some(now_unix_secs()))
-                .map_err(|e| format!("verify beacon bootstrap: {e}"))?;
-            state.set_bootstrap(cp, bootstrap_json);
+            let checkpoint_file = nvme_dir.join(CHECKPOINT_FILENAME);
+            let persisted_cp = load_persisted_checkpoint(&checkpoint_file);
 
+            let (active_cp, bootstrap_json, head) = match persisted_cp {
+                Some(p_cp) => {
+                    match beacon_client
+                        .fetch_bootstrap(p_cp)
+                        .map_err(|e| format!("fetch persisted bootstrap: {e}"))
+                        .and_then(|json| {
+                            HeadState::from_bootstrap(net, p_cp, &json, Some(now_unix_secs()))
+                                .map(|h| (json, h))
+                        }) {
+                        Ok((json, h)) => {
+                            tracing::info!(
+                                checkpoint = %p_cp,
+                                slot = h.checkpoint_slot,
+                                "bootstrapped beacon light client from persisted checkpoint"
+                            );
+                            (p_cp, json, h)
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                persisted = %p_cp,
+                                fallback = %cli_cp,
+                                error = %e,
+                                "persisted beacon checkpoint failed; falling back to --checkpoint"
+                            );
+                            let json = beacon_client
+                                .fetch_bootstrap(cli_cp)
+                                .map_err(|e| format!("fetch beacon bootstrap: {e}"))?;
+                            let h = HeadState::from_bootstrap(
+                                net,
+                                cli_cp,
+                                &json,
+                                Some(now_unix_secs()),
+                            )
+                            .map_err(|e| format!("verify beacon bootstrap: {e}"))?;
+                            (cli_cp, json, h)
+                        }
+                    }
+                }
+                None => {
+                    let json = beacon_client
+                        .fetch_bootstrap(cli_cp)
+                        .map_err(|e| format!("fetch beacon bootstrap: {e}"))?;
+                    let h =
+                        HeadState::from_bootstrap(net, cli_cp, &json, Some(now_unix_secs()))
+                            .map_err(|e| format!("verify beacon bootstrap: {e}"))?;
+                    (cli_cp, json, h)
+                }
+            };
+
+            let initial_cp_slot = head.checkpoint_slot;
+            if persisted_cp != Some(active_cp) {
+                if let Err(e) = save_persisted_checkpoint(&checkpoint_file, active_cp) {
+                    tracing::warn!(error = %e, "failed persisting initial beacon checkpoint");
+                }
+            }
+            state.set_bootstrap(active_cp, bootstrap_json);
+
+            if origin_secret.is_some() {
+                tracing::warn!(
+                    "--origin-secret was passed via CLI argument (visible in process listings); prefer ETHLIGHT_ORIGIN_SECRET env var"
+                );
+            }
             let secret = origin_secret.or_else(|| std::env::var("ETHLIGHT_ORIGIN_SECRET").ok());
             let http_handle = spawn_http_with_config(
                 listen,
@@ -336,13 +573,62 @@ fn run() -> Result<(), String> {
             tracing::info!(addr = %http_handle.addr(), "HTTP origin server listening");
 
             let shutdown = Arc::new(AtomicBool::new(false));
-            let mut ingestor = Ingestor::new(head, backend, Arc::clone(&state), beacon_client, origin_cfg);
-            let loop_res = ingestor.run_loop(shutdown, Duration::from_secs(poll_secs.max(1)));
+            register_shutdown_signals(&shutdown)?;
+
+            // Background checkpoint persister: persists updated sync-committee-verified
+            // finalized beacon checkpoints to `<nvme_dir>/beacon_checkpoint.txt`.
+            let persister_stop = Arc::new(AtomicBool::new(false));
+            let persister_state = Arc::clone(&state);
+            let persister_path = checkpoint_file.clone();
+            let persister_stop_flag = Arc::clone(&persister_stop);
+            let persister_handle = std::thread::Builder::new()
+                .name("ethlight-cp-persister".into())
+                .spawn(move || {
+                    let mut last_slot = initial_cp_slot;
+                    let mut last_cp = active_cp;
+                    while !persister_stop_flag.load(Ordering::Relaxed) {
+                        try_persist_latest_checkpoint(
+                            &persister_state,
+                            &persister_path,
+                            &mut last_slot,
+                            &mut last_cp,
+                        );
+                        for _ in 0..50 {
+                            if persister_stop_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                    try_persist_latest_checkpoint(
+                        &persister_state,
+                        &persister_path,
+                        &mut last_slot,
+                        &mut last_cp,
+                    );
+                })
+                .map_err(|e| format!("spawn checkpoint persister thread: {e}"))?;
+
+            let mut ingestor =
+                Ingestor::new(head, backend, Arc::clone(&state), beacon_client, origin_cfg);
+            let loop_res =
+                ingestor.run_loop(Arc::clone(&shutdown), Duration::from_secs(poll_secs.max(1)));
+
+            persister_stop.store(true, Ordering::Relaxed);
+            let _ = persister_handle.join();
+
             if let Err(ref e) = loop_res {
                 state.update_health_metrics(|m| {
                     m.halted = true;
                 });
-                tracing::error!(error = %e, "ingestor halted");
+                tracing::error!(
+                    error = %e,
+                    "INGESTOR FATALLY HALTED — keeping HTTP server alive read-only (/healthz reports halted=true) until SIGINT/SIGTERM"
+                );
+                while !shutdown.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                tracing::info!("shutdown signal received while halted; stopping HTTP server");
             }
             http_handle.shutdown();
             loop_res.map_err(|e| e.to_string())
@@ -354,5 +640,81 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("ethlight-bal error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn s3_cli_overrides_work_without_endpoint_or_bucket_env_vars() {
+        let args = S3Args {
+            s3_endpoint: Some("https://r2.example.com".into()),
+            s3_bucket: Some("my-bucket".into()),
+            s3_region: Some("auto".into()),
+            s3_prefix: Some("sepolia".into()),
+            s3_virtual_hosted: true,
+        };
+        // Env has ONLY credentials — no endpoint, no bucket, no region.
+        let cfg = args
+            .build_client_config_with(|k| match k {
+                "AWS_ACCESS_KEY_ID" => Some("AKIA_TEST".into()),
+                "AWS_SECRET_ACCESS_KEY" => Some("SECRET_TEST".into()),
+                _ => None,
+            })
+            .expect("CLI overrides should satisfy endpoint and bucket without env vars");
+        assert_eq!(cfg.endpoint, "https://r2.example.com");
+        assert_eq!(cfg.bucket, "my-bucket");
+        assert_eq!(cfg.region, "auto");
+        assert_eq!(cfg.prefix, "sepolia");
+        assert!(!cfg.path_style);
+    }
+
+    #[test]
+    fn persisted_checkpoint_roundtrip_and_corrupt_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CHECKPOINT_FILENAME);
+        assert_eq!(load_persisted_checkpoint(&path), None);
+
+        let cp = B256::repeat_byte(0xab);
+        save_persisted_checkpoint(&path, cp).unwrap();
+        assert_eq!(load_persisted_checkpoint(&path), Some(cp));
+
+        // Corrupt file gracefully falls back to None.
+        fs::write(&path, "not-valid-hex\n").unwrap();
+        assert_eq!(load_persisted_checkpoint(&path), None);
+
+        // Zero hash is rejected.
+        fs::write(&path, format!("{:#x}\n", B256::ZERO)).unwrap();
+        assert_eq!(load_persisted_checkpoint(&path), None);
+    }
+
+    #[test]
+    fn extract_finalized_beacon_checkpoint_computes_deterministic_ssz_root() {
+        let parent = B256::repeat_byte(0x11);
+        let state = B256::repeat_byte(0x22);
+        let body = B256::repeat_byte(0x33);
+        let json = serde_json::json!({
+            "data": {
+                "finalized_header": {
+                    "beacon": {
+                        "slot": "123456",
+                        "proposer_index": "42",
+                        "parent_root": format!("{parent:#x}"),
+                        "state_root": format!("{state:#x}"),
+                        "body_root": format!("{body:#x}"),
+                    }
+                }
+            }
+        });
+        let (slot, root) =
+            extract_finalized_beacon_checkpoint(json.to_string().as_bytes()).unwrap();
+        assert_eq!(slot, 123_456);
+        assert_eq!(
+            root,
+            beacon_block_header_ssz_root(123_456, 42, parent, state, body)
+        );
+        assert!(!root.is_zero());
     }
 }
