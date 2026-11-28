@@ -491,6 +491,112 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
 }
 
 #[test]
+fn m2_review_regressions_non_checkpoint_upper_recovery_stale_ptr_and_corrupt_nvme() {
+    let nvme_dir = tempdir().unwrap();
+    let mut cfg = OriginConfig::default();
+    // Deliberately set checkpoint interval > 1 so epoch 1 & 2 are NON-checkpoint epochs!
+    cfg.packs.checkpoint_every_epochs = 10;
+    cfg.nvme.pin_budget_gib = 0.01;
+    cfg.nvme.acct_lru_gib = 0.01;
+    cfg.nvme.cold_stor_lru_gib = 0.01;
+    cfg.validate().unwrap();
+
+    let s3 = Arc::new(MemObjectStore::new());
+    let packs = Arc::new(PackStore::new_sparse(Arc::clone(&s3), cfg.clone()));
+    let nvme = Arc::new(NvmeTier::open(nvme_dir.path(), cfg.nvme.clone()).unwrap());
+    let backend = Arc::new(TieredBackend::new(Arc::clone(&nvme), Arc::clone(&packs)));
+
+    let owner = keccak256(Address::repeat_byte(0x42));
+    let key = SubtreeKey::Storage { owner, depth: PackDepth::D0, prefix: 0 };
+    let blob_v1 = SubtreeBlob::new(B256::repeat_byte(0x11), vec![Bytes::from_static(b"v1-node")])
+        .encode_zstd(1)
+        .unwrap();
+    let blob_v2 = SubtreeBlob::new(B256::repeat_byte(0x22), vec![Bytes::from_static(b"v2-node")])
+        .encode_zstd(1)
+        .unwrap();
+
+    // P1 #12: overlapping write + delete in EpochBatch must fail loudly.
+    let bad_batch = EpochBatch {
+        finalized_number: 1,
+        finalized_hash: B256::repeat_byte(0x01),
+        finalized_state_root: B256::repeat_byte(0x01),
+        subtrees: vec![(key, blob_v1.clone())],
+        deleted_subtrees: vec![key],
+        ..EpochBatch::default()
+    };
+    assert!(backend.commit_finalized_epoch(bad_batch).is_err());
+
+    // Epoch 1 (NO checkpoint!): writes subtree v1 + upper account + upper storage.
+    let upper_acct_path = Nibbles::from_nibbles([1, 2]);
+    let upper_acct_v1 = Bytes::from_static(b"upper-acct-v1");
+    let upper_stor_path = Nibbles::from_nibbles([3]);
+    let upper_stor_v1 = Bytes::from_static(b"upper-stor-v1");
+
+    let r1 = backend
+        .commit_finalized_epoch(EpochBatch {
+            finalized_number: 64,
+            finalized_hash: B256::repeat_byte(0x01),
+            finalized_state_root: B256::repeat_byte(0xaa),
+            subtrees: vec![(key, blob_v1.clone())],
+            contract_meta_updates: vec![(
+                owner,
+                Some(ContractMeta::new(PackDepth::D0, 1, blob_v1.len() as u64)),
+            )],
+            upper_account_updates: vec![(upper_acct_path, Some(upper_acct_v1.clone()))],
+            upper_storage_updates: vec![((owner, upper_stor_path), Some(upper_stor_v1.clone()))],
+            ..EpochBatch::default()
+        })
+        .unwrap();
+    assert_eq!(r1.checkpoint_seq, None, "must be a non-checkpoint epoch");
+    let ptr_v1 = packs.subtree_ptr(&key);
+
+    // P0 #1 regression: crash & recover at a non-checkpoint epoch MUST restore upper tries!
+    let rec1 = PackStore::recover_sparse(Arc::clone(&s3), cfg.clone()).unwrap();
+    assert_eq!(rec1.upper_account_snapshot().get(&upper_acct_path), Some(&upper_acct_v1));
+    assert_eq!(
+        rec1.upper_storage_snapshot().get(&(owner, upper_stor_path)),
+        Some(&upper_stor_v1)
+    );
+
+    // Pin owner at v1, then advance to v2 on S3.
+    nvme.pin_contract_tagged(owner, PackDepth::D0, vec![(0u32, ptr_v1, blob_v1.clone())]).unwrap();
+    let r2 = backend
+        .commit_finalized_epoch(EpochBatch {
+            finalized_number: 128,
+            finalized_hash: B256::repeat_byte(0x02),
+            finalized_state_root: B256::repeat_byte(0xbb),
+            subtrees: vec![(key, blob_v2.clone())],
+            upper_account_updates: vec![(upper_acct_path, None)],
+            ..EpochBatch::default()
+        })
+        .unwrap();
+    assert_eq!(r2.checkpoint_seq, None);
+
+    // Non-checkpoint recovery also replays upper-trie deletions!
+    let rec2 = PackStore::recover_sparse(Arc::clone(&s3), cfg.clone()).unwrap();
+    assert!(!rec2.upper_account_snapshot().contains_key(&upper_acct_path));
+    assert_eq!(
+        rec2.upper_storage_snapshot().get(&(owner, upper_stor_path)),
+        Some(&upper_stor_v1)
+    );
+
+    // P0 #2 & #3 regression: even if a stale v1 blob tagged with ptr_v1 is written into NVMe
+    // after v2 committed, TieredBackend MUST reject the stale tag and serve authoritative v2!
+    nvme.put_subtree_zstd_tagged(key, ptr_v1, &blob_v1).unwrap();
+    let served = backend.get_subtree_zstd(&key).unwrap().unwrap();
+    assert_eq!(served, blob_v2, "stale PackPtr entry in NVMe must never be served");
+
+    // P1 #9 regression: corrupt local pinned.idx and meta.json MUST wipe & rebuild cleanly on open!
+    drop(backend);
+    drop(nvme);
+    std::fs::write(nvme_dir.path().join("pinned.idx"), b"corrupt-index-bytes").unwrap();
+    std::fs::write(nvme_dir.path().join("meta.json"), b"{not valid json").unwrap();
+    let healed_nvme = Arc::new(NvmeTier::open(nvme_dir.path(), cfg.nvme.clone()).unwrap());
+    let healed_backend = TieredBackend::new(healed_nvme, Arc::clone(&packs));
+    assert_eq!(healed_backend.get_subtree_zstd(&key).unwrap().unwrap(), blob_v2);
+}
+
+#[test]
 #[ignore = "connects over 127.0.0.1 TCP loopback"]
 fn m2_tcp_http_server_smoke() {
     let nvme_dir = tempdir().unwrap();

@@ -330,7 +330,8 @@ For each incoming verified `(Header, RawBal)`:
 | `GET /v1/h/<block_hash>` | `application/octet-stream` | `public, max-age=31536000, immutable` | RLP execution header |
 | `GET /v1/bal/<bal_hash>` | `application/octet-stream` | `public, max-age=31536000, immutable` | Raw RLP BAL (for peer origin sync) |
 | `GET /head/bootstrap/<cp>` | `application/json` | `public, max-age=31536000, immutable` | Beacon light-client bootstrap |
-| `GET /head/updates` | `application/json` | `public, max-age=31536000, immutable` | Sync-committee period updates |
+| `GET /head/updates/<period>` | `application/json` | `public, max-age=31536000, immutable` | Sync-committee period update (period-keyed) |
+| `GET /head/updates` | `application/json` | `public, max-age=60, stale-while-revalidate=300` | Latest sync-committee period updates |
 | `GET /head/finality` | `application/json` | `public, max-age=12, stale-while-revalidate=60` | Latest verified finality update |
 | `GET /head/optimistic` | `application/json` | `public, max-age=4, stale-while-revalidate=12` | Latest verified optimistic update |
 | `GET /healthz` | `application/json` | `no-store` | Tip slot/block, lag, pinned count, S3 stats |

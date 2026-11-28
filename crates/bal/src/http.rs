@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 pub const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
+pub const CACHE_UPDATES_HEAD: &str = "public, max-age=60, stale-while-revalidate=300";
 pub const CACHE_FINALITY: &str = "public, max-age=12, stale-while-revalidate=60";
 pub const CACHE_OPTIMISTIC: &str = "public, max-age=4, stale-while-revalidate=12";
 pub const CACHE_NO_STORE: &str = "no-store";
@@ -165,8 +166,15 @@ fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str) -> Response
             }
         }
         ["updates"] => match state.head_files.read().updates.clone() {
-            Some(b) => Response::ok_json(b.to_vec(), CACHE_IMMUTABLE),
+            Some(b) => Response::ok_json(b.to_vec(), CACHE_UPDATES_HEAD),
             None => Response::error(404),
+        },
+        ["updates", period_str] => match period_str.parse::<u64>() {
+            Ok(period) => match state.head_files.read().updates_by_period.get(&period).cloned() {
+                Some(b) => Response::ok_json(b.to_vec(), CACHE_IMMUTABLE),
+                None => Response::error(404),
+            },
+            Err(_) => Response::error(400),
         },
         ["finality"] => match state.head_files.read().finality.clone() {
             Some(b) => Response::ok_json(b.to_vec(), CACHE_FINALITY),
@@ -237,6 +245,25 @@ impl HttpServerHandle {
     }
 }
 
+/// Optional HTTP server hardening settings (`docs/origin-spec.md` §8).
+#[derive(Debug, Clone, Default)]
+pub struct HttpServerConfig {
+    /// If set, every non-`/healthz` request must carry a matching `X-Origin-Secret`
+    /// header (prevents unauthenticated cold-S3 amplification bypassing the CDN).
+    pub origin_secret: Option<String>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Dispatch one `tiny_http` method + raw URL (with optional `?query`) against
 /// [`BalState`] with `catch_unwind` panic isolation.
 fn dispatch_http<B: FinalizedBackend>(
@@ -247,16 +274,18 @@ fn dispatch_http<B: FinalizedBackend>(
     let is_head = *method == tiny_http::Method::Head;
     let is_get = *method == tiny_http::Method::Get;
     if !is_get && !is_head {
-        return Response::error(405);
+        return Response {
+            status: 405,
+            headers: vec![("Cache-Control", CACHE_NO_STORE), ("Allow", "GET, HEAD")],
+            body: Vec::new(),
+        };
     }
     let (path, query) = url.split_once('?').unwrap_or((url, ""));
     // A panic answers 500 instead of shrinking the worker pool.
-    let mut r = catch_unwind(AssertUnwindSafe(|| handle_request(state, path, query)))
-        .unwrap_or_else(|_| Response::error(500));
-    if is_head {
-        r.body.clear();
-    }
-    r
+    // Note: keep body intact on HEAD so `tiny_http` emits the accurate
+    // `Content-Length` while automatically suppressing the body bytes on the wire.
+    catch_unwind(AssertUnwindSafe(|| handle_request(state, path, query)))
+        .unwrap_or_else(|_| Response::error(500))
 }
 
 /// Spawn a multi-threaded `tiny_http` server serving [`BalState`] and return a
@@ -266,20 +295,45 @@ pub fn spawn_http<B: FinalizedBackend + 'static>(
     threads: usize,
     state: Arc<BalState<B>>,
 ) -> io::Result<HttpServerHandle> {
+    spawn_http_with_config(addr, threads, state, HttpServerConfig::default())
+}
+
+/// Spawn a multi-threaded `tiny_http` server with optional `X-Origin-Secret` lockdown.
+pub fn spawn_http_with_config<B: FinalizedBackend + 'static>(
+    addr: SocketAddr,
+    threads: usize,
+    state: Arc<BalState<B>>,
+    http_cfg: HttpServerConfig,
+) -> io::Result<HttpServerHandle> {
     let server = Arc::new(tiny_http::Server::http(addr).map_err(io::Error::other)?);
     let bound_addr = server
         .server_addr()
         .to_ip()
         .unwrap_or(addr);
     let worker_count = threads.max(1);
+    let secret = Arc::new(http_cfg.origin_secret);
     let mut workers = Vec::with_capacity(worker_count);
 
     for _ in 0..worker_count {
         let server = Arc::clone(&server);
         let state = Arc::clone(&state);
+        let secret = Arc::clone(&secret);
         workers.push(thread::spawn(move || {
             for req in server.incoming_requests() {
-                let r = dispatch_http(&state, req.method(), req.url());
+                let path = req.url().split_once('?').map_or(req.url(), |(p, _)| p);
+                let authorized = match secret.as_deref() {
+                    None => true,
+                    Some(_) if path == "/healthz" => true,
+                    Some(expected) => req.headers().iter().any(|h| {
+                        h.field.equiv("X-Origin-Secret")
+                            && constant_time_eq(h.value.as_str().as_bytes(), expected.as_bytes())
+                    }),
+                };
+                let r = if authorized {
+                    dispatch_http(&state, req.method(), req.url())
+                } else {
+                    Response::error(403)
+                };
                 let mut res = tiny_http::Response::from_data(r.body).with_status_code(r.status);
                 for (k, v) in r.headers {
                     res.add_header(tiny_http::Header::from_bytes(k, v).expect("static header"));
@@ -533,6 +587,7 @@ mod tests {
         let cp = B256::repeat_byte(0x44);
         state.set_bootstrap(cp, Bytes::from_static(br#"{"bootstrap":true}"#));
         state.set_updates(Bytes::from_static(br#"[{"update":1}]"#));
+        state.set_period_updates(12, Bytes::from_static(br#"[{"period":12}]"#));
         state.set_finality_update(Bytes::from_static(br#"{"finality":1}"#));
         state.set_optimistic_update(Bytes::from_static(br#"{"optimistic":1}"#));
 
@@ -544,7 +599,12 @@ mod tests {
         let r_up = handle_request(&state, "/head/updates", "");
         assert_eq!(r_up.status, 200);
         assert_eq!(r_up.header("Content-Type"), Some(CONTENT_TYPE_JSON));
-        assert_eq!(r_up.header("Cache-Control"), Some(CACHE_IMMUTABLE));
+        assert_eq!(r_up.header("Cache-Control"), Some(CACHE_UPDATES_HEAD));
+
+        let r_up_period = handle_request(&state, "/head/updates/12", "");
+        assert_eq!(r_up_period.status, 200);
+        assert_eq!(r_up_period.header("Content-Type"), Some(CONTENT_TYPE_JSON));
+        assert_eq!(r_up_period.header("Cache-Control"), Some(CACHE_IMMUTABLE));
 
         let r_fin = handle_request(&state, "/head/finality", "");
         assert_eq!(r_fin.status, 200);
@@ -591,18 +651,19 @@ mod tests {
         assert_eq!(get_res.header("Cache-Control"), Some(CACHE_IMMUTABLE));
         check(&acct_root, &get_res.body, MAX_TILE).unwrap();
 
-        // HEAD returns same status & headers with empty body.
+        // HEAD preserves body length so tiny_http reports accurate Content-Length while suppressing body.
         let head_res = dispatch_http(&state, &tiny_http::Method::Head, &url);
         assert_eq!(head_res.status, 200);
         assert_eq!(head_res.header("Cache-Control"), Some(CACHE_IMMUTABLE));
-        assert!(head_res.body.is_empty());
+        assert_eq!(head_res.body.len(), get_res.body.len());
 
-        // Non-GET/HEAD returns 405 no-store.
+        // Non-GET/HEAD returns 405 no-store with Allow header.
         let post_res = dispatch_http(&state, &tiny_http::Method::Post, "/healthz");
         assert_eq!(post_res.status, 405);
         assert_eq!(post_res.header("Cache-Control"), Some(CACHE_NO_STORE));
+        assert_eq!(post_res.header("Allow"), Some("GET, HEAD"));
 
-        // Hash mismatch on /v1/c, /v1/h, /v1/bal is rejected with 404 no-store.
+        // Corrupt hash mismatch from backend on /v1/h, /v1/bal surfaces as 503 no-store (never 404).
         let bogus_hash = B256::repeat_byte(0xab);
         state.backend().immutables.write().insert(
             (ImmutableKind::Header, bogus_hash),
@@ -617,7 +678,7 @@ mod tests {
             format!("/v1/bal/{}", hex(bogus_hash)),
         ] {
             let r = handle_request(&state, &p, "");
-            assert_eq!(r.status, 404);
+            assert_eq!(r.status, 503);
             assert_eq!(r.header("Cache-Control"), Some(CACHE_NO_STORE));
         }
 

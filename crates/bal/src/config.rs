@@ -68,6 +68,9 @@ impl OriginConfig {
         {
             return Err("packs.gc_live_ratio must be in (0, 1)".into());
         }
+        if self.packs.gc_delete_delay_epochs == 0 {
+            return Err("packs.gc_delete_delay_epochs must be >= 1 (in-flight ReadView safety)".into());
+        }
         if self.s3.max_in_flight == 0 {
             return Err("s3.max_in_flight must be > 0".into());
         }

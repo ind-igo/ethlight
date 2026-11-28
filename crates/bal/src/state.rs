@@ -16,14 +16,18 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read};
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 const WAL_MAGIC: [u8; 4] = *b"ELWL";
 const WAL_VERSION: u16 = 1;
 const WAL_HEADER_LEN: usize = 4 + 2 + 2 + 4 + 32; // magic + version + flags + payload_len + blake3
-const WAL_FILE_NAME: &str = "unfinalized.wal";
+const MAX_WAL_FRAME_RAW_BYTES: usize = 128 * 1024 * 1024;
+static NEXT_WAL_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned by [`BalState`] mutation operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,12 +172,12 @@ impl SpilledLayers {
     fn open_or_create(spill_dir: &Path) -> Result<Self, StateError> {
         fs::create_dir_all(spill_dir)
             .map_err(|e| StateError::SpillIo(format!("create spill dir {}: {e}", spill_dir.display())))?;
-        let wal_path = spill_dir.join(WAL_FILE_NAME);
+        let gen_id = NEXT_WAL_GEN.fetch_add(1, Ordering::Relaxed);
+        let wal_path = spill_dir.join(format!("unfinalized.{gen_id}.wal"));
         let file = OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .read(true)
             .write(true)
-            .truncate(true)
             .open(&wal_path)
             .map_err(|e| StateError::SpillIo(format!("open {}: {e}", wal_path.display())))?;
         Ok(Self {
@@ -356,7 +360,9 @@ impl ReadView {
 pub struct HeadCache {
     /// Bootstrap JSON keyed by checkpoint root (`B256`).
     pub bootstrap: HashMap<B256, Bytes>,
-    /// Sync-committee period updates JSON.
+    /// Period-keyed immutable sync-committee updates (`/head/updates/<period>`).
+    pub updates_by_period: HashMap<u64, Bytes>,
+    /// Latest sync-committee period updates JSON (`/head/updates`, short TTL).
     pub updates: Option<Bytes>,
     /// Latest verified finality update JSON.
     pub finality: Option<Bytes>,
@@ -374,6 +380,10 @@ pub struct HealthMetrics {
     pub s3_gets: u64,
     pub s3_puts: u64,
     pub s3_errors: u64,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default)]
+    pub halted: bool,
 }
 
 /// JSON payload returned by `GET /healthz` (`docs/origin-spec.md` §8).
@@ -533,7 +543,7 @@ impl<B: FinalizedBackend> BalState<B> {
             recent_immutables: current.recent_immutables.clone(),
         };
 
-        *self.view.write() = Arc::new(new_view);
+        let _old_view = std::mem::replace(&mut *self.view.write(), Arc::new(new_view));
         Ok(())
     }
 
@@ -758,10 +768,17 @@ impl<B: FinalizedBackend> BalState<B> {
             insert_retained(h, bytes, batch_expiry);
         }
 
-        // 2. Retain intermediate trie nodes created in `F+1 ..= F+k-1`.
-        for layer in &finalized_chain[..finalized_chain.len().saturating_sub(1)] {
+        // 2. Retain finalized layers' trie nodes whose retention window has not already expired.
+        //    Including the tip finalized layer (`F+k`) guarantees mid-epoch finality advances
+        //    before an S3 flush never lose `F+k`'s nodes, while per-layer expiry bounds RAM
+        //    during recovery from long non-finality.
+        for layer in &finalized_chain {
+            let layer_exp = layer.number.saturating_add(self.config.state.retention_blocks);
+            if layer_exp < new_finalized_number {
+                continue;
+            }
             for (&h, bytes) in &layer.nodes {
-                insert_retained(h, bytes.clone(), batch_expiry);
+                insert_retained(h, bytes.clone(), layer_exp);
             }
         }
 
@@ -846,9 +863,9 @@ impl<B: FinalizedBackend> BalState<B> {
             recent_immutables: Arc::new(new_immutables),
         };
 
-        // Atomic swap: in-flight readers holding the previous `Arc<ReadView>`
-        // remain 100% consistent until they finish.
-        *self.view.write() = Arc::new(new_view);
+        // Atomic swap: drop the previous `Arc<ReadView>` outside the write lock
+        // so large retention/spilled maps never deallocate while readers block.
+        let _old_view = std::mem::replace(&mut *self.view.write(), Arc::new(new_view));
 
         // Safe to unlink old WAL path on Unix: any old `ReadView` still holds
         // its own open `Arc<File>` descriptor to the old inode.
@@ -896,7 +913,15 @@ impl<B: FinalizedBackend> BalState<B> {
             }
         }
         match self.backend.get_immutable(ImmutableKind::Bytecode, code_hash) {
-            Ok(Some(code)) => Ok((keccak256(&code) == *code_hash).then_some(code)),
+            Ok(Some(code)) => {
+                if keccak256(&code) == *code_hash {
+                    Ok(Some(code))
+                } else {
+                    Err(StoreError::Backend(format!(
+                        "corrupt finalized bytecode hash mismatch for {code_hash:#x}"
+                    )))
+                }
+            }
             Ok(None) | Err(StoreError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -925,7 +950,15 @@ impl<B: FinalizedBackend> BalState<B> {
             }
         }
         match self.backend.get_immutable(ImmutableKind::Header, block_hash) {
-            Ok(Some(header)) => Ok((keccak256(&header) == *block_hash).then_some(header)),
+            Ok(Some(header)) => {
+                if keccak256(&header) == *block_hash {
+                    Ok(Some(header))
+                } else {
+                    Err(StoreError::Backend(format!(
+                        "corrupt finalized header hash mismatch for {block_hash:#x}"
+                    )))
+                }
+            }
             Ok(None) | Err(StoreError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -954,7 +987,15 @@ impl<B: FinalizedBackend> BalState<B> {
             }
         }
         match self.backend.get_immutable(ImmutableKind::Bal, bal_hash) {
-            Ok(Some(bal)) => Ok((keccak256(&bal) == *bal_hash).then_some(bal)),
+            Ok(Some(bal)) => {
+                if keccak256(&bal) == *bal_hash {
+                    Ok(Some(bal))
+                } else {
+                    Err(StoreError::Backend(format!(
+                        "corrupt finalized BAL hash mismatch for {bal_hash:#x}"
+                    )))
+                }
+            }
             Ok(None) | Err(StoreError::NotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
@@ -963,6 +1004,11 @@ impl<B: FinalizedBackend> BalState<B> {
     /// Update `/head/bootstrap/<cp>` payload.
     pub fn set_bootstrap(&self, checkpoint: B256, body: Bytes) {
         self.head_files.write().bootstrap.insert(checkpoint, body);
+    }
+
+    /// Update immutable `/head/updates/<period>` payload.
+    pub fn set_period_updates(&self, period: u64, body: Bytes) {
+        self.head_files.write().updates_by_period.insert(period, body);
     }
 
     /// Update `/head/updates` payload.
@@ -989,8 +1035,15 @@ impl<B: FinalizedBackend> BalState<B> {
     pub fn health_status(&self) -> HealthStatus {
         let view = self.snapshot();
         let m = self.health_metrics.read().clone();
+        let status = if m.halted {
+            "halted"
+        } else if m.degraded {
+            "degraded"
+        } else {
+            "ok"
+        };
         HealthStatus {
-            status: "ok".to_owned(),
+            status: status.to_owned(),
             tip_slot: m.tip_slot,
             finalized_slot: m.finalized_slot,
             tip_block: view.tip_number,
@@ -1311,8 +1364,16 @@ fn decode_wal_frame(frame: &[u8]) -> Result<BlockLayer, String> {
         return Err("wal frame blake3 checksum mismatch".into());
     }
 
-    let raw = zstd::stream::decode_all(io::Cursor::new(compressed))
+    let decoder = zstd::stream::read::Decoder::new(io::Cursor::new(compressed))
+        .map_err(|e| format!("zstd init wal layer: {e}"))?;
+    let mut raw = Vec::new();
+    decoder
+        .take((MAX_WAL_FRAME_RAW_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw)
         .map_err(|e| format!("zstd decode wal layer: {e}"))?;
+    if raw.len() > MAX_WAL_FRAME_RAW_BYTES {
+        return Err(format!("wal layer exceeds {MAX_WAL_FRAME_RAW_BYTES} B limit"));
+    }
     let mut cur = &raw[..];
     let number = read_u64(&mut cur)?;
     let hash = read_b256(&mut cur)?;
@@ -1424,6 +1485,21 @@ fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<
     f.read_exact(buf)
 }
 
+#[cfg(unix)]
+fn write_at_offset(file: &File, mut offset: u64, mut data: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !data.is_empty() {
+        let n = file.write_at(data, offset)?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "short wal write"));
+        }
+        offset += n as u64;
+        data = &data[n..];
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn write_at_offset(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
     let mut f = file.try_clone()?;
     f.seek(SeekFrom::Start(offset))?;
@@ -1805,7 +1881,7 @@ mod tests {
         let snap = state.snapshot();
         assert_eq!(snap.unfinalized.len(), 3, "RAM holds only newest 3 blocks");
         assert_eq!(snap.spilled_count(), 4, "4 older blocks spilled to WAL");
-        assert!(dir.path().join(WAL_FILE_NAME).exists());
+        assert!(snap.spilled.as_ref().unwrap().wal_path.exists());
 
         // Pin an old snapshot BEFORE finality advances to verify zero TOCTOU when WAL unlinks.
         let pinned_before_finality = state.snapshot();
@@ -2098,6 +2174,6 @@ mod tests {
         state
             .backend()
             .put_immutable(ImmutableKind::Bytecode, bad_h, Bytes::from_static(b"wrong-bytes"));
-        assert_eq!(state.get_bytecode(&bad_h).unwrap(), None);
+        assert!(matches!(state.get_bytecode(&bad_h), Err(StoreError::Backend(_))));
     }
 }
