@@ -3218,10 +3218,15 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "alloy-trie",
+ "blake3",
  "ethlight-head",
  "ethlight-tile",
+ "parking_lot",
  "serde",
  "serde_json",
+ "tempfile",
+ "tiny_http",
+ "ureq",
  "zstd",
 ]
 
