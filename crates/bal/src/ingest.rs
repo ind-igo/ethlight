@@ -67,13 +67,14 @@ pub const DEFAULT_MAX_CHAIN_WALK: usize = 256;
 const TRANSIENT_DEGRADED_THRESHOLD: u32 = 3;
 
 /// Chunk size (in beacon slots) prefetched in parallel during two-phase catch-up.
-const FORWARD_CATCHUP_CHUNK_SLOTS: u64 = 64;
+const FORWARD_CATCHUP_CHUNK_SLOTS: u64 = 16;
 
-/// Concurrent worker threads used to prefetch beacon slots & envelopes during catch-up.
-const CATCHUP_FETCH_WORKERS: usize = 8;
+/// Concurrent worker threads used to prefetch beacon slots & envelopes during catch-up
+/// (kept modest so public Beacon REST APIs don't return HTTP 429 bursts).
+const CATCHUP_FETCH_WORKERS: usize = 2;
 
 /// Number of authenticated envelopes fetched & verified in parallel per replay window.
-const CATCHUP_REPLAY_BATCH: usize = 32;
+const CATCHUP_REPLAY_BATCH: usize = 16;
 
 /// Compressed size trigger to split a `D0` contract even if `approx_leaves` is
 /// below `TARGET_STORAGE_LEAVES_PER_BUCKET`.
@@ -287,7 +288,7 @@ impl HttpBeaconSource {
     pub fn new(base_url: impl Into<String>, timeout: Duration) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(true)
+            .http_status_as_error(false)
             .timeout_global(Some(timeout))
             .build()
             .into();
@@ -320,37 +321,56 @@ impl HttpBeaconSource {
     }
 
     fn get_bytes(&self, path: &str) -> Result<Bytes, IngestError> {
-        let url = format!("{}{path}", self.base_url);
-        let mut res = self
-            .agent
-            .get(&url)
-            .header("Accept", "application/json")
-            .call()
-            .map_err(|e| self.redact_error("GET", path, e))?;
-        let vec = res
-            .body_mut()
-            .with_config()
-            .limit(MAX_BEACON_BODY_BYTES)
-            .read_to_vec()
-            .map_err(|e| self.redact_error("read", path, e))?;
-        Ok(Bytes::from(vec))
+        self.get_optional_bytes(path)?
+            .ok_or_else(|| self.redact_error("GET", path, "http status: 404"))
     }
 
     fn get_optional_bytes(&self, path: &str) -> Result<Option<Bytes>, IngestError> {
+        const MAX_ATTEMPTS: u32 = 6;
         let url = format!("{}{path}", self.base_url);
-        match self.agent.get(&url).header("Accept", "application/json").call() {
-            Ok(mut res) => {
-                let vec = res
-                    .body_mut()
-                    .with_config()
-                    .limit(MAX_BEACON_BODY_BYTES)
-                    .read_to_vec()
-                    .map_err(|e| self.redact_error("read", path, e))?;
-                Ok(Some(Bytes::from(vec)))
+        for attempt in 0..MAX_ATTEMPTS {
+            match self.agent.get(&url).header("Accept", "application/json").call() {
+                Ok(mut res) => {
+                    let status = res.status().as_u16();
+                    if (200..300).contains(&status) {
+                        let vec = res
+                            .body_mut()
+                            .with_config()
+                            .limit(MAX_BEACON_BODY_BYTES)
+                            .read_to_vec()
+                            .map_err(|e| self.redact_error("read", path, e))?;
+                        return Ok(Some(Bytes::from(vec)));
+                    }
+                    if status == 404 {
+                        return Ok(None);
+                    }
+                    let retryable = status == 429 || (500..600).contains(&status);
+                    if retryable && attempt + 1 < MAX_ATTEMPTS {
+                        let retry_after_secs = res
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                            .map(|s| s.min(10));
+                        let backoff_ms = retry_after_secs
+                            .map(|s| s.saturating_mul(1000).max(250))
+                            .unwrap_or_else(|| 250u64.saturating_mul(1u64 << attempt).min(8_000));
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        continue;
+                    }
+                    return Err(self.redact_error("GET", path, format!("http status: {status}")));
+                }
+                Err(e) => {
+                    if attempt + 1 < MAX_ATTEMPTS {
+                        let backoff_ms = 250u64.saturating_mul(1u64 << attempt).min(8_000);
+                        std::thread::sleep(Duration::from_millis(backoff_ms));
+                        continue;
+                    }
+                    return Err(self.redact_error("GET", path, e));
+                }
             }
-            Err(ureq::Error::StatusCode(404)) => Ok(None),
-            Err(e) => Err(self.redact_error("GET", path, e)),
         }
+        Err(self.redact_error("GET", path, "exhausted beacon retries"))
     }
 }
 
