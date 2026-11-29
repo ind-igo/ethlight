@@ -26,19 +26,21 @@ use crate::codec::{PackPtr, PinStats, SubtreeKey};
 use crate::config::NvmeConfig;
 use crate::store::StoreError;
 use alloy_primitives::B256;
-use parking_lot::Mutex;
-use std::collections::HashMap;
+use parking_lot::{Mutex, RwLock};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::hash::Hash;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
 const PINNED_INDEX_MAGIC: [u8; 4] = *b"ELPI";
-const PINNED_INDEX_VERSION: u16 = 3;
-const PINNED_INDEX_HEADER_LEN: usize = 4 + 2 + 2 + 32 + 8 + 4; // 52 B
+const PINNED_INDEX_VERSION_V3: u16 = 3;
+const PINNED_INDEX_VERSION: u16 = 4;
+const PINNED_INDEX_V3_HEADER_LEN: usize = 4 + 2 + 2 + 32 + 8 + 4; // 52 B
+const PINNED_INDEX_HEADER_LEN: usize = 4 + 2 + 2 + 32 + 8 + 8 + 4; // 60 B (adds db_gen: u64)
 const PINNED_CONTRACT_HEADER_LEN: usize = 32 + 4; // 36 B
 const PINNED_ENTRY_LEN: usize = 4 + 4 + 4 + 8 + 4; // 24 B
 const RECORD_CHECKSUM_LEN: usize = 32;
@@ -121,7 +123,19 @@ fn read_exact_at_pos(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()>
     handle.read_exact(buf)
 }
 
-/// Atomically write `bytes` to `path` via `<path>.tmp` + `sync_all` + `rename`.
+/// Fsync the parent directory of `path` so file creation/rename metadata is durable on crash.
+fn sync_parent_dir(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let dir = File::open(parent)?;
+            dir.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+/// Atomically write `bytes` to `path` via `<path>.tmp` + `sync_all` + `rename` + parent dir fsync.
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), NvmeError> {
     let tmp = tmp_path_for(path);
     let mut file = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
@@ -129,6 +143,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), NvmeError> {
     file.sync_all()?;
     drop(file);
     fs::rename(&tmp, path)?;
+    sync_parent_dir(path)?;
     Ok(())
 }
 
@@ -636,6 +651,58 @@ struct PinnedLoc {
 struct PinnedContract {
     entries: HashMap<PackPtr, PinnedLoc>,
     bytes: u64,
+    /// Lock-free hit counter credited into `PinStats::ewma_misses` during `plan_rebalance`.
+    pending_hits: AtomicU64,
+}
+
+fn db_path_for_gen(dir: &Path, db_gen: u64) -> PathBuf {
+    if db_gen == 0 {
+        dir.join("pinned.db")
+    } else {
+        dir.join(format!("pinned.{db_gen}.db"))
+    }
+}
+
+fn is_pinned_db_filename(name: &str) -> bool {
+    name == "pinned.db"
+        || name == "pinned.db.tmp"
+        || (name.starts_with("pinned.") && (name.ends_with(".db") || name.ends_with(".db.tmp")))
+}
+
+/// Remove any stale `pinned*.db` / `*.tmp` files in `dir` other than `active_db_gen`.
+fn cleanup_stale_pinned_dbs(dir: &Path, active_db_gen: u64) {
+    let active_name = db_path_for_gen(dir, active_db_gen)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned);
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if is_pinned_db_filename(name_str) && active_name.as_deref() != Some(name_str) {
+            let _ = fs::remove_file(entry.path());
+        } else if name_str == "pinned.idx.tmp" {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Remove `pinned.idx` and all `pinned*.db` files in `dir` (used on wipe/re-bootstrap).
+fn cleanup_all_pinned_files(dir: &Path) {
+    let _ = fs::remove_file(dir.join("pinned.idx"));
+    let _ = fs::remove_file(dir.join("pinned.idx.tmp"));
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else { continue };
+        if is_pinned_db_filename(name_str) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn pinned_record_checksum(owner: B256, ptr: PackPtr, blob: &[u8]) -> [u8; RECORD_CHECKSUM_LEN] {
@@ -650,9 +717,12 @@ fn pinned_record_checksum(owner: B256, ptr: PackPtr, blob: &[u8]) -> [u8; RECORD
 
 /// Persistent local store of zstd-compressed bottom storage subtrees for
 /// Pareto-pinned contracts, keyed by immutable [`PackPtr`] and backed by
-/// `pinned.db` + an atomic `pinned.idx` v3 index stamped with `deployment_id`.
+/// generation-versioned `pinned.<gen>.db` (legacy `pinned.db` for gen 0) +
+/// an atomic `pinned.idx` v4 index stamped with `deployment_id` and `db_gen`.
 pub struct PinnedStore {
     deployment_id: B256,
+    dir: PathBuf,
+    db_gen: u64,
     db_path: PathBuf,
     idx_path: PathBuf,
     db_file: File,
@@ -663,21 +733,25 @@ pub struct PinnedStore {
 }
 
 impl PinnedStore {
-    /// Open or initialize `pinned.db` + `pinned.idx` v3 inside `dir` for `deployment_id`.
+    /// Open or initialize `pinned.db` / `pinned.<gen>.db` + `pinned.idx` inside `dir` for `deployment_id`.
     pub fn open(dir: impl AsRef<Path>, deployment_id: B256) -> Result<Self, NvmeError> {
-        let dir = dir.as_ref();
-        fs::create_dir_all(dir)?;
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
 
-        let db_path = dir.join("pinned.db");
         let idx_path = dir.join("pinned.idx");
 
-        let db_file = OpenOptions::new().create(true).read(true).write(true).open(&db_path)?;
-
         if !idx_path.exists() {
+            let db_gen = 0u64;
+            let db_path = db_path_for_gen(&dir, db_gen);
+            let db_file =
+                OpenOptions::new().create(true).read(true).write(true).open(&db_path)?;
             db_file.set_len(0)?;
             db_file.sync_all()?;
+            cleanup_stale_pinned_dbs(&dir, db_gen);
             return Ok(Self {
                 deployment_id,
+                dir,
+                db_gen,
                 db_path,
                 idx_path,
                 db_file,
@@ -688,9 +762,34 @@ impl PinnedStore {
             });
         }
 
+        // Parse & verify `pinned.idx` FIRST to determine which generation `pinned.<gen>.db` is authoritative.
+        let (db_gen, db_file_len, contracts, used_bytes) =
+            load_pinned_index(&idx_path, deployment_id)?;
+        let db_path = db_path_for_gen(&dir, db_gen);
+        let db_file = match OpenOptions::new().read(true).write(true).open(&db_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if db_file_len == 0 && contracts.is_empty() {
+                    let f = OpenOptions::new().create(true).read(true).write(true).open(&db_path)?;
+                    f.sync_all()?;
+                    f
+                } else {
+                    return Err(NvmeError::Corrupt(format!(
+                        "pinned.idx references missing db file {}",
+                        db_path.display()
+                    )));
+                }
+            }
+            Err(e) => return Err(NvmeError::Io(e)),
+        };
+
         let actual_db_len = db_file.metadata()?.len();
-        let (db_file_len, contracts, used_bytes) =
-            load_pinned_index(&idx_path, deployment_id, actual_db_len)?;
+        if db_file_len > actual_db_len {
+            return Err(NvmeError::Corrupt(format!(
+                "pinned.idx expects {} len {db_file_len}, actual {actual_db_len}",
+                db_path.display()
+            )));
+        }
 
         // Discard any uncommitted trailing bytes from an interrupted append.
         if actual_db_len > db_file_len {
@@ -698,8 +797,13 @@ impl PinnedStore {
             db_file.sync_all()?;
         }
 
+        // Reclaim any orphaned generation db files left behind by a crash during compaction.
+        cleanup_stale_pinned_dbs(&dir, db_gen);
+
         Ok(Self {
             deployment_id,
+            dir,
+            db_gen,
             db_path,
             idx_path,
             db_file,
@@ -708,6 +812,16 @@ impl PinnedStore {
             used_bytes,
             dirty: false,
         })
+    }
+
+    /// Active data-file generation (`0` = legacy `pinned.db`, `>= 1` = `pinned.<gen>.db`).
+    pub fn db_gen(&self) -> u64 {
+        self.db_gen
+    }
+
+    /// Active data-file path on disk.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     /// Deployment stamp bound to this `PinnedStore`.
@@ -812,7 +926,66 @@ impl PinnedStore {
         Ok(old.bytes)
     }
 
-    /// Fetch a pinned subtree blob by `(owner, ptr)`, verifying its keyed BLAKE3 checksum.
+    /// Whether `owner` has `ptr` stored.
+    pub fn contains_ptr(&self, owner: B256, ptr: PackPtr) -> bool {
+        self.contracts.get(&owner).is_some_and(|c| c.entries.contains_key(&ptr))
+    }
+
+    /// Compute the exact `(new_total_used_bytes, new_contract_bytes)` that would result
+    /// from applying `remove` + `add` to pinned `owner`, or `None` if `owner` is not pinned.
+    pub fn projected_update_bytes(
+        &self,
+        owner: B256,
+        remove: &[PackPtr],
+        add: &[(PackPtr, &[u8])],
+    ) -> Option<(u64, u64)> {
+        let contract = self.contracts.get(&owner)?;
+        let mut removed: HashSet<PackPtr> = HashSet::with_capacity(remove.len());
+        let mut delta_sub: u64 = 0;
+        for &p in remove {
+            if removed.insert(p) {
+                if let Some(loc) = contract.entries.get(&p) {
+                    delta_sub = delta_sub.saturating_add(loc.len as u64);
+                }
+            }
+        }
+        let mut added: HashMap<PackPtr, u64> = HashMap::with_capacity(add.len());
+        for &(p, blob) in add {
+            if !p.is_empty() {
+                added.insert(p, blob.len() as u64);
+            }
+        }
+        let mut delta_add: u64 = 0;
+        for (&p, &new_len) in &added {
+            if !removed.contains(&p) {
+                if let Some(loc) = contract.entries.get(&p) {
+                    delta_sub = delta_sub.saturating_add(loc.len as u64);
+                }
+            }
+            delta_add = delta_add.saturating_add(new_len);
+        }
+        let new_contract_bytes = contract
+            .bytes
+            .saturating_sub(delta_sub)
+            .saturating_add(delta_add);
+        let new_total_bytes = self
+            .used_bytes
+            .saturating_sub(delta_sub)
+            .saturating_add(delta_add);
+        Some((new_total_bytes, new_contract_bytes))
+    }
+
+    /// Drain lock-free per-owner hit counters accumulated since the last rebalance,
+    /// returning `(owner, hits, exact_contract_bytes)` for every pinned contract.
+    fn drain_pending_hits(&self) -> Vec<(B256, u64, u64)> {
+        self.contracts
+            .iter()
+            .map(|(&owner, c)| (owner, c.pending_hits.swap(0, Ordering::Relaxed), c.bytes))
+            .collect()
+    }
+
+    /// Fetch a pinned subtree blob by `(owner, ptr)`, verifying its keyed BLAKE3 checksum
+    /// and recording a lock-free hit toward `owner`'s EWMA activity counter.
     pub fn get(&self, owner: B256, ptr: PackPtr) -> Result<Option<Vec<u8>>, NvmeError> {
         if ptr.is_empty() {
             return Ok(None);
@@ -837,6 +1010,7 @@ impl PinnedStore {
             )));
         }
 
+        contract.pending_hits.fetch_add(1, Ordering::Relaxed);
         Ok(Some(payload.to_vec()))
     }
 
@@ -1039,21 +1213,33 @@ impl PinnedStore {
         Ok(dropped)
     }
 
-    /// Persist `pinned.db` and atomically write `pinned.idx` v3.
+    /// Persist active `pinned.<gen>.db` and atomically write `pinned.idx` v4.
     pub fn flush(&mut self) -> Result<(), NvmeError> {
         self.db_file.sync_all()?;
-        let encoded = encode_pinned_index(self.deployment_id, self.write_pos, &self.contracts);
+        let encoded =
+            encode_pinned_index(self.deployment_id, self.db_gen, self.write_pos, &self.contracts);
         atomic_write(&self.idx_path, &encoded)?;
         self.dirty = false;
         Ok(())
     }
 
-    /// Rewrite `pinned.db` keeping only live entries and atomically swap both
-    /// `pinned.db` and `pinned.idx`.
+    /// Rewrite live entries into a new generation file `pinned.<gen+1>.db`,
+    /// `sync_all()` + parent-dir fsync, atomically publish `pinned.idx` v4 pointing
+    /// to `<gen+1>`, and only then unlink the old `pinned.<gen>.db`.
+    ///
+    /// A crash at any point leaves `pinned.idx` paired exclusively with its exact
+    /// matching generation DB file.
     pub fn compact(&mut self) -> Result<(), NvmeError> {
-        let tmp_db = tmp_path_for(&self.db_path);
-        let mut new_file =
-            OpenOptions::new().create(true).read(true).write(true).truncate(true).open(&tmp_db)?;
+        let next_gen = self.db_gen.checked_add(1).ok_or_else(|| {
+            NvmeError::InvalidConfig("pinned.db generation counter overflow".into())
+        })?;
+        let new_db_path = db_path_for_gen(&self.dir, next_gen);
+        let new_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&new_db_path)?;
         let mut new_pos: u64 = 0;
         let mut new_contracts: HashMap<B256, PinnedContract> =
             HashMap::with_capacity(self.contracts.len());
@@ -1061,39 +1247,54 @@ impl PinnedStore {
         let mut owners: Vec<B256> = self.contracts.keys().copied().collect();
         owners.sort();
 
-        for owner in owners {
-            let old_contract = &self.contracts[&owner];
-            let mut new_c = PinnedContract {
-                entries: HashMap::with_capacity(old_contract.entries.len()),
-                bytes: 0,
-            };
-            let mut ptrs: Vec<PackPtr> = old_contract.entries.keys().copied().collect();
-            ptrs.sort_by_key(|p| (p.pack_id, p.offset, p.len));
+        {
+            let mut bw = BufWriter::with_capacity(256 * 1024, &new_file);
+            for owner in owners {
+                let old_contract = &self.contracts[&owner];
+                let mut new_c = PinnedContract {
+                    entries: HashMap::with_capacity(old_contract.entries.len()),
+                    bytes: 0,
+                    pending_hits: AtomicU64::new(
+                        old_contract.pending_hits.load(Ordering::Relaxed),
+                    ),
+                };
+                let mut ptrs: Vec<PackPtr> = old_contract.entries.keys().copied().collect();
+                ptrs.sort_by_key(|p| (p.pack_id, p.offset, p.len));
 
-            for ptr in ptrs {
-                let loc = old_contract.entries[&ptr];
-                let total = RECORD_CHECKSUM_LEN + (loc.len as usize);
-                let mut buf = vec![0u8; total];
-                read_exact_at_pos(&self.db_file, loc.offset, &mut buf)?;
-                new_file.write_all(&buf)?;
-                new_c.entries.insert(ptr, PinnedLoc { offset: new_pos, len: loc.len });
-                new_c.bytes += loc.len as u64;
-                new_pos += total as u64;
+                for ptr in ptrs {
+                    let loc = old_contract.entries[&ptr];
+                    let total = RECORD_CHECKSUM_LEN + (loc.len as usize);
+                    let mut buf = vec![0u8; total];
+                    read_exact_at_pos(&self.db_file, loc.offset, &mut buf)?;
+                    bw.write_all(&buf)?;
+                    new_c.entries.insert(ptr, PinnedLoc { offset: new_pos, len: loc.len });
+                    new_c.bytes += loc.len as u64;
+                    new_pos += total as u64;
+                }
+                new_contracts.insert(owner, new_c);
             }
-            new_contracts.insert(owner, new_c);
+            bw.flush()?;
         }
 
+        // 1. Ensure `pinned.<gen+1>.db` data and directory entry are durable BEFORE flipping `pinned.idx`.
         new_file.sync_all()?;
-        drop(new_file);
-        fs::rename(&tmp_db, &self.db_path)?;
+        sync_parent_dir(&new_db_path)?;
 
-        self.db_file = OpenOptions::new().read(true).write(true).open(&self.db_path)?;
+        // 2. Atomically publish `pinned.idx` v4 referencing `next_gen`.
+        let encoded = encode_pinned_index(self.deployment_id, next_gen, new_pos, &new_contracts);
+        atomic_write(&self.idx_path, &encoded)?;
+
+        // 3. Swap active handles and unlink the superseded generation file.
+        let old_db_path = std::mem::replace(&mut self.db_path, new_db_path);
+        self.db_gen = next_gen;
+        self.db_file = new_file;
         self.write_pos = new_pos;
         self.contracts = new_contracts;
-
-        let encoded = encode_pinned_index(self.deployment_id, self.write_pos, &self.contracts);
-        atomic_write(&self.idx_path, &encoded)?;
         self.dirty = false;
+
+        if old_db_path != self.db_path {
+            let _ = fs::remove_file(&old_db_path);
+        }
         Ok(())
     }
 
@@ -1141,6 +1342,7 @@ impl Drop for PinnedStore {
 
 fn encode_pinned_index(
     deployment_id: B256,
+    db_gen: u64,
     db_file_len: u64,
     contracts: &HashMap<B256, PinnedContract>,
 ) -> Vec<u8> {
@@ -1158,6 +1360,7 @@ fn encode_pinned_index(
     out.extend_from_slice(&PINNED_INDEX_VERSION.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(deployment_id.as_slice());
+    out.extend_from_slice(&db_gen.to_le_bytes());
     out.extend_from_slice(&db_file_len.to_le_bytes());
     out.extend_from_slice(&(owners.len() as u32).to_le_bytes());
 
@@ -1185,10 +1388,9 @@ fn encode_pinned_index(
 fn load_pinned_index(
     idx_path: &Path,
     expected_deployment_id: B256,
-    actual_db_len: u64,
-) -> Result<(u64, HashMap<B256, PinnedContract>, u64), NvmeError> {
+) -> Result<(u64, u64, HashMap<B256, PinnedContract>, u64), NvmeError> {
     let raw = fs::read(idx_path)?;
-    if raw.len() < PINNED_INDEX_HEADER_LEN + RECORD_CHECKSUM_LEN {
+    if raw.len() < PINNED_INDEX_V3_HEADER_LEN + RECORD_CHECKSUM_LEN {
         return Err(NvmeError::Corrupt(format!("pinned.idx truncated ({} bytes)", raw.len())));
     }
 
@@ -1206,8 +1408,14 @@ fn load_pinned_index(
     pos += 4;
 
     let version = u16::from_le_bytes([body[pos], body[pos + 1]]);
-    if version != PINNED_INDEX_VERSION {
+    if version != PINNED_INDEX_VERSION && version != PINNED_INDEX_VERSION_V3 {
         return Err(NvmeError::Corrupt(format!("pinned.idx unsupported version {version}")));
+    }
+    if version == PINNED_INDEX_VERSION && body.len() < PINNED_INDEX_HEADER_LEN {
+        return Err(NvmeError::Corrupt(format!(
+            "pinned.idx v{version} truncated header ({} bytes)",
+            body.len()
+        )));
     }
     pos += 4; // version (2) + reserved (2)
 
@@ -1220,13 +1428,17 @@ fn load_pinned_index(
         });
     }
 
+    let db_gen = if version == PINNED_INDEX_VERSION {
+        let g = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        g
+    } else {
+        // Legacy v3 index always references `pinned.db` (generation 0).
+        0
+    };
+
     let db_file_len = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
     pos += 8;
-    if db_file_len > actual_db_len {
-        return Err(NvmeError::Corrupt(format!(
-            "pinned.idx expects pinned.db len {db_file_len}, actual {actual_db_len}"
-        )));
-    }
 
     let contract_count = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
@@ -1260,6 +1472,7 @@ fn load_pinned_index(
         let mut c = PinnedContract {
             entries: HashMap::with_capacity(entry_count),
             bytes: 0,
+            pending_hits: AtomicU64::new(0),
         };
         for _ in 0..entry_count {
             let pack_id = u32::from_le_bytes(body[pos..pos + 4].try_into().unwrap());
@@ -1299,7 +1512,7 @@ fn load_pinned_index(
         return Err(NvmeError::Corrupt("pinned.idx trailing garbage".into()));
     }
 
-    Ok((db_file_len, contracts, used_bytes))
+    Ok((db_gen, db_file_len, contracts, used_bytes))
 }
 
 // ============================================================================
@@ -1320,9 +1533,13 @@ pub struct PinPlanner;
 impl PinPlanner {
     /// Decay `stats.ewma_misses` forward from `stats.ewma_last_block` to `block`
     /// using `decay = 0.5_f64.powf(delta_blocks / half_life)`.
+    ///
+    /// When `stats.ewma_last_block == 0` (e.g. a pin seeded on startup before
+    /// the first live block is observed), anchors `ewma_last_block = block`
+    /// without decaying the seeded value across `block - 0`.
     pub fn decay_ewma(stats: &mut PinStats, block: u64, half_life_blocks: u64) {
         if block > stats.ewma_last_block {
-            if stats.ewma_misses > 0.0 {
+            if stats.ewma_last_block > 0 && stats.ewma_misses > 0.0 {
                 if half_life_blocks == 0 {
                     stats.ewma_misses = 0.0;
                 } else {
@@ -1432,6 +1649,8 @@ impl PinPlanner {
             1.0
         };
 
+        let mut promoted_bytes: u64 = 0;
+
         for (cand_owner, cand_stats) in candidates {
             if plan.promote.len() >= cfg.pin_max_concurrent_jobs {
                 break;
@@ -1443,6 +1662,7 @@ impl PinPlanner {
             if sim_used.saturating_add(cand_size) <= budget_bytes {
                 plan.promote.push(cand_owner);
                 sim_used = sim_used.saturating_add(cand_size);
+                promoted_bytes = promoted_bytes.saturating_add(cand_size);
                 continue;
             }
 
@@ -1460,9 +1680,9 @@ impl PinPlanner {
                 evict_count += 1;
                 freed = freed.saturating_add(victim_stats.approx_zstd_bytes);
                 let remaining = if evict_count == pinned.len() {
-                    0
+                    promoted_bytes
                 } else {
-                    sim_used.saturating_sub(freed)
+                    sim_used.saturating_sub(freed).max(promoted_bytes)
                 };
                 if remaining.saturating_add(cand_size) <= budget_bytes {
                     feasible = true;
@@ -1475,8 +1695,13 @@ impl PinPlanner {
                 for (owner, _) in evicted {
                     plan.demote.push(owner);
                 }
-                let remaining = if pinned.is_empty() { 0 } else { sim_used.saturating_sub(freed) };
+                let remaining = if pinned.is_empty() {
+                    promoted_bytes
+                } else {
+                    sim_used.saturating_sub(freed).max(promoted_bytes)
+                };
                 sim_used = remaining.saturating_add(cand_size);
+                promoted_bytes = promoted_bytes.saturating_add(cand_size);
                 plan.promote.push(cand_owner);
             }
         }
@@ -1515,7 +1740,7 @@ pub struct NvmeStats {
 pub struct NvmeTier {
     config: NvmeConfig,
     deployment_id: B256,
-    pinned: Mutex<PinnedStore>,
+    pinned: RwLock<PinnedStore>,
     acct_lru: Mutex<DiskLru<PackPtr>>,
     cold_stor_lru: Mutex<DiskLru<PackPtr>>,
     pin_stats: Mutex<HashMap<B256, PinStats>>,
@@ -1530,9 +1755,10 @@ impl NvmeTier {
     /// and S3 bucket `deployment_id`.
     ///
     /// On `pinned.idx` corruption or `deployment_id` mismatch (e.g. bucket wiped
-    /// and re-bootstrapped), `pinned.idx` and `pinned.db` are wiped and rebuilt
-    /// cleanly empty. Local `PinStats` live in RAM only, seeded from surviving
-    /// contracts in `pinned.idx`.
+    /// and re-bootstrapped), `pinned.idx` and all `pinned*.db` files are wiped
+    /// and rebuilt cleanly empty. Local `PinStats` live in RAM only, seeded from
+    /// surviving contracts in `pinned.idx` with a floor of `pin_promote_min_misses.max(1.0)`
+    /// so restarted pins do not immediately decay to score 0 and thrash.
     pub fn open(
         dir: impl AsRef<Path>,
         config: NvmeConfig,
@@ -1545,19 +1771,25 @@ impl NvmeTier {
             Ok(p) => p,
             Err(NvmeError::Corrupt(_) | NvmeError::DeploymentMismatch { .. }) => {
                 // Wipe corrupt or cross-deployment local pinned cache and rebuild cleanly.
-                let _ = fs::remove_file(dir.join("pinned.idx"));
-                let _ = fs::remove_file(dir.join("pinned.db"));
+                cleanup_all_pinned_files(dir);
                 PinnedStore::open(dir, deployment_id)?
             }
             Err(e) => return Err(e),
         };
 
-        // Seed RAM-only PinStats from surviving pinned contracts.
+        // Seed RAM-only PinStats from surviving pinned contracts with an EWMA floor
+        // so restarted pins retain meaningful score until live hits accumulate.
+        let seed_ewma = if config.pin_promote_min_misses.is_finite() {
+            config.pin_promote_min_misses.max(1.0)
+        } else {
+            1.0
+        };
         let mut pin_stats = HashMap::new();
         for owner in pinned.pinned_owners() {
             let bytes = pinned.contract_bytes(owner);
             let mut st = PinStats::new(bytes);
             st.pinned = true;
+            st.ewma_misses = seed_ewma;
             pin_stats.insert(owner, st);
         }
 
@@ -1577,7 +1809,7 @@ impl NvmeTier {
         Ok(Self {
             config,
             deployment_id,
-            pinned: Mutex::new(pinned),
+            pinned: RwLock::new(pinned),
             acct_lru: Mutex::new(acct_lru),
             cold_stor_lru: Mutex::new(cold_stor_lru),
             pin_stats: Mutex::new(pin_stats),
@@ -1599,7 +1831,8 @@ impl NvmeTier {
     /// Look up a zstd-compressed bottom subtree by its immutable [`PackPtr`].
     ///
     /// - `SubtreeKey::Account` consults `acct_lru`.
-    /// - `SubtreeKey::Storage { owner, .. }` consults `PinnedStore` first, then `cold_stor_lru`.
+    /// - `SubtreeKey::Storage { owner, .. }` consults `PinnedStore` under a shared
+    ///   read lock first, then `cold_stor_lru`.
     pub fn get_by_ptr(
         &self,
         key: &SubtreeKey,
@@ -1620,7 +1853,7 @@ impl NvmeTier {
                 Ok(hit)
             }
             SubtreeKey::Storage { owner, .. } => {
-                if let Some(blob) = self.pinned.lock().get(owner, ptr)? {
+                if let Some(blob) = self.pinned.read().get(owner, ptr)? {
                     self.pinned_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(Some(blob));
                 }
@@ -1639,7 +1872,7 @@ impl NvmeTier {
     ///
     /// - `SubtreeKey::Account` writes to `acct_lru`.
     /// - `SubtreeKey::Storage { owner, .. }` writes to `PinnedStore` if `owner` is
-    ///   pinned, else `cold_stor_lru`.
+    ///   pinned and within `pin_budget_gib`, else `cold_stor_lru`.
     pub fn put_by_ptr(
         &self,
         key: &SubtreeKey,
@@ -1654,22 +1887,64 @@ impl NvmeTier {
                 self.acct_lru.lock().put(ptr, blob)?;
             }
             SubtreeKey::Storage { owner, .. } => {
+                // Fast path: check under shared read lock so unpinned storage fills
+                // never contend with concurrent pinned reads.
+                if !self.pinned.read().is_pinned(owner) {
+                    self.cold_stor_lru.lock().put(ptr, blob)?;
+                    return Ok(());
+                }
+                let budget = gib_to_bytes(self.config.pin_budget_gib);
                 let updated_pin = {
-                    let mut pinned = self.pinned.lock();
-                    let updated = pinned.put_if_pinned(owner, ptr, blob)?;
-                    if updated {
-                        let new_bytes = pinned.contract_bytes(owner);
-                        if let Some(st) = self.pin_stats.lock().get_mut(&owner) {
-                            st.approx_zstd_bytes = new_bytes;
+                    let mut pinned = self.pinned.write();
+                    if !pinned.is_pinned(owner) {
+                        false
+                    } else if pinned.contains_ptr(owner, ptr) {
+                        true
+                    } else if budget == 0
+                        || pinned.used_bytes().saturating_add(blob.len() as u64) > budget
+                    {
+                        false
+                    } else {
+                        let updated = pinned.put_if_pinned(owner, ptr, blob)?;
+                        if updated {
+                            let new_bytes = pinned.contract_bytes(owner);
+                            if let Some(st) = self.pin_stats.lock().get_mut(&owner) {
+                                st.approx_zstd_bytes = new_bytes;
+                            }
                         }
+                        updated
                     }
-                    updated
                 };
                 if updated_pin {
                     self.cold_stor_lru.lock().remove(&ptr);
                 } else {
                     self.cold_stor_lru.lock().put(ptr, blob)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Insert a zstd-compressed bottom subtree strictly into the ephemeral LRU
+    /// (`acct_lru` or `cold_stor_lru`), bypassing `PinnedStore`.
+    ///
+    /// Used when an in-flight older `ReadView` misses on a superseded `PackPtr`
+    /// so dead pointers can never be re-inserted into `PinnedStore`.
+    pub fn put_cold_by_ptr(
+        &self,
+        key: &SubtreeKey,
+        ptr: PackPtr,
+        blob: &[u8],
+    ) -> Result<(), NvmeError> {
+        if ptr.is_empty() {
+            return Ok(());
+        }
+        match *key {
+            SubtreeKey::Account(_) => {
+                self.acct_lru.lock().put(ptr, blob)?;
+            }
+            SubtreeKey::Storage { .. } => {
+                self.cold_stor_lru.lock().put(ptr, blob)?;
             }
         }
         Ok(())
@@ -1685,7 +1960,9 @@ impl NvmeTier {
                 self.acct_lru.lock().remove(&ptr);
             }
             SubtreeKey::Storage { owner, .. } => {
-                self.pinned.lock().remove_ptr(owner, ptr);
+                if self.pinned.read().is_pinned(owner) {
+                    self.pinned.write().remove_ptr(owner, ptr);
+                }
                 self.cold_stor_lru.lock().remove(&ptr);
             }
         }
@@ -1695,7 +1972,8 @@ impl NvmeTier {
     /// enforcing `config.pin_budget_gib`.
     ///
     /// Returns `Ok(0)` without pinning if `pin_budget_gib == 0` or the contract
-    /// would exceed the configured budget.
+    /// would exceed the configured budget (updating `pin_stats[owner].approx_zstd_bytes`
+    /// with the exact byte footprint so `PinPlanner` does not loop on stale estimates).
     pub fn pin_contract_ptrs<I, B>(&self, owner: B256, entries: I) -> Result<u64, NvmeError>
     where
         I: IntoIterator<Item = (PackPtr, B)>,
@@ -1717,9 +1995,14 @@ impl NvmeTier {
         let ptrs: Vec<PackPtr> = dedup.keys().copied().collect();
 
         let stored = {
-            let mut pinned = self.pinned.lock();
+            let mut pinned = self.pinned.write();
             let cur_other_bytes = pinned.used_bytes().saturating_sub(pinned.contract_bytes(owner));
             if cur_other_bytes.saturating_add(incoming_bytes) > budget {
+                if incoming_bytes > 0 {
+                    if let Some(st) = self.pin_stats.lock().get_mut(&owner) {
+                        st.approx_zstd_bytes = incoming_bytes;
+                    }
+                }
                 return Ok(0);
             }
             let stored = pinned.pin_contract_ptrs(owner, dedup)?;
@@ -1744,9 +2027,11 @@ impl NvmeTier {
     }
 
     /// Atomically remove superseded [`PackPtr`]s and append new [`PackPtr`]s
-    /// for a pinned contract.
+    /// for a pinned contract while enforcing `config.pin_budget_gib`.
     ///
-    /// Returns `Ok(false)` if `owner` is not pinned. If any write fails, `owner`
+    /// Returns `Ok(false)` if `owner` is not pinned or if the update would cause
+    /// `PinnedStore` to exceed `pin_budget_gib` (in which case `owner` is cleanly
+    /// unpinned and its `approx_zstd_bytes` is updated). If any write fails, `owner`
     /// is unpinned cleanly before returning `Err`.
     pub fn update_pinned_contract_ptrs(
         &self,
@@ -1754,9 +2039,24 @@ impl NvmeTier {
         remove: &[PackPtr],
         add: &[(PackPtr, &[u8])],
     ) -> Result<bool, NvmeError> {
+        let budget = gib_to_bytes(self.config.pin_budget_gib);
         let updated = {
-            let mut pinned = self.pinned.lock();
-            if !pinned.is_pinned(owner) {
+            let mut pinned = self.pinned.write();
+            let Some((projected_total, projected_contract)) =
+                pinned.projected_update_bytes(owner, remove, add)
+            else {
+                return Ok(false);
+            };
+            if budget == 0 || projected_total > budget {
+                if pinned.unpin_contract(owner).is_err() {
+                    pinned.force_remove_in_memory(owner);
+                }
+                if let Some(st) = self.pin_stats.lock().get_mut(&owner) {
+                    st.pinned = false;
+                    if projected_contract > 0 {
+                        st.approx_zstd_bytes = projected_contract;
+                    }
+                }
                 return Ok(false);
             }
             match pinned.update_contract_ptrs(owner, remove, add) {
@@ -1793,7 +2093,7 @@ impl NvmeTier {
 
     /// Unpin a contract from `PinnedStore` and clear its `pinned` flag in RAM.
     pub fn unpin_contract(&self, owner: B256) -> Result<u64, NvmeError> {
-        let mut pinned = self.pinned.lock();
+        let mut pinned = self.pinned.write();
         let freed = pinned.unpin_contract(owner)?;
         if let Some(st) = self.pin_stats.lock().get_mut(&owner) {
             st.pinned = false;
@@ -1803,7 +2103,30 @@ impl NvmeTier {
 
     /// Whether `owner` is currently pinned in `PinnedStore`.
     pub fn is_pinned(&self, owner: B256) -> bool {
-        self.pinned.lock().is_pinned(owner)
+        self.pinned.read().is_pinned(owner)
+    }
+
+    /// Snapshot the current set of pinned contract owners under a single shared read lock.
+    pub fn pinned_owners_set(&self) -> HashSet<B256> {
+        self.pinned.read().contracts.keys().copied().collect()
+    }
+
+    /// Remaining pin byte budget available for pinning or replacing `owner`.
+    pub fn remaining_pin_budget_for(&self, owner: B256) -> u64 {
+        let budget = gib_to_bytes(self.config.pin_budget_gib);
+        let pinned = self.pinned.read();
+        let cur_other_bytes = pinned.used_bytes().saturating_sub(pinned.contract_bytes(owner));
+        budget.saturating_sub(cur_other_bytes)
+    }
+
+    /// Update `pin_stats[owner].approx_zstd_bytes` when exact byte footprint is observed.
+    pub fn update_approx_zstd_bytes(&self, owner: B256, actual_bytes: u64) {
+        if actual_bytes == 0 {
+            return;
+        }
+        if let Some(st) = self.pin_stats.lock().get_mut(&owner) {
+            st.approx_zstd_bytes = actual_bytes;
+        }
     }
 
     /// Record a storage subtree cache miss for `owner` at `block`, updating its
@@ -1827,13 +2150,36 @@ impl NvmeTier {
         self.pin_stats.lock().get(owner).copied()
     }
 
-    /// Compute a Pareto pin rebalance plan, optionally decaying all contracts'
-    /// EWMA counters to `current_block` and pruning unpinned entries with
-    /// `ewma_misses < 0.01`, ranking strictly by `PinStats::pin_score()`.
+    /// Compute a Pareto pin rebalance plan, draining lock-free `PinnedStore` hit
+    /// counters into `pin_stats`, syncing exact pinned byte sizes, decaying all
+    /// contracts' EWMA counters to `current_block`, and pruning unpinned entries
+    /// with `ewma_misses < 0.01`, ranking strictly by `PinStats::pin_score()`.
     pub fn plan_rebalance(&self, current_block: Option<u64>) -> RebalancePlan {
-        let pinned = self.pinned.lock();
+        let pinned = self.pinned.read();
         let used_pin_bytes = pinned.used_bytes();
+        let drained_hits = pinned.drain_pending_hits();
         let mut pin_stats = self.pin_stats.lock();
+
+        for (owner, hits, actual_bytes) in drained_hits {
+            let st = pin_stats.entry(owner).or_insert_with(|| PinStats::new(actual_bytes));
+            st.pinned = true;
+            if actual_bytes > 0 {
+                st.approx_zstd_bytes = actual_bytes;
+            }
+            if hits > 0 {
+                if let Some(block) = current_block {
+                    PinPlanner::record_misses(
+                        st,
+                        block,
+                        hits as f64,
+                        self.config.pin_ewma_half_life_blocks,
+                    );
+                } else {
+                    st.ewma_misses += hits as f64;
+                }
+            }
+        }
+
         if let Some(block) = current_block {
             PinPlanner::decay_all(&mut pin_stats, block, self.config.pin_ewma_half_life_blocks);
         } else {
@@ -1842,15 +2188,15 @@ impl NvmeTier {
         PinPlanner::plan_rebalance(&self.config, &pin_stats, used_pin_bytes)
     }
 
-    /// Flush `pinned.db` and `pinned.idx` durably to disk.
+    /// Flush active `pinned.<gen>.db` and `pinned.idx` durably to disk.
     pub fn flush_pinned(&self) -> Result<(), NvmeError> {
-        self.pinned.lock().flush()
+        self.pinned.write().flush()
     }
 
     /// Current NVMe tier usage and hit/miss counters.
     pub fn stats(&self) -> NvmeStats {
         let (pinned_contracts, pinned_bytes) = {
-            let p = self.pinned.lock();
+            let p = self.pinned.read();
             (p.pinned_count(), p.used_bytes())
         };
         let (acct_lru_entries, acct_lru_bytes) = {
@@ -2216,7 +2562,7 @@ mod tests {
             let st_c1 = nvme.pin_stats(&c1).unwrap();
             assert!(st_c1.pinned);
             assert_eq!(st_c1.approx_zstd_bytes, 9 + 17);
-            assert_eq!(st_c1.ewma_misses, 0.0);
+            assert_eq!(st_c1.ewma_misses, cfg.pin_promote_min_misses.max(1.0));
         }
 
         // Reopen with DIFFERENT deployment_id -> wipes pinned.idx + pinned.db cleanly empty!
@@ -2482,5 +2828,229 @@ mod tests {
         let plan_yes = PinPlanner::plan_rebalance(&cfg, &contracts, 16384);
         assert_eq!(plan_yes.promote, vec![big]);
         assert_eq!(plan_yes.demote, vec![a, b]);
+    }
+
+    #[test]
+    fn pinned_hits_credit_ewma_and_restarted_pins_do_not_thrash() {
+        let dir = tempdir().unwrap();
+        let cfg = NvmeConfig {
+            pin_budget_gib: bytes_to_gib(8192),
+            pin_promote_min_misses: 8.0,
+            pin_hysteresis: 1.5,
+            pin_ewma_half_life_blocks: 100,
+            pin_max_concurrent_jobs: 1,
+            ..NvmeConfig::default()
+        };
+        let d = dep(0x51);
+        let hot = owner(0x01);
+        let cold = owner(0x02);
+        let hot_ptr = ptr(1, 16, 8192);
+        let hot_key = SubtreeKey::Storage { owner: hot, depth: PackDepth::D0, prefix: 0 };
+
+        {
+            let nvme = NvmeTier::open(dir.path(), cfg.clone(), d).unwrap();
+            assert_eq!(nvme.pin_contract_ptrs(hot, vec![(hot_ptr, vec![0xaa; 8192])]).unwrap(), 8192);
+
+            // Simulate 5 half-lives passing while `hot` serves 40 pinned hits.
+            for _ in 0..40 {
+                assert_eq!(nvme.get_by_ptr(&hot_key, hot_ptr).unwrap(), Some(vec![0xaa; 8192]));
+            }
+            // A cold contract records 10 misses (above pin_promote_min_misses = 8).
+            for _ in 0..10 {
+                nvme.record_storage_miss(cold, 8192, 600);
+            }
+
+            let plan = nvme.plan_rebalance(Some(600));
+            assert!(
+                plan.demote.is_empty() && plan.promote.is_empty(),
+                "hot pinned contract with 40 hits must not be evicted by 10-miss cold contract: {plan:?}"
+            );
+            let hot_st = nvme.pin_stats(&hot).unwrap();
+            assert!(hot_st.ewma_misses >= 40.0, "expected pinned hits credited, got {}", hot_st.ewma_misses);
+            nvme.flush_pinned().unwrap();
+        }
+
+        // Restart at a high live block height (e.g. mainnet 22_000_000): seeded pin must NOT
+        // immediately decay to 0 and get evicted by an 8-miss cold contract.
+        {
+            let nvme = NvmeTier::open(dir.path(), cfg, d).unwrap();
+            assert!(nvme.is_pinned(hot));
+            for _ in 0..8 {
+                nvme.record_storage_miss(cold, 8192, 22_000_000);
+            }
+            let plan = nvme.plan_rebalance(Some(22_000_000));
+            assert!(
+                plan.demote.is_empty() && plan.promote.is_empty(),
+                "restarted pinned contract must retain seeded floor without thrashing: {plan:?}"
+            );
+            let hot_st = nvme.pin_stats(&hot).unwrap();
+            assert!((hot_st.ewma_misses - 8.0).abs() < 1e-9);
+            assert_eq!(hot_st.ewma_last_block, 22_000_000);
+        }
+    }
+
+    #[test]
+    fn plan_rebalance_multi_job_evict_all_respects_promoted_bytes() {
+        let cfg = NvmeConfig {
+            pin_budget_gib: bytes_to_gib(16 * 1024),
+            pin_promote_min_misses: 8.0,
+            pin_hysteresis: 1.5,
+            pin_max_concurrent_jobs: 2,
+            ..NvmeConfig::default()
+        };
+
+        let p1 = owner(0x01);
+        let p2 = owner(0x02);
+        let c1 = owner(0x11);
+        let c2 = owner(0x12);
+
+        let mut contracts = HashMap::new();
+        let mut sp1 = PinStats::new(4096);
+        sp1.pinned = true;
+        sp1.ewma_misses = 8.0;
+        contracts.insert(p1, sp1);
+
+        let mut sp2 = PinStats::new(4096);
+        sp2.pinned = true;
+        sp2.ewma_misses = 8.0;
+        contracts.insert(p2, sp2);
+
+        // c1 (8 KiB) fits in free budget (8 KiB used + 8 KiB = 16 KiB).
+        let mut sc1 = PinStats::new(8192);
+        sc1.ewma_misses = 200.0;
+        contracts.insert(c1, sc1);
+
+        // c2 (10 KiB) CANNOT fit alongside c1 (8 KiB) even if both p1 and p2 are evicted (18 > 16).
+        let mut sc2 = PinStats::new(10 * 1024);
+        sc2.ewma_misses = 200.0;
+        contracts.insert(c2, sc2);
+
+        let plan_no_overcommit = PinPlanner::plan_rebalance(&cfg, &contracts, 8192);
+        assert_eq!(plan_no_overcommit.promote, vec![c1]);
+        assert!(plan_no_overcommit.demote.is_empty());
+
+        // When c2 is 8 KiB, evicting p1 + p2 leaves 8 KiB (promoted_bytes) + 8 KiB = 16 KiB -> fits!
+        contracts.get_mut(&c2).unwrap().approx_zstd_bytes = 8192;
+        let plan_fits = PinPlanner::plan_rebalance(&cfg, &contracts, 8192);
+        assert_eq!(plan_fits.promote, vec![c1, c2]);
+        assert_eq!(plan_fits.demote, vec![p1, p2]);
+    }
+
+    #[test]
+    fn pinned_store_atomic_compact_crash_safety_and_legacy_v3_open() {
+        let dir = tempdir().unwrap();
+        let d = dep(0x66);
+        let c1 = owner(0x41);
+        let c2 = owner(0x42);
+        let p1 = ptr(1, 0, 1024);
+        let p2 = ptr(2, 0, 1024);
+        let p3 = ptr(3, 0, 1024);
+
+        // 1. Initial write creates gen 0 (`pinned.db`), compaction advances to gen 1 (`pinned.1.db`).
+        {
+            let mut store = PinnedStore::open(dir.path(), d).unwrap();
+            assert_eq!(store.db_gen(), 0);
+            store.pin_contract_ptrs(c1, vec![(p1, vec![0x11; 1024])]).unwrap();
+            store.pin_contract_ptrs(c2, vec![(p2, vec![0x22; 1024])]).unwrap();
+            store.update_contract_ptrs(c1, &[p1], &[(p3, &vec![0x33; 1024])]).unwrap();
+            store.compact().unwrap();
+            assert_eq!(store.db_gen(), 1);
+            assert!(dir.path().join("pinned.1.db").exists());
+            assert!(!dir.path().join("pinned.db").exists());
+        }
+
+        // 2. Simulate crash mid-compaction: truncated orphan `pinned.2.db` left behind while
+        //    `pinned.idx` still points to gen 1 -> reopen MUST keep gen 1 intact and clean orphan.
+        fs::write(dir.path().join("pinned.2.db"), b"partial-crash-data").unwrap();
+        {
+            let mut store = PinnedStore::open(dir.path(), d).unwrap();
+            assert_eq!(store.db_gen(), 1);
+            assert!(!dir.path().join("pinned.2.db").exists());
+            assert_eq!(store.get(c1, p3).unwrap(), Some(vec![0x33; 1024]));
+            assert_eq!(store.get(c2, p2).unwrap(), Some(vec![0x22; 1024]));
+
+            // 3. Compact to gen 2, then simulate crash right before unlinking old `pinned.1.db`.
+            store.compact().unwrap();
+            assert_eq!(store.db_gen(), 2);
+            assert!(dir.path().join("pinned.2.db").exists());
+        }
+        fs::write(dir.path().join("pinned.1.db"), b"old-gen-leftover").unwrap();
+        {
+            let store = PinnedStore::open(dir.path(), d).unwrap();
+            assert_eq!(store.db_gen(), 2);
+            assert!(!dir.path().join("pinned.1.db").exists());
+            assert_eq!(store.get(c1, p3).unwrap(), Some(vec![0x33; 1024]));
+            assert_eq!(store.get(c2, p2).unwrap(), Some(vec![0x22; 1024]));
+        }
+
+        // 4. Backward compatibility: open a legacy v3 `pinned.idx` + `pinned.db`.
+        let legacy_dir = tempdir().unwrap();
+        let payload = b"legacy-v3-blob";
+        let hash = pinned_record_checksum(c1, p1, payload);
+        let mut db_bytes = Vec::new();
+        db_bytes.extend_from_slice(&hash);
+        db_bytes.extend_from_slice(payload);
+        fs::write(legacy_dir.path().join("pinned.db"), &db_bytes).unwrap();
+
+        let mut v3_idx = Vec::new();
+        v3_idx.extend_from_slice(&PINNED_INDEX_MAGIC);
+        v3_idx.extend_from_slice(&PINNED_INDEX_VERSION_V3.to_le_bytes());
+        v3_idx.extend_from_slice(&0u16.to_le_bytes());
+        v3_idx.extend_from_slice(d.as_slice());
+        v3_idx.extend_from_slice(&(db_bytes.len() as u64).to_le_bytes());
+        v3_idx.extend_from_slice(&1u32.to_le_bytes());
+        v3_idx.extend_from_slice(c1.as_slice());
+        v3_idx.extend_from_slice(&1u32.to_le_bytes());
+        v3_idx.extend_from_slice(&p1.pack_id.to_le_bytes());
+        v3_idx.extend_from_slice(&p1.offset.to_le_bytes());
+        v3_idx.extend_from_slice(&p1.len.to_le_bytes());
+        v3_idx.extend_from_slice(&0u64.to_le_bytes());
+        v3_idx.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let idx_hash = blake3::hash(&v3_idx);
+        v3_idx.extend_from_slice(idx_hash.as_bytes());
+        fs::write(legacy_dir.path().join("pinned.idx"), &v3_idx).unwrap();
+
+        let mut legacy_store = PinnedStore::open(legacy_dir.path(), d).unwrap();
+        assert_eq!(legacy_store.db_gen(), 0);
+        assert_eq!(legacy_store.get(c1, p1).unwrap(), Some(payload.to_vec()));
+        legacy_store.compact().unwrap();
+        assert_eq!(legacy_store.db_gen(), 1);
+        assert_eq!(legacy_store.get(c1, p1).unwrap(), Some(payload.to_vec()));
+    }
+
+    #[test]
+    fn pinned_store_budget_enforced_in_put_if_pinned_and_update() {
+        let dir = tempdir().unwrap();
+        let cfg = NvmeConfig {
+            pin_budget_gib: bytes_to_gib(6144),
+            acct_lru_gib: bytes_to_gib(4096),
+            cold_stor_lru_gib: bytes_to_gib(8192),
+            ..NvmeConfig::default()
+        };
+        let nvme = NvmeTier::open(dir.path(), cfg, dep(0x73)).unwrap();
+        let c = owner(0x55);
+        let p1 = ptr(1, 0, 4096);
+        let p2 = ptr(1, 4096, 4096);
+        let p3 = ptr(2, 0, 8192);
+        let sk = SubtreeKey::Storage { owner: c, depth: PackDepth::D1, prefix: 0 };
+
+        assert_eq!(nvme.pin_contract_ptrs(c, vec![(p1, vec![0x11; 4096])]).unwrap(), 4096);
+        assert_eq!(nvme.stats().pinned_bytes, 4096);
+
+        // `put_by_ptr` of another 4 KiB blob would reach 8 KiB > 6 KiB budget -> must NOT
+        // grow PinnedStore past budget, and instead routes to cold_stor_lru.
+        nvme.put_by_ptr(&sk, p2, &vec![0x22; 4096]).unwrap();
+        assert_eq!(nvme.stats().pinned_bytes, 4096);
+        assert_eq!(nvme.stats().cold_stor_lru_bytes, 4096);
+        assert_eq!(nvme.get_by_ptr(&sk, p2).unwrap(), Some(vec![0x22; 4096]));
+
+        // `update_pinned_contract_ptrs` growing contract to 8 KiB > 6 KiB budget -> cleanly
+        // unpins contract and updates `approx_zstd_bytes` to 8192.
+        assert!(!nvme
+            .update_pinned_contract_ptrs(c, &[p1], &[(p3, &vec![0x33; 8192])])
+            .unwrap());
+        assert!(!nvme.is_pinned(c));
+        assert_eq!(nvme.stats().pinned_bytes, 0);
+        assert_eq!(nvme.pin_stats(&c).unwrap().approx_zstd_bytes, 8192);
     }
 }

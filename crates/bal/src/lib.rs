@@ -4,6 +4,7 @@
 pub mod bootstrap;
 pub mod codec;
 pub mod config;
+pub mod disk_index;
 pub mod http;
 pub mod ingest;
 pub mod nvme;

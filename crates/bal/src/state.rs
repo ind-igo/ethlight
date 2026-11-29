@@ -248,6 +248,8 @@ impl ReadView {
 pub struct HeadCache {
     /// Bootstrap JSON keyed by checkpoint root (`B256`).
     pub bootstrap: HashMap<B256, Bytes>,
+    /// Currently active verified bootstrap checkpoint root (served by default on `/head/bootstrap.json`).
+    pub active_bootstrap: Option<B256>,
     /// Period-keyed immutable sync-committee updates (`/head/updates/<period>`).
     pub updates_by_period: HashMap<u64, Bytes>,
     /// Latest sync-committee period updates JSON (`/head/updates`, short TTL).
@@ -770,9 +772,11 @@ impl<B: FinalizedBackend> BalState<B> {
         self.get_immutable(ImmutableKind::Bal, bal_hash)
     }
 
-    /// Update `/head/bootstrap/<cp>` payload.
+    /// Update `/head/bootstrap/<cp>` and active `/head/bootstrap.json` payload.
     pub fn set_bootstrap(&self, checkpoint: B256, body: Bytes) {
-        self.head_files.write().bootstrap.insert(checkpoint, body);
+        let mut h = self.head_files.write();
+        h.bootstrap.insert(checkpoint, body);
+        h.active_bootstrap = Some(checkpoint);
     }
 
     /// Update immutable `/head/updates/<period>` payload.
@@ -813,6 +817,10 @@ impl<B: FinalizedBackend> BalState<B> {
         } else {
             "ok"
         };
+        let (s3_gets, s3_puts, s3_errors) = match self.backend.s3_stats() {
+            Some((g, p, e)) => (g.max(m.s3_gets), p.max(m.s3_puts), e.max(m.s3_errors)),
+            None => (m.s3_gets, m.s3_puts, m.s3_errors),
+        };
         HealthStatus {
             status: status.to_owned(),
             tip_slot: m.tip_slot,
@@ -826,9 +834,9 @@ impl<B: FinalizedBackend> BalState<B> {
             retention_nodes: view.retention.len(),
             lag_blocks: m.lag_blocks,
             pinned_contracts: m.pinned_contracts,
-            s3_gets: m.s3_gets,
-            s3_puts: m.s3_puts,
-            s3_errors: m.s3_errors,
+            s3_gets,
+            s3_puts,
+            s3_errors,
         }
     }
 }
@@ -896,10 +904,38 @@ impl<'a, B: FinalizedBackend> PinnedLookup<'a, B> {
         }
 
         // 4. Finalized bottom subtree resolved strictly via pinned `FinalizedSnapshot`.
+        // For depth-6 account tile roots, verify the requested `hash` matches the
+        // child hash referenced by `upper_account` before fetching from NVMe/S3
+        // (prevents unauthenticated random-hash 404 S3 amplification & cache thrash).
+        if owner.is_none()
+            && path.len() == PackDepth::D6.nibbles()
+            && !self.upper_account_matches_depth6(path, hash)
+        {
+            return Ok(None);
+        }
+
         let Some(key) = self.subtree_key_for(owner, path) else {
             return Ok(None);
         };
         self.lookup_in_subtree(key, hash)
+    }
+
+    /// Check whether `upper_account` (when populated) references `(path, expected_hash)`
+    /// as a child of `path`'s deepest upper-trie ancestor (`len < 6`).
+    fn upper_account_matches_depth6(&self, path: &Nibbles, expected_hash: &B256) -> bool {
+        if self.view.finalized.upper_account.is_empty() {
+            return true;
+        }
+        for len in (0..PackDepth::D6.nibbles()).rev() {
+            let anc = path.slice(..len);
+            if let Some(rlp) = self.view.finalized.upper_account_node(&anc) {
+                let Ok(kids) = ethlight_tile::children(&anc, rlp) else {
+                    return true;
+                };
+                return kids.iter().any(|(cp, ch)| cp == path && ch == expected_hash);
+            }
+        }
+        false
     }
 
     fn subtree_key_for(&self, owner: Option<B256>, path: &Nibbles) -> Option<SubtreeKey> {
@@ -1473,12 +1509,12 @@ mod tests {
         snap1.finalized_number = 10;
         snap1.finalized_hash = B256::repeat_byte(0x10);
         snap1.finalized_state_root = EMPTY_ROOT_HASH;
-        snap1.contract_meta.insert(owner, ContractMeta::new(PackDepth::D0, 8, 100));
+        snap1.set_contract_meta(owner, ContractMeta::new(PackDepth::D0, 8, 100));
         snap1.set_subtree_ptr(
             SubtreeKey::Storage { owner, depth: PackDepth::D0, prefix: 0 },
             ptr_v1,
         );
-        snap1.immutables.insert((ImmutableKind::Bytecode, code_hash_v1), code_ptr_v1);
+        snap1.set_immutable_ptr(ImmutableKind::Bytecode, code_hash_v1, code_ptr_v1);
 
         let state = BalState::new(
             backend,
@@ -1504,7 +1540,7 @@ mod tests {
         snap2.finalized_number = 11;
         snap2.finalized_hash = h11;
         snap2.finalized_state_root = EMPTY_ROOT_HASH;
-        snap2.contract_meta.insert(owner, ContractMeta::new(PackDepth::D2, 8, 200));
+        snap2.set_contract_meta(owner, ContractMeta::new(PackDepth::D2, 8, 200));
         // Put upper (< 2 nibbles) and bottom (>= 2 nibbles) in snap2.
         let mut buckets: HashMap<u32, Vec<(Nibbles, Bytes)>> = HashMap::new();
         for (p, b) in &nodes_v2 {
@@ -1526,7 +1562,7 @@ mod tests {
                 ptr,
             );
         }
-        snap2.immutables.insert((ImmutableKind::Bytecode, code_hash_v1), code_ptr_v1);
+        snap2.set_immutable_ptr(ImmutableKind::Bytecode, code_hash_v1, code_ptr_v1);
 
         state
             .advance_finality_with_snapshot(h11, Arc::new(snap2), Vec::new())
@@ -1782,5 +1818,93 @@ mod tests {
             .backend()
             .put_immutable(ImmutableKind::Bytecode, bad_h, Bytes::from_static(b"wrong-bytes"));
         assert!(matches!(state.get_bytecode(&bad_h), Err(StoreError::Backend(_))));
+    }
+
+    #[test]
+    fn depth6_account_tile_rejects_mismatched_hash_without_backend_fetch() {
+        // Construct keys that branch at nibbles 0..=6 so an account trie node sits
+        // directly at path `123456` (path.len() == 6) under an upper_account ancestor.
+        let mut leaves: Vec<(B256, Vec<u8>)> = Vec::new();
+        // Sibling at nibble 0 so root branches instead of collapsing into a single leaf.
+        let mut other = [0u8; 32];
+        other[0] = 0x99;
+        leaves.push((B256::from(other), vec![0x99; 40]));
+        // 16 keys sharing prefix `0x123456` and diverging at nibble 6 (`k[3]` high nibble).
+        for nib6 in 0..16u8 {
+            let mut k = [0u8; 32];
+            k[0] = 0x12;
+            k[1] = 0x34;
+            k[2] = 0x56;
+            k[3] = nib6 << 4;
+            leaves.push((B256::from(k), vec![nib6; 40]));
+        }
+        let (root, nodes) = build_trie(&leaves);
+        let (upper, subtrees) = split_account_nodes_into_upper_and_subtrees(&nodes);
+
+        // Find the node at path.len() == 6 (`123456`).
+        let (target_path, target_rlp) = nodes
+            .iter()
+            .find(|(p, _)| p.len() == PackDepth::D6.nibbles())
+            .expect("expected a depth-6 account trie node");
+        let true_hash = keccak256(target_rlp);
+
+        struct CountingBackend {
+            inner: MockBackend,
+            subtree_fetches: AtomicUsize,
+        }
+        impl FinalizedBackend for CountingBackend {
+            fn get_subtree_zstd(
+                &self,
+                key: &SubtreeKey,
+                ptr: Option<PackPtr>,
+            ) -> Result<Option<Vec<u8>>, StoreError> {
+                self.subtree_fetches.fetch_add(1, Ordering::SeqCst);
+                self.inner.get_subtree_zstd(key, ptr)
+            }
+            fn get_immutable(
+                &self,
+                kind: ImmutableKind,
+                hash: &B256,
+                ptr: Option<PackPtr>,
+            ) -> Result<Option<Bytes>, StoreError> {
+                self.inner.get_immutable(kind, hash, ptr)
+            }
+            fn contract_meta(&self, owner: &B256) -> Option<ContractMeta> {
+                self.inner.contract_meta(owner)
+            }
+        }
+
+        let backend = CountingBackend {
+            inner: MockBackend::default(),
+            subtree_fetches: AtomicUsize::new(0),
+        };
+        for (k, blob) in &subtrees {
+            backend.inner.put_subtree(*k, blob);
+        }
+
+        let state = BalState::new(
+            backend,
+            OriginConfig::default(),
+            ReadView::new(10, B256::repeat_byte(0x01), root, upper, HashMap::new()),
+        );
+
+        // Requesting a random/wrong hash at `target_path` (len == 6) MUST return Missing
+        // with ZERO backend fetches!
+        let bogus_hash = B256::repeat_byte(0xde);
+        assert_ne!(bogus_hash, true_hash);
+        let src_bad = state.tile_source(None);
+        let err = build(&src_bad, *target_path, bogus_hash, MAX_TILE).unwrap_err();
+        assert!(matches!(err, ethlight_tile::BuildError::Missing(..)));
+        assert_eq!(
+            state.backend().subtree_fetches.load(Ordering::SeqCst),
+            0,
+            "mismatched depth-6 hash must not trigger backend S3 fetch"
+        );
+
+        // Requesting the true hash at `target_path` fetches from backend and succeeds!
+        let src_ok = state.tile_source(None);
+        let tile = build(&src_ok, *target_path, true_hash, MAX_TILE).unwrap();
+        check(&true_hash, &tile.encode(), MAX_TILE).unwrap();
+        assert_eq!(state.backend().subtree_fetches.load(Ordering::SeqCst), 1);
     }
 }

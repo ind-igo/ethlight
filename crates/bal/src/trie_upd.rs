@@ -395,7 +395,12 @@ pub fn update_trie(
     }
     let sorted: Vec<(Nibbles, Option<Vec<u8>>)> = map.into_iter().collect();
 
-    let mut ctx = UpdateCtx { reader, written: Vec::new(), deleted: Vec::new() };
+    let mut ctx = UpdateCtx {
+        reader,
+        written: Vec::new(),
+        written_idx: HashMap::new(),
+        deleted: Vec::new(),
+    };
     let root_path = Nibbles::default();
 
     let old_node = if old_root == EMPTY_ROOT_HASH {
@@ -428,13 +433,14 @@ pub fn update_trie(
                 if old_root != EMPTY_ROOT_HASH {
                     ctx.deleted.push((root_path, old_root));
                 }
-                ctx.written.push((root_path, new_hash, rlp));
+                ctx.push_written(root_path, new_hash, rlp);
             }
             new_hash
         }
     };
 
-    Ok(TrieDelta { new_root, written: ctx.written, deleted: ctx.deleted })
+    let written: Vec<(Nibbles, B256, Vec<u8>)> = ctx.written.into_iter().flatten().collect();
+    Ok(TrieDelta { new_root, written, deleted: ctx.deleted })
 }
 
 enum NodeOut {
@@ -448,11 +454,22 @@ enum NodeOut {
 
 struct UpdateCtx<'a, R: TrieNodeReader> {
     reader: &'a R,
-    written: Vec<(Nibbles, B256, Vec<u8>)>,
+    /// Written nodes in insertion order (`None` marks entries unwrote during branch collapse).
+    written: Vec<Option<(Nibbles, B256, Vec<u8>)>>,
+    /// O(1) side index from `(path, hash)` into `written` (eliminates O(W^2) scans).
+    written_idx: HashMap<(Nibbles, B256), usize>,
     deleted: Vec<(Nibbles, B256)>,
 }
 
 impl<R: TrieNodeReader> UpdateCtx<'_, R> {
+    fn push_written(&mut self, path: Nibbles, hash: B256, rlp: Vec<u8>) {
+        let idx = self.written.len();
+        self.written.push(Some((path, hash, rlp)));
+        if let Some(prev_idx) = self.written_idx.insert((path, hash), idx) {
+            self.written[prev_idx] = None;
+        }
+    }
+
     /// Finalize a child `TrieNode` at `child_path`, encoding it as an embedded
     /// `RlpNode` if `< 32 B`, or hashing it and recording `(child_path, hash, rlp)`
     /// in `self.written` if `>= 32 B`.
@@ -462,7 +479,7 @@ impl<R: TrieNodeReader> UpdateCtx<'_, R> {
             RlpNode::from_raw(&rlp).expect("rlp < 32 bytes fits in RlpNode")
         } else {
             let h = keccak256(&rlp);
-            self.written.push((child_path, h, rlp));
+            self.push_written(child_path, h, rlp);
             RlpNode::word_rlp(&h)
         }
     }
@@ -862,8 +879,10 @@ impl<R: TrieNodeReader> UpdateCtx<'_, R> {
         rlp_node: &RlpNode,
     ) -> Result<(TrieNode, Option<B256>), TrieError> {
         if let Some(h) = rlp_node.as_hash() {
-            if let Some((_, _, raw)) = self.written.iter().rev().find(|(p, wh, _)| p == path && *wh == h) {
-                return Ok((decode_node(raw)?, Some(h)));
+            if let Some(&idx) = self.written_idx.get(&(*path, h)) {
+                if let Some((_, _, raw)) = &self.written[idx] {
+                    return Ok((decode_node(raw)?, Some(h)));
+                }
             }
         }
         self.load_rlp_node(path, rlp_node)
@@ -874,8 +893,8 @@ impl<R: TrieNodeReader> UpdateCtx<'_, R> {
     /// - if it was an existing node from `self.reader`, mark it deleted.
     fn unwrite_or_delete(&mut self, path: &Nibbles, hash: Option<B256>) {
         let Some(h) = hash else { return };
-        if let Some(pos) = self.written.iter().rposition(|(p, wh, _)| p == path && *wh == h) {
-            self.written.remove(pos);
+        if let Some(idx) = self.written_idx.remove(&(*path, h)) {
+            self.written[idx] = None;
         } else {
             self.deleted.push((*path, h));
         }

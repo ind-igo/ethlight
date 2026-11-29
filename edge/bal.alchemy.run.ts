@@ -45,6 +45,37 @@ export default Alchemy.Stack(
       proxied: true,
     });
 
+    // Cloudflare Cache Rules: cache extensionless `/v1/*` immutable tiles/headers/code/BALs
+    // and `/head/*` light-client responses respecting origin `Cache-Control` ($0/req plain CDN).
+    const zone = Cloudflare.Zone.Zone.lookup({ zoneId: ZONE_ID });
+    yield* Cloudflare.Ruleset.Ruleset("BalSepoliaCacheRules", {
+      zone,
+      phase: "http_request_cache_settings",
+      description: "Cache immutable ethlight-bal /v1/* tiles and /head/* responses",
+      rules: [
+        {
+          description: "Cache immutable /v1/* tiles, headers, bytecodes, and BALs",
+          expression: `(http.host eq "${BAL_HOST}" and starts_with(http.request.uri.path, "/v1/"))`,
+          action: "set_cache_settings",
+          actionParameters: {
+            cache: true,
+            edgeTtl: { mode: "respect_origin" },
+            browserTtl: { mode: "respect_origin" },
+          },
+        },
+        {
+          description: "Cache /head/* light-client responses respecting origin Cache-Control",
+          expression: `(http.host eq "${BAL_HOST}" and starts_with(http.request.uri.path, "/head/"))`,
+          action: "set_cache_settings",
+          actionParameters: {
+            cache: true,
+            edgeTtl: { mode: "respect_origin" },
+            browserTtl: { mode: "respect_origin" },
+          },
+        },
+      ],
+    });
+
     const endpoint = Output.map(bucket.jurisdiction, (j) =>
       j === "default"
         ? `https://${accountId}.r2.cloudflarestorage.com`

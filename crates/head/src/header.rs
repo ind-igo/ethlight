@@ -12,7 +12,7 @@
 //!   `keccak256(rlp) == expected_hash` and
 //!   `keccak256(raw_bal) == header.block_access_list_hash`.
 
-use alloy_primitives::{fixed_bytes, hex, keccak256, Address, Bytes, B256, B64, U256};
+use alloy_primitives::{fixed_bytes, hex, keccak256, Address, B256, B64, U256};
 use alloy_rlp::{Encodable, Header as RlpHeader};
 use alloy_trie::{HashBuilder, Nibbles, EMPTY_ROOT_HASH};
 use serde::Deserialize;
@@ -83,6 +83,9 @@ pub fn verify_rlp_header(rlp: &[u8], expected_hash: B256) -> Result<VerifiedExec
         if v.len() > 8 {
             return Err(format!("header rlp: {name} len {} > 8", v.len()));
         }
+        if v.first() == Some(&0) {
+            return Err(format!("header rlp: non-canonical leading zero in {name}"));
+        }
         Ok(v.iter().fold(0u64, |acc, &x| (acc << 8) | x as u64))
     };
 
@@ -119,93 +122,116 @@ pub fn verify_gloas_envelope(
     envelope_json: &[u8],
     expected_el_hash: B256,
 ) -> Result<VerifiedEnvelope, String> {
-    let env: EnvelopeResponse =
-        serde_json::from_slice(envelope_json).map_err(|e| format!("envelope json: {e}"))?;
+    verify_gloas_envelope_classified(envelope_json, expected_el_hash).map_err(|(_, e)| e)
+}
+
+/// Internal variant returning `(claims_expected_hash, error_message)` on failure
+/// so [`resolve_gloas_envelope_with`] avoids reparsing multi-MB JSON DOMs on
+/// unrelated-block mismatches.
+fn verify_gloas_envelope_classified(
+    envelope_json: &[u8],
+    expected_el_hash: B256,
+) -> Result<VerifiedEnvelope, (bool, String)> {
+    let env: EnvelopeResponse = match serde_json::from_slice(envelope_json) {
+        Ok(e) => e,
+        Err(e) => {
+            let claims = claims_block_hash_light(envelope_json, expected_el_hash);
+            return Err((claims, format!("envelope json: {e}")));
+        }
+    };
     let msg = env.data.message;
     let p = msg.payload;
 
-    let parent_hash = parse_b256(&p.parent_hash, "parent_hash")?;
-    let fee_recipient = parse_address(&p.fee_recipient, "fee_recipient")?;
-    let state_root = parse_b256(&p.state_root, "state_root")?;
-    let receipts_root = parse_b256(&p.receipts_root, "receipts_root")?;
-    let logs_bloom = parse_bytes(&p.logs_bloom, "logs_bloom")?;
-    if logs_bloom.len() != 256 {
-        return Err(format!("envelope: logs_bloom len {} != 256", logs_bloom.len()));
-    }
-    let prev_randao = parse_b256(&p.prev_randao, "prev_randao")?;
-    let number = parse_u64(&p.block_number, "block_number")?;
-    let gas_limit = parse_u64(&p.gas_limit, "gas_limit")?;
-    let gas_used = parse_u64(&p.gas_used, "gas_used")?;
-    let timestamp = parse_u64(&p.timestamp, "timestamp")?;
-    let extra_data = parse_bytes(&p.extra_data, "extra_data")?;
-    let base_fee = parse_u256(&p.base_fee_per_gas, "base_fee_per_gas")?;
-    let claimed_block_hash = parse_b256(&p.block_hash, "block_hash")?;
+    let claimed_block_hash = parse_b256(&p.block_hash, "block_hash").map_err(|e| (false, e))?;
     if claimed_block_hash != expected_el_hash {
-        return Err(format!(
-            "envelope: claimed block_hash {claimed_block_hash} != expected {expected_el_hash}"
+        return Err((
+            false,
+            format!(
+                "envelope: claimed block_hash {claimed_block_hash} != expected {expected_el_hash}"
+            ),
         ));
     }
-    let blob_gas_used = parse_u64(&p.blob_gas_used, "blob_gas_used")?;
-    let excess_blob_gas = parse_u64(&p.excess_blob_gas, "excess_blob_gas")?;
-    let slot_number = parse_u64(&p.slot_number, "slot_number")?;
-    let beacon_block_root = parse_b256(&msg.beacon_block_root, "beacon_block_root")?;
-    let parent_beacon_block_root =
-        parse_b256(&msg.parent_beacon_block_root, "parent_beacon_block_root")?;
 
-    let raw_bal = parse_bytes(&p.block_access_list, "block_access_list")?;
-    let block_access_list_hash = keccak256(&raw_bal);
+    let verify_rest = || -> Result<VerifiedEnvelope, String> {
+        let parent_hash = parse_b256(&p.parent_hash, "parent_hash")?;
+        let fee_recipient = parse_address(&p.fee_recipient, "fee_recipient")?;
+        let state_root = parse_b256(&p.state_root, "state_root")?;
+        let receipts_root = parse_b256(&p.receipts_root, "receipts_root")?;
+        let logs_bloom = parse_bytes(&p.logs_bloom, "logs_bloom")?;
+        if logs_bloom.len() != 256 {
+            return Err(format!("envelope: logs_bloom len {} != 256", logs_bloom.len()));
+        }
+        let prev_randao = parse_b256(&p.prev_randao, "prev_randao")?;
+        let number = parse_u64(&p.block_number, "block_number")?;
+        let gas_limit = parse_u64(&p.gas_limit, "gas_limit")?;
+        let gas_used = parse_u64(&p.gas_used, "gas_used")?;
+        let timestamp = parse_u64(&p.timestamp, "timestamp")?;
+        let extra_data = parse_bytes(&p.extra_data, "extra_data")?;
+        let base_fee = parse_u256(&p.base_fee_per_gas, "base_fee_per_gas")?;
+        let blob_gas_used = parse_u64(&p.blob_gas_used, "blob_gas_used")?;
+        let excess_blob_gas = parse_u64(&p.excess_blob_gas, "excess_blob_gas")?;
+        let slot_number = parse_u64(&p.slot_number, "slot_number")?;
+        let beacon_block_root = parse_b256(&msg.beacon_block_root, "beacon_block_root")?;
+        let parent_beacon_block_root =
+            parse_b256(&msg.parent_beacon_block_root, "parent_beacon_block_root")?;
 
-    // 1. Transactions root (ordered MPT over raw opaque tx bytes).
-    let tx_bytes: Vec<Vec<u8>> = p
-        .transactions
-        .iter()
-        .enumerate()
-        .map(|(i, s)| parse_bytes(s, &format!("transactions[{i}]")))
-        .collect::<Result<_, _>>()?;
-    let transactions_root = ordered_trie_root(&tx_bytes);
+        let raw_bal = parse_bytes(&p.block_access_list, "block_access_list")?;
+        let block_access_list_hash = keccak256(&raw_bal);
 
-    // 2. Withdrawals root (ordered MPT over RLP-encoded EIP-4895 withdrawals).
-    let withdrawal_bytes: Vec<Vec<u8>> = p
-        .withdrawals
-        .iter()
-        .enumerate()
-        .map(|(i, w)| encode_withdrawal(w, i))
-        .collect::<Result<_, _>>()?;
-    let withdrawals_root = ordered_trie_root(&withdrawal_bytes);
+        // 1. Transactions root (ordered MPT over raw opaque tx bytes).
+        let tx_bytes: Vec<Vec<u8>> = p
+            .transactions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| parse_bytes(s, &format!("transactions[{i}]")))
+            .collect::<Result<_, _>>()?;
+        let transactions_root = ordered_trie_root(&tx_bytes);
 
-    // 3. EIP-7685 requests hash.
-    let requests_hash = compute_requests_hash(&msg.execution_requests)?;
+        // 2. Withdrawals root (ordered MPT over RLP-encoded EIP-4895 withdrawals).
+        let withdrawal_bytes: Vec<Vec<u8>> = p
+            .withdrawals
+            .iter()
+            .enumerate()
+            .map(|(i, w)| encode_withdrawal(w, i))
+            .collect::<Result<_, _>>()?;
+        let withdrawals_root = ordered_trie_root(&withdrawal_bytes);
 
-    // 4. Canonical Amsterdam RLP execution header (23 fields).
-    let rlp = encode_amsterdam_header(&AmsterdamHeader {
-        parent_hash,
-        ommers_hash: EMPTY_OMMERS_HASH,
-        beneficiary: fee_recipient,
-        state_root,
-        transactions_root,
-        receipts_root,
-        logs_bloom: &logs_bloom,
-        difficulty: U256::ZERO,
-        number,
-        gas_limit,
-        gas_used,
-        timestamp,
-        extra_data: &extra_data,
-        mix_hash: prev_randao,
-        nonce: B64::ZERO,
-        base_fee_per_gas: base_fee,
-        withdrawals_root,
-        blob_gas_used,
-        excess_blob_gas,
-        parent_beacon_block_root,
-        requests_hash,
-        block_access_list_hash,
-        slot_number,
-    });
+        // 3. EIP-7685 requests hash.
+        let requests_hash = compute_requests_hash(&msg.execution_requests)?;
 
-    let header = verify_rlp_header(&rlp, expected_el_hash)?;
-    debug_assert_eq!(header.block_access_list_hash, Some(block_access_list_hash));
-    Ok(VerifiedEnvelope { header, raw_bal, beacon_block_root, parent_beacon_block_root })
+        // 4. Canonical Amsterdam RLP execution header (23 fields).
+        let rlp = encode_amsterdam_header(&AmsterdamHeader {
+            parent_hash,
+            ommers_hash: EMPTY_OMMERS_HASH,
+            beneficiary: fee_recipient,
+            state_root,
+            transactions_root,
+            receipts_root,
+            logs_bloom: &logs_bloom,
+            difficulty: U256::ZERO,
+            number,
+            gas_limit,
+            gas_used,
+            timestamp,
+            extra_data: &extra_data,
+            mix_hash: prev_randao,
+            nonce: B64::ZERO,
+            base_fee_per_gas: base_fee,
+            withdrawals_root,
+            blob_gas_used,
+            excess_blob_gas,
+            parent_beacon_block_root,
+            requests_hash,
+            block_access_list_hash,
+            slot_number,
+        });
+
+        let header = verify_rlp_header(&rlp, expected_el_hash)?;
+        debug_assert_eq!(header.block_access_list_hash, Some(block_access_list_hash));
+        Ok(VerifiedEnvelope { header, raw_bal, beacon_block_root, parent_beacon_block_root })
+    };
+
+    verify_rest().map_err(|e| (true, e))
 }
 
 struct AmsterdamHeader<'a> {
@@ -415,7 +441,7 @@ pub fn resolve_gloas_envelope_with(
     let mut root = start_beacon_root;
     for step in 0..=max_walk {
         if let Some(bytes) = fetch_envelope(root)? {
-            match verify_gloas_envelope(&bytes, expected_el_hash) {
+            match verify_gloas_envelope_classified(&bytes, expected_el_hash) {
                 Ok(verified) => {
                     if verified.beacon_block_root != root {
                         return Err(format!(
@@ -425,13 +451,13 @@ pub fn resolve_gloas_envelope_with(
                     }
                     return Ok(verified);
                 }
-                Err(err) => {
+                Err((claims_expected, err)) => {
                     // Only keep walking if this envelope belongs to a *different*
                     // execution block hash (e.g., an unrelated payload); if it
                     // claims `expected_el_hash` and failed verification (e.g. a
                     // tampered BAL or header reconstruction mismatch), surface
                     // the error immediately.
-                    if claims_block_hash(&bytes, expected_el_hash) {
+                    if claims_expected {
                         return Err(err);
                     }
                 }
@@ -447,12 +473,31 @@ pub fn resolve_gloas_envelope_with(
     ))
 }
 
-fn claims_block_hash(envelope_json: &[u8], expected: B256) -> bool {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(envelope_json) else {
+#[derive(Deserialize)]
+struct EnvelopeBlockHashOnly {
+    data: Option<SignedEnvelopeHashOnly>,
+}
+#[derive(Deserialize)]
+struct SignedEnvelopeHashOnly {
+    message: Option<EnvelopeMessageHashOnly>,
+}
+#[derive(Deserialize)]
+struct EnvelopeMessageHashOnly {
+    payload: Option<PayloadHashOnly>,
+}
+#[derive(Deserialize)]
+struct PayloadHashOnly {
+    block_hash: Option<String>,
+}
+
+fn claims_block_hash_light(envelope_json: &[u8], expected: B256) -> bool {
+    let Ok(v) = serde_json::from_slice::<EnvelopeBlockHashOnly>(envelope_json) else {
         return false;
     };
-    v["data"]["message"]["payload"]["block_hash"]
-        .as_str()
+    v.data
+        .and_then(|d| d.message)
+        .and_then(|m| m.payload)
+        .and_then(|p| p.block_hash)
         .and_then(|s| s.parse::<B256>().ok())
         == Some(expected)
 }
@@ -591,7 +636,3 @@ struct BuilderExitReqJson {
     source_address: String,
     pubkey: String,
 }
-
-// Keep unused-import-free when `Bytes` isn't needed elsewhere.
-#[allow(dead_code)]
-fn _bytes_type(_: Bytes) {}

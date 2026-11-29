@@ -1,7 +1,7 @@
 //! HTTP tile, head, BAL, and health server (`docs/origin-spec.md` §8).
 //!
 //! Pure request router [`handle_request`] plus multi-threaded `tiny_http`
-//! server [`serve_http`] / [`spawn_http`] with panic isolation (`catch_unwind`).
+//! server [`spawn_http`] / [`spawn_http_with_config`] with panic isolation (`catch_unwind`).
 
 use crate::state::BalState;
 use crate::store::{FinalizedBackend, StoreError};
@@ -11,6 +11,7 @@ use ethlight_tile::{build, BuildError, MAX_TILE};
 use std::io;
 use std::net::SocketAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
@@ -22,6 +23,9 @@ pub const CACHE_NO_STORE: &str = "no-store";
 
 pub const CONTENT_TYPE_OCTET_STREAM: &str = "application/octet-stream";
 pub const CONTENT_TYPE_JSON: &str = "application/json";
+
+pub const CORS_ALLOW_ORIGIN: &str = "*";
+pub const CORS_EXPOSE_HEADERS: &str = "Cache-Control";
 
 /// Pure HTTP response returned by [`handle_request`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +43,8 @@ impl Response {
             headers: vec![
                 ("Cache-Control", CACHE_IMMUTABLE),
                 ("Content-Type", CONTENT_TYPE_OCTET_STREAM),
+                ("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN),
+                ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
             ],
             body,
         }
@@ -51,6 +57,8 @@ impl Response {
             headers: vec![
                 ("Cache-Control", cache_control),
                 ("Content-Type", CONTENT_TYPE_JSON),
+                ("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN),
+                ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
             ],
             body,
         }
@@ -60,7 +68,11 @@ impl Response {
     pub fn error(status: u16) -> Self {
         Self {
             status,
-            headers: vec![("Cache-Control", CACHE_NO_STORE)],
+            headers: vec![
+                ("Cache-Control", CACHE_NO_STORE),
+                ("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN),
+                ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
+            ],
             body: Vec::new(),
         }
     }
@@ -88,13 +100,13 @@ impl Response {
 pub fn handle_request<B: FinalizedBackend>(
     state: &BalState<B>,
     path: &str,
-    _query: &str,
+    query: &str,
 ) -> Response {
     if let Some(rest) = path.strip_prefix("/v1/") {
         return handle_v1(state, rest);
     }
     if let Some(rest) = path.strip_prefix("/head/") {
-        return handle_head(state, rest);
+        return handle_head(state, rest, query);
     }
     if path == "/healthz" {
         return handle_healthz(state);
@@ -151,9 +163,32 @@ fn serve_immutable(
     }
 }
 
-fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str) -> Response {
+fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str, query: &str) -> Response {
     let parts: Vec<&str> = rest.split('/').collect();
     match parts.as_slice() {
+        ["bootstrap.json"] => {
+            if let Some(cp_param) = extract_query_param(query, "checkpoint") {
+                let cp_hash = match parse_query_hash(cp_param) {
+                    Ok(h) => h,
+                    Err(status) => return Response::error(status),
+                };
+                let body = state.head_files.read().bootstrap.get(&cp_hash).cloned();
+                match body {
+                    Some(b) => Response::ok_json(b.to_vec(), CACHE_IMMUTABLE),
+                    None => Response::error(404),
+                }
+            } else {
+                let head_files = state.head_files.read();
+                let body = head_files
+                    .active_bootstrap
+                    .and_then(|cp| head_files.bootstrap.get(&cp))
+                    .cloned();
+                match body {
+                    Some(b) => Response::ok_json(b.to_vec(), CACHE_UPDATES_HEAD),
+                    None => Response::error(404),
+                }
+            }
+        }
         ["bootstrap", cp] => {
             let cp_hash = match parse_hash(cp) {
                 Ok(h) => h,
@@ -186,6 +221,32 @@ fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str) -> Response
         },
         _ => Response::error(400),
     }
+}
+
+fn extract_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+    if query.is_empty() {
+        return None;
+    }
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// 64 hex characters with optional `0x`/`0X` prefix (for query parameters like `?checkpoint=0x...`).
+fn parse_query_hash(s: &str) -> Result<B256, u16> {
+    let stripped = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
+    if stripped.len() != 64 || !stripped.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(400);
+    }
+    stripped.parse().map_err(|_| 400)
 }
 
 fn handle_healthz<B: FinalizedBackend>(state: &BalState<B>) -> Response {
@@ -227,6 +288,7 @@ fn parse_nibbles(s: &str) -> Result<Nibbles, u16> {
 pub struct HttpServerHandle {
     addr: SocketAddr,
     server: Arc<tiny_http::Server>,
+    stop: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -236,9 +298,12 @@ impl HttpServerHandle {
         self.addr
     }
 
-    /// Unblock the listener and join all worker threads.
+    /// Signal all worker threads to stop, wake every blocked worker, and join them.
     pub fn shutdown(self) {
-        self.server.unblock();
+        self.stop.store(true, Ordering::Release);
+        for _ in 0..self.workers.len() {
+            self.server.unblock();
+        }
         for w in self.workers {
             let _ = w.join();
         }
@@ -301,7 +366,12 @@ fn dispatch_http<B: FinalizedBackend>(
     if !is_get && !is_head {
         return Response {
             status: 405,
-            headers: vec![("Cache-Control", CACHE_NO_STORE), ("Allow", "GET, HEAD")],
+            headers: vec![
+                ("Cache-Control", CACHE_NO_STORE),
+                ("Allow", "GET, HEAD"),
+                ("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN),
+                ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
+            ],
             body: Vec::new(),
         };
     }
@@ -336,15 +406,24 @@ pub fn spawn_http_with_config<B: FinalizedBackend + 'static>(
         .to_ip()
         .unwrap_or(addr);
     let worker_count = threads.max(1);
+    let stop = Arc::new(AtomicBool::new(false));
     let secret = Arc::new(http_cfg.origin_secret);
     let mut workers = Vec::with_capacity(worker_count);
 
     for _ in 0..worker_count {
         let server = Arc::clone(&server);
         let state = Arc::clone(&state);
+        let stop = Arc::clone(&stop);
         let secret = Arc::clone(&secret);
         workers.push(thread::spawn(move || {
-            for req in server.incoming_requests() {
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let req = match server.recv() {
+                    Ok(req) => req,
+                    Err(_) => break,
+                };
                 let header_vals = req
                     .headers()
                     .iter()
@@ -366,20 +445,7 @@ pub fn spawn_http_with_config<B: FinalizedBackend + 'static>(
         }));
     }
 
-    Ok(HttpServerHandle { addr: bound_addr, server, workers })
-}
-
-/// Start the multi-threaded `tiny_http` server and block until all workers exit.
-pub fn serve_http<B: FinalizedBackend + 'static>(
-    addr: SocketAddr,
-    threads: usize,
-    state: Arc<BalState<B>>,
-) -> io::Result<()> {
-    let handle = spawn_http(addr, threads, state)?;
-    for w in handle.workers {
-        let _ = w.join();
-    }
-    Ok(())
+    Ok(HttpServerHandle { addr: bound_addr, server, stop, workers })
 }
 
 #[cfg(test)]
@@ -813,5 +879,185 @@ mod tests {
             None,
         );
         assert_eq!(r_open.status, 200);
+    }
+
+    #[test]
+    fn head_bootstrap_json_defaults_to_active_checkpoint_and_supports_query_param() {
+        let (state, _, _, _, _, _, _) = make_fixture();
+
+        // Before any bootstrap is registered, /head/bootstrap.json returns 404.
+        let r404 = handle_request(&state, "/head/bootstrap.json", "");
+        assert_eq!(r404.status, 404);
+        assert_eq!(r404.header("Cache-Control"), Some(CACHE_NO_STORE));
+
+        let cp1 = B256::repeat_byte(0x11);
+        let cp2 = B256::repeat_byte(0x22);
+        state.set_bootstrap(cp1, Bytes::from_static(br#"{"cp":1}"#));
+        state.set_bootstrap(cp2, Bytes::from_static(br#"{"cp":2}"#));
+
+        // Without ?checkpoint=, serves the currently active checkpoint (cp2).
+        let r_default = handle_request(&state, "/head/bootstrap.json", "");
+        assert_eq!(r_default.status, 200);
+        assert_eq!(r_default.header("Content-Type"), Some(CONTENT_TYPE_JSON));
+        assert_eq!(r_default.body, br#"{"cp":2}"#);
+
+        // With ?checkpoint=0x..., serves that exact checkpoint with immutable caching.
+        let r_q1 = handle_request(&state, "/head/bootstrap.json", &format!("checkpoint={cp1:#x}"));
+        assert_eq!(r_q1.status, 200);
+        assert_eq!(r_q1.header("Cache-Control"), Some(CACHE_IMMUTABLE));
+        assert_eq!(r_q1.body, br#"{"cp":1}"#);
+
+        // Also accepts bare 64-hex without 0x prefix.
+        let r_q2 = handle_request(&state, "/head/bootstrap.json", &format!("checkpoint={}", hex(cp2)));
+        assert_eq!(r_q2.status, 200);
+        assert_eq!(r_q2.body, br#"{"cp":2}"#);
+
+        // Unknown checkpoint -> 404; malformed checkpoint -> 400.
+        let missing = B256::repeat_byte(0xee);
+        assert_eq!(
+            handle_request(&state, "/head/bootstrap.json", &format!("checkpoint={missing:#x}")).status,
+            404
+        );
+        assert_eq!(
+            handle_request(&state, "/head/bootstrap.json", "checkpoint=not-hex").status,
+            400
+        );
+    }
+
+    #[test]
+    fn healthz_reports_live_object_store_s3_counters() {
+        use crate::packs::{EpochBatch, PackStore};
+        use crate::store::{MemObjectStore, ObjectStore};
+
+        let mem = Arc::new(MemObjectStore::new());
+        let packs = Arc::new(PackStore::new_sparse(mem.clone(), OriginConfig::default()));
+        packs
+            .flush_epoch(EpochBatch {
+                finalized_number: 1,
+                finalized_hash: B256::repeat_byte(0xaa),
+                finalized_state_root: B256::repeat_byte(0xbb),
+                ..Default::default()
+            })
+            .unwrap();
+        let _ = mem.get_object("manifest.json").unwrap();
+
+        let state = BalState::new(
+            Arc::clone(&packs),
+            OriginConfig::default(),
+            ReadView::from_snapshot(packs.snapshot()),
+        );
+        let hz = handle_request(&state, "/healthz", "");
+        assert_eq!(hz.status, 200);
+        let parsed: HealthStatus = serde_json::from_slice(&hz.body).unwrap();
+        assert_eq!(parsed.s3_gets, mem.get_count.load(Ordering::Relaxed));
+        assert_eq!(parsed.s3_puts, mem.put_count.load(Ordering::Relaxed));
+        assert!(parsed.s3_gets >= 1);
+        assert!(parsed.s3_puts >= 2);
+    }
+
+    #[test]
+    fn cors_headers_present_on_all_response_types() {
+        let (state, acct_root, _, _, _, _, _) = make_fixture();
+
+        // 200 immutable binary
+        let ok_tile = handle_request(&state, &format!("/v1/a/-/{}", hex(acct_root)), "");
+        assert_eq!(ok_tile.status, 200);
+        assert_eq!(ok_tile.header("Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(ok_tile.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+
+        // 200 JSON (/healthz)
+        let ok_json = handle_request(&state, "/healthz", "");
+        assert_eq!(ok_json.status, 200);
+        assert_eq!(ok_json.header("Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(ok_json.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+
+        // 404 Not Found
+        let r404 = handle_request(&state, "/does-not-exist", "");
+        assert_eq!(r404.status, 404);
+        assert_eq!(r404.header("Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(r404.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+
+        // 400 Bad Request
+        let r400 = handle_request(&state, "/v1/c/nothex", "");
+        assert_eq!(r400.status, 400);
+        assert_eq!(r400.header("Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(r400.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+
+        // 403 Forbidden
+        let r403 = dispatch_http_authorized(
+            &state,
+            &tiny_http::Method::Get,
+            &format!("/v1/a/-/{}", hex(acct_root)),
+            std::iter::empty(),
+            Some("secret"),
+        );
+        assert_eq!(r403.status, 403);
+        assert_eq!(r403.header("Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(r403.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+
+        // 405 Method Not Allowed
+        let r405 = dispatch_http(&state, &tiny_http::Method::Post, "/healthz");
+        assert_eq!(r405.status, 405);
+        assert_eq!(r405.header("Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(r405.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+
+        // 503 Backend Error
+        state.backend().fail.store(true, Ordering::Relaxed);
+        let r503 = handle_request(&state, &format!("/v1/c/{}", hex(B256::repeat_byte(0x01))), "");
+        assert_eq!(r503.status, 503);
+        assert_eq!(r503.header("Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(r503.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+    }
+
+    #[test]
+    #[ignore = "connects over 127.0.0.1 TCP loopback"]
+    fn multithread_http_server_serves_cors_and_shuts_down_cleanly() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (state, acct_root, _, _, _, _, _) = make_fixture();
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let handle = spawn_http(addr, 4, Arc::clone(&state)).unwrap();
+        let bound = handle.addr();
+
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .into();
+
+        // Verify live 200 and 404 responses carry CORS headers over TCP.
+        let ok_url = format!("http://{bound}/v1/a/-/{}", hex(acct_root));
+        let ok_resp = agent.get(&ok_url).call().unwrap();
+        assert_eq!(ok_resp.status().as_u16(), 200);
+        assert_eq!(
+            ok_resp.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert_eq!(
+            ok_resp.headers().get("access-control-expose-headers").and_then(|v| v.to_str().ok()),
+            Some("Cache-Control")
+        );
+
+        let nf_url = format!("http://{bound}/no-such-route");
+        let nf_resp = agent.get(&nf_url).call().unwrap();
+        assert_eq!(nf_resp.status().as_u16(), 404);
+        assert_eq!(
+            nf_resp.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert_eq!(
+            nf_resp.headers().get("access-control-expose-headers").and_then(|v| v.to_str().ok()),
+            Some("Cache-Control")
+        );
+
+        // Verify shutdown wakes and joins all 4 workers promptly without deadlocking.
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            handle.shutdown();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("HttpServerHandle::shutdown with 4 workers timed out (deadlock)");
     }
 }

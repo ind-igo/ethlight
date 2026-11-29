@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, warn};
@@ -25,8 +28,14 @@ pub const EMPTY_PAYLOAD_SHA256: &str =
 /// AWS service identifier for S3-compatible endpoints.
 pub const S3_SERVICE: &str = "s3";
 
-/// Maximum body size accepted by `get_object` (4 GiB, matching `PackPtr` 32-bit offsets).
+/// Maximum body size accepted by in-memory `get_object` (4 GiB, matching `PackPtr` 32-bit offsets).
 const MAX_OBJECT_BODY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Maximum body size accepted by streaming `get_object_to_file` (64 GiB).
+const MAX_STREAM_OBJECT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+
+/// Streaming I/O chunk size for `get_object_to_file` / `put_object_from_file` (64 KiB).
+const STREAM_IO_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Maximum error response body bytes read for diagnostic messages.
 const MAX_ERROR_SNIPPET_BYTES: u64 = 512;
@@ -40,8 +49,36 @@ const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 /// Default per-request HTTP timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
+/// Minimum assumed body transfer throughput (512 KiB/s) when sizing per-request body timeouts.
+const BODY_TIMEOUT_BYTES_PER_SEC: u64 = 512 * 1024;
+
+/// Upper cap for per-request body send/receive timeouts (10 minutes, sufficient for ~1 GiB packs/checkpoints).
+const MAX_BODY_TIMEOUT_SECS: u64 = 600;
+
+/// Threshold (1 MiB) below which 412-after-retry self-commit recovery GETs and compares exact bytes;
+/// larger objects verify via HEAD `Content-Length` + RFC 1321 MD5 `ETag` with zero body bandwidth.
+const SELF_COMMIT_GET_COMPARE_MAX_BYTES: u64 = 1024 * 1024;
+
 /// Default retry count for transient `429`/`5xx`/transport failures.
 pub const DEFAULT_MAX_RETRIES: usize = 3;
+
+/// Compute a bounded per-request send/receive body timeout proportional to `payload_bytes`.
+///
+/// Uses `timeout_secs.max(30) + payload_bytes / (512 KiB/s)`, capped at
+/// `600s.max(timeout_secs)` so large packs/checkpoints finish while stalled
+/// connections can never wedge HTTP workers or ingest threads forever.
+pub fn compute_body_timeout(timeout_secs: u64, payload_bytes: u64) -> Duration {
+    let base = timeout_secs.max(DEFAULT_TIMEOUT_SECS);
+    let cap = MAX_BODY_TIMEOUT_SECS.max(base);
+    let transfer_secs = payload_bytes / BODY_TIMEOUT_BYTES_PER_SEC;
+    Duration::from_secs(base.saturating_add(transfer_secs).min(cap))
+}
+
+/// Compute a bounded body receive timeout for full-object GET / streaming file downloads
+/// whose response length is not known until response headers arrive.
+pub fn compute_full_get_body_timeout(timeout_secs: u64) -> Duration {
+    Duration::from_secs(MAX_BODY_TIMEOUT_SECS.max(timeout_secs.max(DEFAULT_TIMEOUT_SECS)))
+}
 
 /// Configuration for [`S3ObjectStore`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -319,6 +356,189 @@ pub fn sha256_hex(data: &[u8]) -> String {
         return EMPTY_PAYLOAD_SHA256.to_owned();
     }
     hex::encode(Sha256::digest(data))
+}
+
+/// Compute lowercase hex SHA-256 of a file on disk using streaming 64 KiB chunks.
+pub fn sha256_file_hex(path: &Path) -> Result<(String, u64), StoreError> {
+    let mut file = File::open(path)
+        .map_err(|e| StoreError::Backend(format!("open {} for sha256: {e}", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; STREAM_IO_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| StoreError::Backend(format!("read {} for sha256: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    if total == 0 {
+        Ok((EMPTY_PAYLOAD_SHA256.to_owned(), 0))
+    } else {
+        Ok((hex::encode(hasher.finalize()), total))
+    }
+}
+
+/// Minimal pure-Rust RFC 1321 MD5 hasher for S3/R2 single-part `ETag` verification
+/// on large (`> 1 MiB`) 412-after-retry self-commit recovery (zero extra dependencies).
+struct Md5 {
+    state: [u32; 4],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Md5 {
+    fn new() -> Self {
+        Self {
+            state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
+        const S: [u32; 64] = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+            5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+            4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        ];
+        const K: [u32; 64] = [
+            0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
+            0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
+            0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
+            0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
+            0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
+            0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
+            0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
+            0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
+            0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
+            0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
+            0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
+            0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
+            0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
+            0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
+            0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
+            0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
+        ];
+
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            let o = i * 4;
+            *word = u32::from_le_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
+        }
+
+        let [mut a, mut b, mut c, mut d] = *state;
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let next_b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = d;
+            d = c;
+            c = b;
+            b = next_b;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().expect("slice len >= 64");
+            Self::compress(&mut self.state, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 16] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_le_bytes());
+        Self::compress(&mut self.state, &self.buf);
+
+        let mut out = [0u8; 16];
+        for (i, w) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Compute lowercase hex RFC 1321 MD5 of `data`.
+pub fn md5_hex(data: &[u8]) -> String {
+    let mut hasher = Md5::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+/// Compute lowercase hex RFC 1321 MD5 of a file on disk using streaming 64 KiB chunks.
+pub fn md5_file_hex(path: &Path) -> Result<(String, u64), StoreError> {
+    let mut file = File::open(path)
+        .map_err(|e| StoreError::Backend(format!("open {} for md5: {e}", path.display())))?;
+    let mut hasher = Md5::new();
+    let mut buf = [0u8; STREAM_IO_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| StoreError::Backend(format!("read {} for md5: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+fn etag_matches_md5(etag: &str, expected_md5_hex: &str) -> bool {
+    let trimmed = etag.trim();
+    if trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        return false;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    unquoted.len() == 32 && unquoted.eq_ignore_ascii_case(expected_md5_hex)
 }
 
 /// AWS SigV4 RFC 3986 percent-encoding.
@@ -809,6 +1029,9 @@ pub struct S3ObjectStore {
     normalized_prefix: String,
     agent: ureq::Agent,
     retry_base_delay: Duration,
+    gets: AtomicU64,
+    puts: AtomicU64,
+    errors: AtomicU64,
 }
 
 const _: fn() = || {
@@ -834,6 +1057,7 @@ impl S3ObjectStore {
         let normalized_prefix = normalize_prefix(&config.prefix);
         let connect_timeout = Duration::from_secs(10.min(config.timeout_secs));
         let recv_resp_timeout = Duration::from_secs(config.timeout_secs);
+        let default_body_timeout = compute_body_timeout(config.timeout_secs, 0);
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -841,8 +1065,8 @@ impl S3ObjectStore {
             .timeout_global(None)
             .timeout_connect(Some(connect_timeout))
             .timeout_recv_response(Some(recv_resp_timeout))
-            .timeout_send_body(None)
-            .timeout_recv_body(None)
+            .timeout_send_body(Some(default_body_timeout))
+            .timeout_recv_body(Some(default_body_timeout))
             .build()
             .into();
 
@@ -852,6 +1076,9 @@ impl S3ObjectStore {
             normalized_prefix,
             agent,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            gets: AtomicU64::new(0),
+            puts: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
         })
     }
 
@@ -872,6 +1099,9 @@ impl S3ObjectStore {
             normalized_prefix,
             agent,
             retry_base_delay: Duration::ZERO,
+            gets: AtomicU64::new(0),
+            puts: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
         })
     }
 
@@ -967,6 +1197,20 @@ impl S3ObjectStore {
         &self,
         op: S3Op,
         key: &str,
+        attempt_fn: F,
+    ) -> Result<T, StoreError>
+    where
+        F: FnMut() -> Result<T, AttemptError>,
+    {
+        let mut retried = false;
+        self.execute_with_retry_tracking(op, key, &mut retried, attempt_fn)
+    }
+
+    fn execute_with_retry_tracking<T, F>(
+        &self,
+        op: S3Op,
+        key: &str,
+        retried: &mut bool,
         mut attempt_fn: F,
     ) -> Result<T, StoreError>
     where
@@ -976,17 +1220,24 @@ impl S3ObjectStore {
         for attempt in 0..max_attempts {
             match attempt_fn() {
                 Ok(v) => return Ok(v),
-                Err(AttemptError::Fatal(e)) => return Err(e),
+                Err(AttemptError::Fatal(e)) => {
+                    if matches!(e, StoreError::Backend(_)) {
+                        self.errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Err(e);
+                }
                 Err(AttemptError::Retryable {
                     message,
                     retry_after_secs,
                 }) => {
                     if attempt + 1 >= max_attempts {
+                        self.errors.fetch_add(1, Ordering::Relaxed);
                         warn!(?op, key, attempts = max_attempts, error = %message, "S3 request exhausted retries");
                         return Err(StoreError::Backend(format!(
                             "S3 {op:?} failed after {max_attempts} attempt(s): {message}"
                         )));
                     }
+                    *retried = true;
                     let delay = compute_backoff(self.retry_base_delay, attempt, retry_after_secs);
                     debug!(
                         ?op,
@@ -1010,6 +1261,7 @@ impl S3ObjectStore {
         method: &str,
         target: &ResolvedTarget,
         signed: &SignedRequest,
+        recv_body_timeout: Option<Duration>,
     ) -> Result<ureq::http::Response<ureq::Body>, AttemptError> {
         let mut req = match method {
             "GET" => self.agent.get(&target.url),
@@ -1021,6 +1273,9 @@ impl S3ObjectStore {
                 ))));
             }
         };
+        if let Some(dur) = recv_body_timeout {
+            req = req.config().timeout_recv_body(Some(dur)).build();
+        }
         for (k, v) in &signed.headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -1033,12 +1288,219 @@ impl S3ObjectStore {
         signed: &SignedRequest,
         body: &[u8],
     ) -> Result<ureq::http::Response<ureq::Body>, AttemptError> {
-        let mut req = self.agent.put(&target.url);
+        let send_timeout = compute_body_timeout(self.config.timeout_secs, body.len() as u64);
+        let recv_timeout = compute_body_timeout(self.config.timeout_secs, 0);
+        let mut req = self
+            .agent
+            .put(&target.url)
+            .config()
+            .timeout_send_body(Some(send_timeout))
+            .timeout_recv_body(Some(recv_timeout))
+            .build();
         for (k, v) in &signed.headers {
             req = req.header(k.as_str(), v.as_str());
         }
         req.send(body).map_err(map_ureq_error)
     }
+
+    fn send_put_file(
+        &self,
+        target: &ResolvedTarget,
+        signed: &SignedRequest,
+        src: &Path,
+        file_len: u64,
+    ) -> Result<ureq::http::Response<ureq::Body>, AttemptError> {
+        let file = File::open(src).map_err(|e| {
+            AttemptError::Fatal(StoreError::Backend(format!(
+                "open {} for PUT: {e}",
+                src.display()
+            )))
+        })?;
+        let send_timeout = compute_body_timeout(self.config.timeout_secs, file_len);
+        let recv_timeout = compute_body_timeout(self.config.timeout_secs, 0);
+        let mut req = self
+            .agent
+            .put(&target.url)
+            .config()
+            .timeout_send_body(Some(send_timeout))
+            .timeout_recv_body(Some(recv_timeout))
+            .build();
+        for (k, v) in &signed.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        req.send(file).map_err(map_ureq_error)
+    }
+
+    fn head_metadata(&self, key: &str) -> Result<(u64, String), StoreError> {
+        let target = self.resolve_target(key)?;
+        self.execute_with_retry(S3Op::Head, key, || {
+            let signed = self.sign_for_target("HEAD", &target, &[], EMPTY_PAYLOAD_SHA256);
+            let mut resp = self.send_without_body("HEAD", &target, &signed, None)?;
+            check_status(S3Op::Head, key, &mut resp)?;
+
+            let len_str = header_str(&resp, "content-length").ok_or_else(|| {
+                AttemptError::Fatal(StoreError::Backend(format!(
+                    "HEAD {key} missing Content-Length header"
+                )))
+            })?;
+            let len = len_str.parse::<u64>().map_err(|e| {
+                AttemptError::Fatal(StoreError::Backend(format!(
+                    "HEAD {key} invalid Content-Length '{len_str}': {e}"
+                )))
+            })?;
+            let etag = header_str(&resp, "etag").unwrap_or_default();
+            Ok((len, etag))
+        })
+    }
+
+    fn execute_put(
+        &self,
+        key: &str,
+        payload: PutPayload<'_>,
+        payload_sha256: &str,
+        cond: PutCondition<'_>,
+    ) -> Result<String, StoreError> {
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        let target = self.resolve_target(key)?;
+        let (op, cond_header) = match cond {
+            PutCondition::Unconditional => (S3Op::Put, None),
+            PutCondition::IfNoneMatch => (S3Op::PutConditional, Some(("if-none-match", "*"))),
+            PutCondition::IfMatch(etag) => (S3Op::PutConditional, Some(("if-match", etag))),
+        };
+
+        let mut retried = false;
+        let res = self.execute_with_retry_tracking(op, key, &mut retried, || {
+            let extra_buf: [(&str, &str); 1];
+            let extra: &[(&str, &str)] = match cond_header {
+                Some(h) => {
+                    extra_buf = [h];
+                    &extra_buf
+                }
+                None => &[],
+            };
+            let signed = self.sign_for_target("PUT", &target, extra, payload_sha256);
+            let mut resp = match payload {
+                PutPayload::Bytes(b) => self.send_put(&target, &signed, b)?,
+                PutPayload::File(path, len) => self.send_put_file(&target, &signed, path, len)?,
+            };
+            check_status(op, key, &mut resp)?;
+            header_str(&resp, "etag")
+                .filter(|e| !e.is_empty())
+                .ok_or_else(|| {
+                    AttemptError::Fatal(StoreError::Backend(
+                        "S3 PUT response missing ETag".into(),
+                    ))
+                })
+        });
+
+        match res {
+            Err(StoreError::PreconditionFailed(ref detail))
+                if retried && matches!(cond, PutCondition::IfNoneMatch) =>
+            {
+                self.verify_landed_if_none_match(key, payload, detail)
+            }
+            other => other,
+        }
+    }
+
+    fn verify_landed_if_none_match(
+        &self,
+        key: &str,
+        payload: PutPayload<'_>,
+        orig_detail: &str,
+    ) -> Result<String, StoreError> {
+        let local_len = payload.len();
+        if local_len <= SELF_COMMIT_GET_COMPARE_MAX_BYTES {
+            let remote = self.get_object(key).map_err(|e| {
+                StoreError::Backend(format!(
+                    "conditional PUT 412 after retry on {key} ({orig_detail}); GET verification failed: {e}"
+                ))
+            })?;
+            let matches = match payload {
+                PutPayload::Bytes(b) => remote.bytes == b,
+                PutPayload::File(path, _) => {
+                    let local_bytes = std::fs::read(path).map_err(|e| {
+                        StoreError::Backend(format!(
+                            "read {} to verify landed PUT for {key}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    remote.bytes == local_bytes
+                }
+            };
+            if matches {
+                if remote.etag.is_empty() {
+                    return Err(StoreError::Backend(format!(
+                        "landed PUT verified for {key} but GET response missing ETag"
+                    )));
+                }
+                debug!(
+                    key,
+                    etag = %remote.etag,
+                    "recovered landed If-None-Match PUT after transient retry"
+                );
+                return Ok(remote.etag);
+            }
+            return Err(StoreError::PreconditionFailed(format!(
+                "{orig_detail} (remote object bytes differ from local payload)"
+            )));
+        }
+
+        // Large payload (> 1 MiB): verify via HEAD Content-Length + RFC 1321 MD5 ETag
+        // so recovering a 1 GiB pack/checkpoint costs zero download bandwidth.
+        let local_md5 = match payload {
+            PutPayload::Bytes(b) => md5_hex(b),
+            PutPayload::File(path, _) => {
+                let (digest, actual_len) = md5_file_hex(path)?;
+                if actual_len != local_len {
+                    return Err(StoreError::Backend(format!(
+                        "file {} changed size during PUT verification ({local_len} -> {actual_len})",
+                        path.display()
+                    )));
+                }
+                digest
+            }
+        };
+        let (remote_len, remote_etag) = self.head_metadata(key).map_err(|e| {
+            StoreError::Backend(format!(
+                "conditional PUT 412 after retry on {key} ({orig_detail}); HEAD verification failed: {e}"
+            ))
+        })?;
+        if remote_len == local_len && etag_matches_md5(&remote_etag, &local_md5) {
+            debug!(
+                key,
+                etag = %remote_etag,
+                len = remote_len,
+                "recovered landed large If-None-Match PUT via HEAD MD5 ETag"
+            );
+            return Ok(remote_etag);
+        }
+        Err(StoreError::PreconditionFailed(format!(
+            "{orig_detail} (remote HEAD len={remote_len} etag={remote_etag} did not match local len={local_len} md5={local_md5})"
+        )))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PutPayload<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path, u64),
+}
+
+impl PutPayload<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            PutPayload::Bytes(b) => b.len() as u64,
+            PutPayload::File(_, len) => *len,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PutCondition<'a> {
+    Unconditional,
+    IfNoneMatch,
+    IfMatch(&'a str),
 }
 
 enum AttemptError {
@@ -1088,10 +1550,12 @@ fn check_status(
 
 impl ObjectStore for S3ObjectStore {
     fn get_object(&self, key: &str) -> Result<ObjectBytes, StoreError> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
         let target = self.resolve_target(key)?;
+        let recv_timeout = compute_full_get_body_timeout(self.config.timeout_secs);
         self.execute_with_retry(S3Op::Get, key, || {
             let signed = self.sign_for_target("GET", &target, &[], EMPTY_PAYLOAD_SHA256);
-            let mut resp = self.send_without_body("GET", &target, &signed)?;
+            let mut resp = self.send_without_body("GET", &target, &signed, Some(recv_timeout))?;
             check_status(S3Op::Get, key, &mut resp)?;
 
             let etag = header_str(&resp, "etag").unwrap_or_default();
@@ -1106,6 +1570,7 @@ impl ObjectStore for S3ObjectStore {
     }
 
     fn get_range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>, StoreError> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
         // Validate key resolution even for zero-length reads.
         let target = self.resolve_target(key)?;
         if len == 0 {
@@ -1114,11 +1579,12 @@ impl ObjectStore for S3ObjectStore {
         let range_header = format_range_header(offset, len)?;
         let expected_len = len as usize;
         let expected_end = offset + len - 1;
+        let recv_timeout = compute_body_timeout(self.config.timeout_secs, len);
 
         self.execute_with_retry(S3Op::GetRange, key, || {
             let extra = [("range", range_header.as_str())];
             let signed = self.sign_for_target("GET", &target, &extra, EMPTY_PAYLOAD_SHA256);
-            let mut resp = self.send_without_body("GET", &target, &signed)?;
+            let mut resp = self.send_without_body("GET", &target, &signed, Some(recv_timeout))?;
             check_status(S3Op::GetRange, key, &mut resp)?;
 
             if let Some(cr) = header_str(&resp, "content-range") {
@@ -1151,21 +1617,8 @@ impl ObjectStore for S3ObjectStore {
     }
 
     fn put_object(&self, key: &str, body: Vec<u8>) -> Result<String, StoreError> {
-        let target = self.resolve_target(key)?;
         let payload_sha256 = sha256_hex(&body);
-
-        self.execute_with_retry(S3Op::Put, key, || {
-            let signed = self.sign_for_target("PUT", &target, &[], &payload_sha256);
-            let mut resp = self.send_put(&target, &signed, &body)?;
-            check_status(S3Op::Put, key, &mut resp)?;
-            header_str(&resp, "etag")
-                .filter(|e| !e.is_empty())
-                .ok_or_else(|| {
-                    AttemptError::Fatal(StoreError::Backend(
-                        "S3 PUT response missing ETag".into(),
-                    ))
-                })
-        })
+        self.execute_put(key, PutPayload::Bytes(&body), &payload_sha256, PutCondition::Unconditional)
     }
 
     fn put_conditional(
@@ -1174,56 +1627,129 @@ impl ObjectStore for S3ObjectStore {
         body: Vec<u8>,
         if_match: Option<&str>,
     ) -> Result<String, StoreError> {
-        let target = self.resolve_target(key)?;
         let payload_sha256 = sha256_hex(&body);
-        let cond_header: (&str, &str) = match if_match {
-            None => ("if-none-match", "*"),
-            Some(etag) => ("if-match", etag),
+        let cond = match if_match {
+            None => PutCondition::IfNoneMatch,
+            Some(etag) => PutCondition::IfMatch(etag),
         };
-
-        self.execute_with_retry(S3Op::PutConditional, key, || {
-            let extra = [cond_header];
-            let signed = self.sign_for_target("PUT", &target, &extra, &payload_sha256);
-            let mut resp = self.send_put(&target, &signed, &body)?;
-            check_status(S3Op::PutConditional, key, &mut resp)?;
-            header_str(&resp, "etag")
-                .filter(|e| !e.is_empty())
-                .ok_or_else(|| {
-                    AttemptError::Fatal(StoreError::Backend(
-                        "S3 PUT response missing ETag".into(),
-                    ))
-                })
-        })
+        self.execute_put(key, PutPayload::Bytes(&body), &payload_sha256, cond)
     }
 
     fn delete_object(&self, key: &str) -> Result<(), StoreError> {
         let target = self.resolve_target(key)?;
         self.execute_with_retry(S3Op::Delete, key, || {
             let signed = self.sign_for_target("DELETE", &target, &[], EMPTY_PAYLOAD_SHA256);
-            let mut resp = self.send_without_body("DELETE", &target, &signed)?;
+            let mut resp = self.send_without_body("DELETE", &target, &signed, None)?;
             check_status(S3Op::Delete, key, &mut resp)?;
             Ok(())
         })
     }
 
     fn head_len(&self, key: &str) -> Result<u64, StoreError> {
-        let target = self.resolve_target(key)?;
-        self.execute_with_retry(S3Op::Head, key, || {
-            let signed = self.sign_for_target("HEAD", &target, &[], EMPTY_PAYLOAD_SHA256);
-            let mut resp = self.send_without_body("HEAD", &target, &signed)?;
-            check_status(S3Op::Head, key, &mut resp)?;
+        self.head_metadata(key).map(|(len, _)| len)
+    }
 
-            let len_str = header_str(&resp, "content-length").ok_or_else(|| {
+    fn get_object_to_file(&self, key: &str, dest: &Path) -> Result<String, StoreError> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        let target = self.resolve_target(key)?;
+        let recv_timeout = compute_full_get_body_timeout(self.config.timeout_secs);
+        self.execute_with_retry(S3Op::Get, key, || {
+            let signed = self.sign_for_target("GET", &target, &[], EMPTY_PAYLOAD_SHA256);
+            let mut resp = self.send_without_body("GET", &target, &signed, Some(recv_timeout))?;
+            check_status(S3Op::Get, key, &mut resp)?;
+
+            let etag = header_str(&resp, "etag").unwrap_or_default();
+            let expected_len = header_str(&resp, "content-length").and_then(|v| v.parse::<u64>().ok());
+
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(dest)
+                .map_err(|e| {
+                    AttemptError::Fatal(StoreError::Backend(format!(
+                        "create {} for streaming GET: {e}",
+                        dest.display()
+                    )))
+                })?;
+            let mut writer = BufWriter::with_capacity(STREAM_IO_CHUNK_BYTES, file);
+            let mut reader = resp.into_body().into_reader();
+            let mut buf = [0u8; STREAM_IO_CHUNK_BYTES];
+            let mut written = 0u64;
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) => {
+                        return Err(AttemptError::Retryable {
+                            message: format!("stream read {key}: {e}"),
+                            retry_after_secs: None,
+                        });
+                    }
+                };
+                written = written.saturating_add(n as u64);
+                if written > MAX_STREAM_OBJECT_BYTES {
+                    return Err(AttemptError::Fatal(StoreError::Backend(format!(
+                        "streaming GET {key} exceeded {MAX_STREAM_OBJECT_BYTES} bytes"
+                    ))));
+                }
+                writer.write_all(&buf[..n]).map_err(|e| {
+                    AttemptError::Fatal(StoreError::Backend(format!(
+                        "write {}: {e}",
+                        dest.display()
+                    )))
+                })?;
+            }
+            writer.flush().map_err(|e| {
                 AttemptError::Fatal(StoreError::Backend(format!(
-                    "HEAD {key} missing Content-Length header"
+                    "flush {}: {e}",
+                    dest.display()
                 )))
             })?;
-            len_str.parse::<u64>().map_err(|e| {
-                AttemptError::Fatal(StoreError::Backend(format!(
-                    "HEAD {key} invalid Content-Length '{len_str}': {e}"
-                )))
-            })
+            if let Some(exp) = expected_len {
+                if written != exp {
+                    return Err(AttemptError::Retryable {
+                        message: format!(
+                            "truncated stream GET {key}: got {written} bytes, expected {exp}"
+                        ),
+                        retry_after_secs: None,
+                    });
+                }
+            }
+            Ok(etag)
         })
+    }
+
+    fn put_object_from_file(&self, key: &str, src: &Path) -> Result<String, StoreError> {
+        let (payload_sha256, file_len) = sha256_file_hex(src)?;
+        self.execute_put(
+            key,
+            PutPayload::File(src, file_len),
+            &payload_sha256,
+            PutCondition::Unconditional,
+        )
+    }
+
+    fn put_conditional_from_file(
+        &self,
+        key: &str,
+        src: &Path,
+        if_match: Option<&str>,
+    ) -> Result<String, StoreError> {
+        let (payload_sha256, file_len) = sha256_file_hex(src)?;
+        let cond = match if_match {
+            None => PutCondition::IfNoneMatch,
+            Some(etag) => PutCondition::IfMatch(etag),
+        };
+        self.execute_put(key, PutPayload::File(src, file_len), &payload_sha256, cond)
+    }
+
+    fn stats(&self) -> (u64, u64, u64) {
+        (
+            self.gets.load(Ordering::Relaxed),
+            self.puts.load(Ordering::Relaxed),
+            self.errors.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -1914,6 +2440,35 @@ mod tests {
             store.get_object("packs/00000001.pack"),
             Err(StoreError::NotFound("packs/00000001.pack".into()))
         );
+
+        // 7. Streaming file PUT (unconditional + conditional) & streaming file GET + stats()
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("upload.bin");
+        let dst = dir.path().join("download.bin");
+        let payload: Vec<u8> = (0..(200 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src, &payload).unwrap();
+
+        let (g0, p0, e0) = store.stats();
+        assert!(g0 > 0 && p0 > 0 && e0 > 0, "expected real S3 counters: ({g0}, {p0}, {e0})");
+
+        let etag_stream = store.put_object_from_file("stream/obj1.bin", &src).unwrap();
+        assert!(!etag_stream.is_empty());
+        let etag_get = store.get_object_to_file("stream/obj1.bin", &dst).unwrap();
+        assert_eq!(etag_get, etag_stream);
+        assert_eq!(std::fs::read(&dst).unwrap(), payload);
+
+        let etag_cond = store
+            .put_conditional_from_file("stream/cond.bin", &src, None)
+            .unwrap();
+        assert!(!etag_cond.is_empty());
+        assert!(matches!(
+            store.put_conditional_from_file("stream/cond.bin", &src, None),
+            Err(StoreError::PreconditionFailed(_))
+        ));
+
+        let (g1, p1, _e1) = store.stats();
+        assert_eq!(g1, g0 + 1);
+        assert_eq!(p1, p0 + 3);
     }
 
     #[test]
@@ -1963,5 +2518,261 @@ mod tests {
         let store = S3ObjectStore::with_agent(cfg, agent).unwrap();
         let err = store.probe_conditional_put().unwrap_err();
         assert!(matches!(err, StoreError::Backend(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn rfc1321_md5_vectors_and_etag_matching() {
+        // Official RFC 1321 §A.5 test vectors.
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"a"), "0cc175b9c0f1b6a831c399e269772661");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(md5_hex(b"message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
+        assert_eq!(
+            md5_hex(b"abcdefghijklmnopqrstuvwxyz"),
+            "c3fcd3d76192e4007dfb496cca67e13b"
+        );
+        assert_eq!(
+            md5_hex(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),
+            "d174ab98d277d9f5a5611c2c9f419d9f"
+        );
+        assert_eq!(
+            md5_hex(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"),
+            "57edf4a22be3c955ac49da2e2107b67a"
+        );
+
+        // Streaming file MD5 across multiple 64 KiB chunks matches in-memory md5_hex.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunked.bin");
+        let data: Vec<u8> = (0..(150 * 1024 + 37)).map(|i| ((i * 31) & 0xff) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let (file_md5, file_len) = md5_file_hex(&path).unwrap();
+        assert_eq!(file_len, data.len() as u64);
+        assert_eq!(file_md5, md5_hex(&data));
+
+        let digest = "900150983cd24fb0d6963f7d28e17f72";
+        assert!(etag_matches_md5(&format!("\"{digest}\""), digest));
+        assert!(etag_matches_md5(digest, digest));
+        assert!(etag_matches_md5(&format!("\"{}\"", digest.to_uppercase()), digest));
+        assert!(!etag_matches_md5(&format!("W/\"{digest}\""), digest));
+        assert!(!etag_matches_md5(&format!("\"{digest}-2\""), digest));
+        assert!(!etag_matches_md5("", digest));
+    }
+
+    #[test]
+    fn body_timeout_scales_with_payload_and_is_bounded() {
+        // Minimum baseline of 30s even when timeout_secs < 30.
+        assert_eq!(compute_body_timeout(5, 0), Duration::from_secs(30));
+        assert_eq!(compute_body_timeout(30, 0), Duration::from_secs(30));
+        // 10 MiB / (512 KiB/s) = 20s -> 30 + 20 = 50s.
+        assert_eq!(compute_body_timeout(30, 10 * 1024 * 1024), Duration::from_secs(50));
+        // 1 GiB is capped at 600s (never unbounded).
+        assert_eq!(compute_body_timeout(30, 1024 * 1024 * 1024), Duration::from_secs(600));
+        // Explicit operator timeout_secs > 600 is honored rather than truncated down.
+        assert_eq!(compute_body_timeout(900, 0), Duration::from_secs(900));
+        assert_eq!(compute_full_get_body_timeout(30), Duration::from_secs(600));
+        assert_eq!(compute_full_get_body_timeout(900), Duration::from_secs(900));
+
+        // S3ObjectStore::new builds an agent with finite non-None body timeouts.
+        let cfg = S3ClientConfig::new(
+            "http://127.0.0.1:9000",
+            "test-bucket",
+            "auto",
+            "ak",
+            "sk",
+        );
+        let store = S3ObjectStore::new(cfg).unwrap();
+        let timeouts = store.agent.config().timeouts();
+        assert_eq!(timeouts.send_body, Some(Duration::from_secs(30)));
+        assert_eq!(timeouts.recv_body, Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn put_conditional_recovers_landed_write_on_412_after_retry() {
+        #[derive(Default)]
+        struct Retry412State {
+            objects: HashMap<String, (Vec<u8>, String)>,
+            put_attempts: HashMap<String, usize>,
+            get_calls: usize,
+            head_calls: usize,
+        }
+
+        struct Retry412Mock {
+            state: Arc<Mutex<Retry412State>>,
+        }
+
+        fn build_resp(
+            status: u16,
+            headers: &[(&str, &str)],
+            body: Vec<u8>,
+        ) -> ureq::http::Response<ureq::Body> {
+            let mut b = ureq::http::Response::builder().status(status);
+            for (k, v) in headers {
+                b = b.header(*k, *v);
+            }
+            b.body(ureq::Body::builder().data(body)).unwrap()
+        }
+
+        impl ureq::middleware::Middleware for Retry412Mock {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _next: ureq::middleware::MiddlewareNext,
+            ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let (parts, send_body) = req.into_parts();
+                let method = parts.method.as_str().to_owned();
+                let path = parts.uri.path().to_owned();
+                let mut body = Vec::new();
+                send_body.into_reader().read_to_end(&mut body).unwrap();
+
+                let mut g = self.state.lock().unwrap();
+                match method.as_str() {
+                    "PUT" => {
+                        let attempt = g.put_attempts.entry(path.clone()).or_insert(0);
+                        *attempt += 1;
+                        let n = *attempt;
+
+                        // Scenario A & C: attempt 1 ACTUALLY commits the object, then response is lost (Timeout)!
+                        if (path.ends_with("/small-landed")
+                            || path.ends_with("/large-landed")
+                            || path.ends_with("/large-file-landed"))
+                            && n == 1
+                        {
+                            let etag = format!("\"{}\"", md5_hex(&body));
+                            g.objects.insert(path, (body, etag));
+                            return Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse));
+                        }
+
+                        // Scenario B: attempt 1 times out WITHOUT committing, and another writer lands different bytes.
+                        if path.ends_with("/small-other-writer") && n == 1 {
+                            let other = b"written-by-another-process".to_vec();
+                            let etag = format!("\"{}\"", md5_hex(&other));
+                            g.objects.insert(path, (other, etag));
+                            return Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse));
+                        }
+
+                        // Scenario D: large object times out on attempt 1, another writer commits same length but different bytes.
+                        if path.ends_with("/large-other-writer") && n == 1 {
+                            let mut other = body.clone();
+                            other[0] ^= 0xff;
+                            let etag = format!("\"{}\"", md5_hex(&other));
+                            g.objects.insert(path, (other, etag));
+                            return Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse));
+                        }
+
+                        // Standard If-None-Match: * handling.
+                        if parts
+                            .headers
+                            .get("if-none-match")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("*")
+                            && g.objects.contains_key(&path)
+                        {
+                            return Ok(build_resp(412, &[], b"PreconditionFailed".to_vec()));
+                        }
+
+                        let etag = format!("\"{}\"", md5_hex(&body));
+                        g.objects.insert(path, (body, etag.clone()));
+                        Ok(build_resp(200, &[("ETag", etag.as_str())], Vec::new()))
+                    }
+                    "GET" => {
+                        g.get_calls += 1;
+                        match g.objects.get(&path) {
+                            Some((data, etag)) => {
+                                Ok(build_resp(200, &[("ETag", etag.as_str())], data.clone()))
+                            }
+                            None => Ok(build_resp(404, &[], Vec::new())),
+                        }
+                    }
+                    "HEAD" => {
+                        g.head_calls += 1;
+                        match g.objects.get(&path) {
+                            Some((data, etag)) => {
+                                let len_s = data.len().to_string();
+                                Ok(build_resp(
+                                    200,
+                                    &[("Content-Length", len_s.as_str()), ("ETag", etag.as_str())],
+                                    Vec::new(),
+                                ))
+                            }
+                            None => Ok(build_resp(404, &[], Vec::new())),
+                        }
+                    }
+                    _ => Ok(build_resp(405, &[], Vec::new())),
+                }
+            }
+        }
+
+        let state = Arc::new(Mutex::new(Retry412State::default()));
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .middleware(Retry412Mock {
+                state: Arc::clone(&state),
+            })
+            .build()
+            .into();
+        let cfg = S3ClientConfig::new(
+            "http://127.0.0.1:9000",
+            "test-bucket",
+            "auto",
+            "ak",
+            "sk",
+        )
+        .with_max_retries(2);
+        let store = S3ObjectStore::with_agent(cfg, agent).unwrap();
+
+        // 1. Small body (<= 1 MiB) landed on attempt 1 then timed out -> attempt 2 gets 412 -> GET-verified Ok!
+        let small = b"small-pack-manifest-v1".to_vec();
+        let expected_small_etag = format!("\"{}\"", md5_hex(&small));
+        let etag = store
+            .put_conditional("small-landed", small.clone(), None)
+            .expect("should recover landed small write after timeout + 412");
+        assert_eq!(etag, expected_small_etag);
+        assert_eq!(state.lock().unwrap().get_calls, 1);
+
+        // 2. Immediate 412 on attempt 1 (retried == false) MUST still fail even if bytes are identical!
+        assert!(matches!(
+            store.put_conditional("small-landed", small.clone(), None),
+            Err(StoreError::PreconditionFailed(_))
+        ));
+
+        // 3. Small body where another writer landed different bytes -> MUST return PreconditionFailed!
+        assert!(matches!(
+            store.put_conditional("small-other-writer", b"my-payload".to_vec(), None),
+            Err(StoreError::PreconditionFailed(_))
+        ));
+
+        // 4. Large body (> 1 MiB) landed on attempt 1 -> attempt 2 gets 412 -> HEAD MD5-verified Ok with ZERO GETs!
+        let large: Vec<u8> = (0..(1024 * 1024 + 4096)).map(|i| (i % 251) as u8).collect();
+        let expected_large_etag = format!("\"{}\"", md5_hex(&large));
+        let gets_before = state.lock().unwrap().get_calls;
+        let heads_before = state.lock().unwrap().head_calls;
+        let large_etag = store
+            .put_conditional("large-landed", large.clone(), None)
+            .expect("should recover landed large write via HEAD MD5 ETag");
+        assert_eq!(large_etag, expected_large_etag);
+        assert_eq!(
+            state.lock().unwrap().get_calls,
+            gets_before,
+            "large payload recovery must not download object body"
+        );
+        assert_eq!(state.lock().unwrap().head_calls, heads_before + 1);
+
+        // 5. Large file via `put_conditional_from_file` -> HEAD MD5-verified Ok with ZERO GETs!
+        let dir = tempfile::tempdir().unwrap();
+        let large_path = dir.path().join("pack.bin");
+        std::fs::write(&large_path, &large).unwrap();
+        let file_etag = store
+            .put_conditional_from_file("large-file-landed", &large_path, None)
+            .expect("should recover landed large file PUT via HEAD MD5 ETag");
+        assert_eq!(file_etag, expected_large_etag);
+        assert_eq!(state.lock().unwrap().get_calls, gets_before);
+        assert_eq!(state.lock().unwrap().head_calls, heads_before + 2);
+
+        // 6. Large body where another writer landed same-length different bytes -> MUST fail PreconditionFailed!
+        assert!(matches!(
+            store.put_conditional("large-other-writer", large, None),
+            Err(StoreError::PreconditionFailed(_))
+        ));
     }
 }

@@ -7,8 +7,8 @@
 //! origin builds the same bytes for the same hash.
 
 use alloy_primitives::{keccak256, Bytes, B256};
-use alloy_rlp::Decodable;
 use alloy_trie::{nodes::TrieNode, Nibbles, EMPTY_ROOT_HASH};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// B in the spec: the most node bytes a tile holds, its root included
@@ -30,18 +30,30 @@ pub type Ref = (Nibbles, B256);
 /// child (under 32 bytes) can't hold a 33-byte reference, so nothing under
 /// it is hashed.
 pub fn children(at: &Nibbles, node: &[u8]) -> Result<Vec<Ref>, alloy_rlp::Error> {
-    Ok(match TrieNode::decode(&mut &node[..])? {
-        TrieNode::Branch(b) => b
-            .as_ref()
-            .children()
-            .filter_map(|(i, c)| {
-                let h = c?.as_hash()?;
-                let mut p = *at;
-                p.push(i);
-                Some((p, h))
-            })
-            .collect(),
-        TrieNode::Extension(e) => e.child.as_hash().map(|h| (at.join(&e.key), h)).into_iter().collect(),
+    Ok(match alloy_rlp::decode_exact::<TrieNode>(node)? {
+        TrieNode::Branch(b) => {
+            let mut out = Vec::new();
+            for (i, c) in b.as_ref().children() {
+                if let Some(h) = c.and_then(|c| c.as_hash()) {
+                    if at.len() >= 64 {
+                        return Err(alloy_rlp::Error::Custom("trie path exceeds 64 nibbles"));
+                    }
+                    let mut p = *at;
+                    p.push(i);
+                    out.push((p, h));
+                }
+            }
+            out
+        }
+        TrieNode::Extension(e) => match e.child.as_hash() {
+            Some(h) => {
+                if at.len().saturating_add(e.key.len()) > 64 {
+                    return Err(alloy_rlp::Error::Custom("trie path exceeds 64 nibbles"));
+                }
+                vec![(at.join(&e.key), h)]
+            }
+            None => vec![],
+        },
         TrieNode::Leaf(_) | TrieNode::EmptyRoot => vec![],
     })
 }
@@ -110,8 +122,9 @@ impl Tile {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let v: Vec<Bytes> = self.nodes.iter().cloned().map(Bytes::from).collect();
-        alloy_rlp::encode(&v)
+        let mut out = Vec::with_capacity(self.bytes().saturating_add(self.nodes.len() * 3).saturating_add(4));
+        alloy_rlp::encode_list::<Vec<u8>, [u8]>(&self.nodes, &mut out);
+        out
     }
 }
 
@@ -119,16 +132,16 @@ impl Tile {
 /// levels while the tile's node bytes stay within `max`.
 pub fn build(src: &impl Source, at: Nibbles, root: B256, max: usize) -> Result<Tile, BuildError> {
     let mut nodes = Vec::new();
-    let mut bytes = 0;
+    let mut bytes = 0usize;
     let mut level = vec![(at, root)];
     loop {
         // A level that can't fit even at its smallest isn't read at all.
-        if !nodes.is_empty() && bytes + level.len() * MIN_NODE > max {
+        if !nodes.is_empty() && bytes.saturating_add(level.len().saturating_mul(MIN_NODE)) > max {
             return Ok(Tile { nodes, below: level });
         }
         let mut got = Vec::with_capacity(level.len());
-        let mut add = 0;
-        for chunk in level.chunks(CHUNK) {
+        let mut add = 0usize;
+        for (chunk_idx, chunk) in level.chunks(CHUNK).enumerate() {
             let ns = src.nodes(chunk)?;
             if ns.len() != chunk.len() {
                 return Err(BuildError::Backend(format!(
@@ -137,21 +150,28 @@ pub fn build(src: &impl Source, at: Nibbles, root: B256, max: usize) -> Result<T
                     chunk.len()
                 )));
             }
-            for ((p, h), n) in chunk.iter().zip(ns) {
+            let processed_before = chunk_idx * CHUNK;
+            for (off, ((p, h), n)) in chunk.iter().zip(ns).enumerate() {
                 let n = n.filter(|n| keccak256(n) == *h).ok_or(BuildError::Missing(*p, *h))?;
-                add += n.len();
+                add = add.saturating_add(n.len());
                 got.push(n);
-            }
-            // Stop reading as soon as the level can't fit.
-            if !nodes.is_empty() && bytes + add > max {
-                return Ok(Tile { nodes, below: level });
+                let remaining = level.len().saturating_sub(processed_before + off + 1);
+                // Stop reading as soon as the remaining level can't possibly fit.
+                if !nodes.is_empty()
+                    && bytes
+                        .saturating_add(add)
+                        .saturating_add(remaining.saturating_mul(MIN_NODE))
+                        > max
+                {
+                    return Ok(Tile { nodes, below: level });
+                }
             }
         }
         let mut next = Vec::new();
         for ((p, _), n) in level.iter().zip(&got) {
             next.extend(children(p, n)?);
         }
-        bytes += add;
+        bytes = bytes.saturating_add(add);
         nodes.extend(got);
         if next.is_empty() {
             return Ok(Tile { nodes, below: next });
@@ -180,17 +200,25 @@ pub enum CheckError {
 /// next level's real size, so it rejects only cuts the next level would
 /// fit into even if every node were [`MAX_NODE`] bytes. Returns the nodes.
 pub fn check(hash: &B256, tile: &[u8], max: usize) -> Result<Vec<Bytes>, CheckError> {
+    // Enforce an upfront wire-size cap before allocating `Vec<Bytes>`.
+    // Worst-case RLP framing overhead per >=32B node is 2/56 (< 1/16) plus
+    // outer list header; a single root node is capped at `max.max(MAX_NODE)`.
+    let cap = max.max(MAX_NODE);
+    let wire_cap = cap.saturating_add(cap / 16).saturating_add(64);
+    if tile.len() > wire_cap {
+        return Err(CheckError::TooBig);
+    }
     let nodes: Vec<Bytes> = alloy_rlp::decode_exact(tile).map_err(|_| CheckError::Decode)?;
     if nodes.is_empty() {
         return Err(CheckError::Empty);
     }
     let mut level = vec![(Nibbles::default(), *hash)];
-    let (mut i, mut bytes) = (0, 0);
+    let (mut i, mut bytes) = (0usize, 0usize);
     while i < nodes.len() {
         if level.is_empty() {
             return Err(CheckError::Extra);
         }
-        if i + level.len() > nodes.len() {
+        if i.saturating_add(level.len()) > nodes.len() {
             return Err(CheckError::PartialLevel);
         }
         let mut next = Vec::new();
@@ -199,16 +227,20 @@ pub fn check(hash: &B256, tile: &[u8], max: usize) -> Result<Vec<Bytes>, CheckEr
             if keccak256(n) != *h {
                 return Err(CheckError::WrongNode(i));
             }
-            bytes += n.len();
+            bytes = bytes.saturating_add(n.len());
             next.extend(children(p, n).map_err(|_| CheckError::Decode)?);
             i += 1;
         }
         level = next;
     }
-    if nodes.len() > 1 && bytes > max {
+    if nodes.len() == 1 {
+        if bytes > cap {
+            return Err(CheckError::TooBig);
+        }
+    } else if bytes > max {
         return Err(CheckError::TooBig);
     }
-    if !level.is_empty() && bytes + level.len() * MAX_NODE <= max {
+    if !level.is_empty() && bytes.saturating_add(level.len().saturating_mul(MAX_NODE)) <= max {
         return Err(CheckError::Truncated);
     }
     Ok(nodes)
@@ -229,12 +261,12 @@ pub fn walk<'a>(root: B256, key: &Nibbles, get: impl Fn(&B256) -> Option<&'a [u8
         return Ok(Outcome::Absent);
     }
     let mut at = Nibbles::default();
-    let Some(mut node) = get(&root).map(<[u8]>::to_vec) else {
+    let Some(mut node) = get(&root).map(Cow::Borrowed) else {
         return Ok(Outcome::Missing(at, root));
     };
     loop {
         let rest = key.slice(at.len()..);
-        let child = match TrieNode::decode(&mut &node[..])? {
+        let child = match alloy_rlp::decode_exact::<TrieNode>(&node)? {
             TrieNode::Leaf(l) => return Ok(if l.key == rest { Outcome::Present(l.value) } else { Outcome::Absent }),
             TrieNode::EmptyRoot => return Ok(Outcome::Absent),
             TrieNode::Extension(e) => {
@@ -256,11 +288,11 @@ pub fn walk<'a>(root: B256, key: &Nibbles, get: impl Fn(&B256) -> Option<&'a [u8
         };
         node = match child.as_hash() {
             Some(h) => match get(&h) {
-                Some(n) => n.to_vec(),
+                Some(n) => Cow::Borrowed(n),
                 None => return Ok(Outcome::Missing(at, h)),
             },
             // Embedded: the reference is the node's own RLP.
-            None => child.to_vec(),
+            None => Cow::Owned(child.to_vec()),
         };
     }
 }
@@ -451,5 +483,74 @@ mod tests {
         }
         let err = build(&FailingSource, Nibbles::default(), B256::repeat_byte(1), MAX_TILE).unwrap_err();
         assert!(matches!(err, BuildError::Backend(msg) if msg.contains("s3 timeout")));
+    }
+
+    #[test]
+    fn check_rejects_paths_over_64_nibbles_oversized_single_node_and_trailing_garbage() {
+        use alloy_rlp::Encodable;
+        use alloy_trie::nodes::{BranchNode, ExtensionNode, LeafNode, RlpNode};
+        use alloy_trie::TrieMask;
+
+        let enc_list = |ns: &[Vec<u8>]| {
+            let mut out = Vec::new();
+            alloy_rlp::encode_list::<Vec<u8>, [u8]>(ns, &mut out);
+            out
+        };
+
+        // 1. 64-nibble Extension -> Branch with hashed child (previously OOB write / UB in release!).
+        let mut branch_raw = Vec::new();
+        let mut mask = TrieMask::default();
+        mask.set_bit(0);
+        mask.set_bit(1);
+        BranchNode::new(
+            vec![RlpNode::word_rlp(&B256::repeat_byte(0xaa)), RlpNode::word_rlp(&B256::repeat_byte(0xbb))],
+            mask,
+        )
+        .encode(&mut branch_raw);
+        let branch_hash = keccak256(&branch_raw);
+
+        let mut ext64_raw = Vec::new();
+        ExtensionNode::new(Nibbles::unpack([0x12u8; 32]), RlpNode::word_rlp(&branch_hash))
+            .encode(&mut ext64_raw);
+        let ext64_hash = keccak256(&ext64_raw);
+
+        let tile_ext64 = enc_list(&[ext64_raw, branch_raw]);
+        assert_eq!(check(&ext64_hash, &tile_ext64, MAX_TILE), Err(CheckError::Decode));
+
+        // 2. Two 33-nibble Extensions (33 + 33 = 66 > 64 -> previously panicked in Nibbles::join!).
+        let nib33 = Nibbles::from_nibbles([1u8; 33]);
+        let mut ext_child_raw = Vec::new();
+        ExtensionNode::new(nib33, RlpNode::word_rlp(&B256::repeat_byte(0xcc)))
+            .encode(&mut ext_child_raw);
+        let ext_child_hash = keccak256(&ext_child_raw);
+
+        let mut ext_root_raw = Vec::new();
+        ExtensionNode::new(nib33, RlpNode::word_rlp(&ext_child_hash)).encode(&mut ext_root_raw);
+        let ext_root_hash = keccak256(&ext_root_raw);
+
+        let tile_ext66 = enc_list(&[ext_root_raw, ext_child_raw]);
+        assert_eq!(check(&ext_root_hash, &tile_ext66, MAX_TILE), Err(CheckError::Decode));
+
+        // 3. Oversized 1-node Leaf tile (both above wire_cap and between max and wire_cap).
+        for leaf_val_len in [MAX_TILE + 64, MAX_TILE * 4] {
+            let mut big_leaf = Vec::new();
+            LeafNode::new(Nibbles::from_nibbles([1, 2]), vec![0xab; leaf_val_len])
+                .encode(&mut big_leaf);
+            let big_hash = keccak256(&big_leaf);
+            let big_tile = enc_list(&[big_leaf]);
+            assert_eq!(check(&big_hash, &big_tile, MAX_TILE), Err(CheckError::TooBig));
+        }
+
+        // 4. Trailing garbage bytes after a valid TrieNode must fail `children` and `walk`.
+        let mut leaf_raw = Vec::new();
+        LeafNode::new(Nibbles::from_nibbles([1, 2]), vec![0x42; 40]).encode(&mut leaf_raw);
+        let mut padded = leaf_raw;
+        padded.push(0x00);
+        assert!(children(&Nibbles::default(), &padded).is_err());
+        let padded_hash = keccak256(&padded);
+        assert!(walk(padded_hash, &Nibbles::from_nibbles([1, 2]), |h| {
+            (*h == padded_hash).then_some(padded.as_slice())
+        })
+        .is_err());
     }
 }

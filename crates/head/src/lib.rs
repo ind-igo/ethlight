@@ -137,7 +137,7 @@ impl Network {
     }
 
     pub fn slot_time(self, slot: u64) -> u64 {
-        self.genesis_time() + slot * SECONDS_PER_SLOT
+        self.genesis_time().saturating_add(slot.saturating_mul(SECONDS_PER_SLOT))
     }
 }
 
@@ -252,7 +252,7 @@ impl HeadState {
         let checkpoint_slot = header.beacon().slot;
         if let Some(now) = now_unix {
             let cp_time = network.slot_time(checkpoint_slot);
-            if cp_time > now + SECONDS_PER_SLOT {
+            if cp_time > now.saturating_add(SECONDS_PER_SLOT) {
                 return Err(format!(
                     "bootstrap: checkpoint slot {checkpoint_slot} is in the future"
                 ));
@@ -284,6 +284,13 @@ impl HeadState {
 
     pub fn current_period(&self) -> u64 {
         calc_sync_period::<Spec>(self.finalized.beacon_slot)
+    }
+
+    /// Highest sync-committee period currently verifiable by `self.store`
+    /// (`current_period()` if only `current_sync_committee` is installed, or
+    /// `current_period() + 1` once `next_sync_committee` is already installed).
+    pub fn max_verifiable_period(&self) -> u64 {
+        self.current_period().saturating_add(u64::from(self.store.next_sync_committee.is_some()))
     }
 
     /// Apply one sync-committee period update (`updates.json` element).
@@ -328,17 +335,15 @@ impl HeadState {
         target_period: u64,
         now_unix: Option<u64>,
     ) -> Result<(), String> {
-        let first = self.current_period();
-        if target_period < first {
-            return Err(format!(
-                "updates: target period {target_period} is before current period {first}"
-            ));
+        let start = self.max_verifiable_period();
+        if target_period <= start {
+            return Ok(());
         }
         let serde_json::Value::Array(updates) = parse(updates_json, "updates.json")? else {
             return Err("updates.json: not a list".into());
         };
         let mut iter = updates.into_iter();
-        for period in first..target_period {
+        for period in start..target_period {
             let v = iter.next().ok_or_else(|| format!("updates.json: no update for period {period}"))?;
             let u: Update<Spec> = data(v, "update")?;
             let attested_period = calc_sync_period::<Spec>(u.attested_header().beacon().slot);
@@ -357,8 +362,18 @@ impl HeadState {
                 &self.forks,
             )
             .map_err(|e| format!("update {period}: {e}"))?;
-            apply_update::<Spec>(&mut self.store, &u);
-            let fin = extract_execution_ref(&self.store.finalized_header, &self.forks)?;
+            let mut next_store = self.store.clone();
+            apply_update::<Spec>(&mut next_store, &u);
+            let fin = extract_execution_ref(&next_store.finalized_header, &self.forks)?;
+            let next_fin_slot = fin.beacon_slot.max(self.finalized.beacon_slot);
+            let next_max_period = calc_sync_period::<Spec>(next_fin_slot)
+                .saturating_add(u64::from(next_store.next_sync_committee.is_some()));
+            if next_max_period < period.saturating_add(1) {
+                return Err(format!(
+                    "update {period}: did not advance verifiable sync-committee period (max_verifiable_period={next_max_period})"
+                ));
+            }
+            self.store = next_store;
             if fin.beacon_slot > self.finalized.beacon_slot {
                 self.finalized = fin;
             }
@@ -366,6 +381,7 @@ impl HeadState {
                 self.beacon_slot = fin.beacon_slot;
                 self.selected = fin;
             }
+            debug_assert!(self.max_verifiable_period() >= period.saturating_add(1));
         }
         Ok(())
     }
@@ -407,25 +423,42 @@ impl HeadState {
         let finalized = extract_execution_ref(&fin_header, &self.forks)?;
         let attested = extract_execution_ref(&finality.attested_header(), &self.forks)?;
 
+        if fin_slot == self.finalized.beacon_slot && finalized != self.finalized {
+            return Err(format!(
+                "finality: same-slot equivocation at slot {fin_slot} (el_hash {:#x} != {:#x})",
+                finalized.el_hash, self.finalized.el_hash
+            ));
+        }
+        if attested.beacon_slot == self.beacon_slot && attested != self.selected {
+            return Err(format!(
+                "finality: attested same-slot equivocation at slot {} (el_hash {:#x} != {:#x})",
+                attested.beacon_slot, attested.el_hash, self.selected.el_hash
+            ));
+        }
+
+        let signed_slot = sig_slot.checked_add(1).ok_or("finality: signature slot overflow")?;
+        let new_signed_at = self.network.slot_time(signed_slot);
+        let finalized_advanced = finalized.beacon_slot > self.finalized.beacon_slot;
+        let attested_advanced = attested.beacon_slot > self.beacon_slot;
+
         apply_finality_update::<Spec>(&mut self.store, &finality);
 
-        let finalized_advanced = finalized.beacon_slot > self.finalized.beacon_slot;
-        self.finalized = finalized;
-        if attested.beacon_slot > self.beacon_slot {
+        if finalized_advanced {
+            self.finalized = finalized;
+        }
+        if attested_advanced {
             self.beacon_slot = attested.beacon_slot;
             self.selected = attested;
-        } else if finalized.beacon_slot > self.beacon_slot {
-            self.beacon_slot = finalized.beacon_slot;
-            self.selected = finalized;
         }
-        self.participants = participants;
-        let signed_slot = sig_slot.checked_add(1).ok_or("finality: signature slot overflow")?;
-        self.signed_at = self.network.slot_time(signed_slot);
+        if finalized_advanced || attested_advanced || new_signed_at > self.signed_at {
+            self.participants = participants;
+            self.signed_at = new_signed_at;
+        }
 
         Ok(FinalityAdvance {
-            finalized,
+            finalized: self.finalized,
             attested,
-            participants,
+            participants: self.participants,
             signed_at: self.signed_at,
             finalized_advanced,
         })
@@ -480,17 +513,38 @@ impl HeadState {
                 self.beacon_slot
             ));
         }
+        let signed_slot = sig_slot.checked_add(1).ok_or("optimistic: signature slot overflow")?;
+        let new_signed_at = self.network.slot_time(signed_slot);
+        if slot == self.beacon_slot {
+            if exec != self.selected {
+                return Err(format!(
+                    "optimistic: same-slot equivocation at slot {slot} (el_hash {:#x} != {:#x})",
+                    exec.el_hash, self.selected.el_hash
+                ));
+            }
+            // Identical replay at current slot: no-op without regressing `signed_at`/`participants`.
+            if self.participants == 0 && new_signed_at > self.signed_at {
+                self.participants = participants;
+                self.signed_at = new_signed_at;
+            }
+            return Ok(OptimisticAdvance {
+                exec: self.selected,
+                participants: self.participants,
+                signed_at: self.signed_at,
+                el_changed: false,
+                skipped_slots: 0,
+            });
+        }
         let prev_slot = self.beacon_slot;
         let prev_el = self.selected.el_hash;
 
-        let skipped_slots = if slot > prev_slot { slot - prev_slot - 1 } else { 0 };
+        let skipped_slots = slot - prev_slot - 1;
         let el_changed = exec.el_hash != prev_el;
 
         self.beacon_slot = slot;
         self.selected = exec;
         self.participants = participants;
-        let signed_slot = sig_slot.checked_add(1).ok_or("optimistic: signature slot overflow")?;
-        self.signed_at = self.network.slot_time(signed_slot);
+        self.signed_at = new_signed_at;
 
         Ok(OptimisticAdvance {
             exec,
@@ -545,7 +599,11 @@ pub struct Head {
 }
 
 fn data<T: DeserializeOwned>(mut v: serde_json::Value, what: &str) -> Result<T, String> {
-    serde_json::from_value(v["data"].take()).map_err(|e| format!("{what}: {e}"))
+    let inner = v
+        .as_object_mut()
+        .and_then(|m| m.remove("data"))
+        .ok_or_else(|| format!("{what}: expected JSON object with \"data\" field"))?;
+    serde_json::from_value(inner).map_err(|e| format!("{what}: {e}"))
 }
 
 fn parse(bytes: &[u8], name: &str) -> Result<serde_json::Value, String> {
@@ -613,15 +671,38 @@ pub fn verify(dir: &Path, checkpoint: B256) -> Result<Head, String> {
 #[cfg(feature = "record")]
 mod client {
     use super::*;
+    use std::time::Duration;
 
-    fn get_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
-        let mut res = agent.get(url).call().map_err(|e| format!("{url}: {e}"))?;
-        res.body_mut().read_to_vec().map_err(|e| format!("{url}: {e}"))
+    const MAX_BEACON_BODY_BYTES: u64 = 64 * 1024 * 1024;
+    const DEFAULT_BEACON_TIMEOUT: Duration = Duration::from_secs(30);
+
+    fn redact(base: &str, path: &str, err: impl std::fmt::Display) -> String {
+        let raw = err.to_string();
+        let scrubbed = if base.is_empty() { raw } else { raw.replace(base, "<beacon>") };
+        format!("{path}: {scrubbed}")
     }
 
-    fn get_json(agent: &ureq::Agent, url: &str) -> Result<serde_json::Value, String> {
-        let bytes = get_bytes(agent, url)?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("{url}: {e}"))
+    fn build_agent() -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .http_status_as_error(true)
+            .timeout_global(Some(DEFAULT_BEACON_TIMEOUT))
+            .build()
+            .into()
+    }
+
+    fn get_bytes(agent: &ureq::Agent, base: &str, path: &str) -> Result<Vec<u8>, String> {
+        let url = format!("{base}{path}");
+        let mut res = agent.get(&url).call().map_err(|e| redact(base, path, e))?;
+        res.body_mut()
+            .with_config()
+            .limit(MAX_BEACON_BODY_BYTES)
+            .read_to_vec()
+            .map_err(|e| redact(base, path, e))
+    }
+
+    fn get_json(agent: &ureq::Agent, base: &str, path: &str) -> Result<serde_json::Value, String> {
+        let bytes = get_bytes(agent, base, path)?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))
     }
 
     fn save(dir: &Path, name: &str, v: &serde_json::Value) -> Result<(), String> {
@@ -630,17 +711,15 @@ mod client {
 
     /// Record a head from a beacon node into `dir`, returning the checkpoint.
     pub fn record(beacon: &str, dir: &Path) -> Result<B256, String> {
-        let agent: ureq::Agent =
-            ureq::Agent::config_builder().http_status_as_error(true).build().into();
+        let agent = build_agent();
         let beacon = beacon.trim_end_matches('/');
-        let cp =
-            get_json(&agent, &format!("{beacon}/eth/v1/beacon/states/finalized/finality_checkpoints"))?;
+        let cp = get_json(&agent, beacon, "/eth/v1/beacon/states/finalized/finality_checkpoints")?;
         let checkpoint: B256 = serde_json::from_value(cp["data"]["finalized"]["root"].clone())
             .map_err(|e| format!("finality_checkpoints: {e}"))?;
         let bootstrap =
-            get_json(&agent, &format!("{beacon}/eth/v1/beacon/light_client/bootstrap/{checkpoint}"))?;
+            get_json(&agent, beacon, &format!("/eth/v1/beacon/light_client/bootstrap/{checkpoint}"))?;
         let finality =
-            get_json(&agent, &format!("{beacon}/eth/v1/beacon/light_client/finality_update"))?;
+            get_json(&agent, beacon, "/eth/v1/beacon/light_client/finality_update")?;
         let slot = |v: &serde_json::Value, path: &[&str]| -> Result<u64, String> {
             path.iter()
                 .fold(v, |v, k| &v[k])
@@ -653,8 +732,9 @@ mod client {
         let updates = if signed > first {
             get_json(
                 &agent,
+                beacon,
                 &format!(
-                    "{beacon}/eth/v1/beacon/light_client/updates?start_period={first}&count={}",
+                    "/eth/v1/beacon/light_client/updates?start_period={first}&count={}",
                     signed - first
                 ),
             )?
@@ -677,15 +757,14 @@ mod client {
 
     impl BeaconClient {
         pub fn new(base_url: &str) -> Self {
-            let agent: ureq::Agent =
-                ureq::Agent::config_builder().http_status_as_error(true).build().into();
-            Self { base: base_url.trim_end_matches('/').to_owned(), agent }
+            Self { base: base_url.trim_end_matches('/').to_owned(), agent: build_agent() }
         }
 
         pub fn finality_checkpoint(&self) -> Result<B256, String> {
             let cp = get_json(
                 &self.agent,
-                &format!("{}/eth/v1/beacon/states/finalized/finality_checkpoints", self.base),
+                &self.base,
+                "/eth/v1/beacon/states/finalized/finality_checkpoints",
             )?;
             serde_json::from_value(cp["data"]["finalized"]["root"].clone())
                 .map_err(|e| format!("finality_checkpoints: {e}"))
@@ -694,29 +773,27 @@ mod client {
         pub fn bootstrap(&self, checkpoint: B256) -> Result<Vec<u8>, String> {
             get_bytes(
                 &self.agent,
-                &format!("{}/eth/v1/beacon/light_client/bootstrap/{checkpoint:#x}", self.base),
+                &self.base,
+                &format!("/eth/v1/beacon/light_client/bootstrap/{checkpoint:#x}"),
             )
         }
 
         pub fn updates(&self, start_period: u64, count: u64) -> Result<Vec<u8>, String> {
             get_bytes(
                 &self.agent,
+                &self.base,
                 &format!(
-                    "{}/eth/v1/beacon/light_client/updates?start_period={start_period}&count={count}",
-                    self.base
+                    "/eth/v1/beacon/light_client/updates?start_period={start_period}&count={count}"
                 ),
             )
         }
 
         pub fn finality_update(&self) -> Result<Vec<u8>, String> {
-            get_bytes(&self.agent, &format!("{}/eth/v1/beacon/light_client/finality_update", self.base))
+            get_bytes(&self.agent, &self.base, "/eth/v1/beacon/light_client/finality_update")
         }
 
         pub fn optimistic_update(&self) -> Result<Vec<u8>, String> {
-            get_bytes(
-                &self.agent,
-                &format!("{}/eth/v1/beacon/light_client/optimistic_update", self.base),
-            )
+            get_bytes(&self.agent, &self.base, "/eth/v1/beacon/light_client/optimistic_update")
         }
 
         /// Resolve a Gloas `ExecutionRef` to a cryptographically verified
@@ -733,25 +810,25 @@ mod client {
                 exec.el_hash,
                 max_walk,
                 |root| {
-                    let env_url = format!(
-                        "{}/eth/v1/beacon/execution_payload_envelopes/{root:#x}",
-                        self.base
-                    );
+                    let path = format!("/eth/v1/beacon/execution_payload_envelopes/{root:#x}");
+                    let env_url = format!("{}{path}", self.base);
                     match self.agent.get(&env_url).call() {
                         Ok(mut res) => {
                             let bytes = res
                                 .body_mut()
+                                .with_config()
+                                .limit(MAX_BEACON_BODY_BYTES)
                                 .read_to_vec()
-                                .map_err(|e| format!("{env_url}: {e}"))?;
+                                .map_err(|e| redact(&self.base, &path, e))?;
                             Ok(Some(bytes))
                         }
                         Err(ureq::Error::StatusCode(404)) => Ok(None),
-                        Err(e) => Err(format!("{env_url}: {e}")),
+                        Err(e) => Err(redact(&self.base, &path, e)),
                     }
                 },
                 |root| {
-                    let hdr_url = format!("{}/eth/v1/beacon/headers/{root:#x}", self.base);
-                    let hdr = get_json(&self.agent, &hdr_url)?;
+                    let path = format!("/eth/v1/beacon/headers/{root:#x}");
+                    let hdr = get_json(&self.agent, &self.base, &path)?;
                     let parent_str = hdr["data"]["header"]["message"]["parent_root"]
                         .as_str()
                         .ok_or_else(|| format!("beacon header {root:#x}: missing parent_root"))?;
@@ -886,10 +963,111 @@ mod tests {
             verified.header.block_access_list_hash.unwrap()
         );
 
-        // Tampering any byte of the BAL must fail the execution header hash check!
-        let env_str = String::from_utf8(env).unwrap();
-        let bad_env = env_str.replacen("0x6e69676874", "0x6e69676875", 1);
-        assert!(verify_gloas_envelope(bad_env.as_bytes(), fin_adv.finalized.el_hash).is_err());
+        // Tampering any byte of `block_access_list` must fail the execution header hash check!
+        let mut bad_env_v: serde_json::Value = serde_json::from_slice(&env).unwrap();
+        let orig_bal = bad_env_v["data"]["message"]["payload"]["block_access_list"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut tampered_bal = orig_bal.clone();
+        let last = tampered_bal.pop().unwrap();
+        tampered_bal.push(if last == '0' { '1' } else { '0' });
+        bad_env_v["data"]["message"]["payload"]["block_access_list"] =
+            serde_json::Value::String(tampered_bal);
+        let bad_env = serde_json::to_vec(&bad_env_v).unwrap();
+        assert!(verify_gloas_envelope(&bad_env, fin_adv.finalized.el_hash).is_err());
+    }
+
+    #[test]
+    fn rejects_non_object_json_without_panicking() {
+        let dir = sepolia_fixture();
+        let cp: B256 = std::fs::read_to_string(dir.join("checkpoint.txt")).unwrap().trim().parse().unwrap();
+        let boot = std::fs::read(dir.join("bootstrap.json")).unwrap();
+        let mut state = HeadState::from_bootstrap(Network::Sepolia, cp, &boot, None).unwrap();
+
+        for payload in [b"[]".as_slice(), b"\"rate limited\"", b"123", b"true", b"null", b"{}"] {
+            assert!(HeadState::from_bootstrap(Network::Sepolia, cp, payload, None).is_err());
+            assert!(state.apply_finality_update(payload, None).is_err());
+            assert!(state.apply_optimistic_update(payload, None).is_err());
+            let val: serde_json::Value = serde_json::from_slice(payload).unwrap();
+            assert!(state.apply_period_update(val, None).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_same_slot_equivocation_and_keeps_replay_idempotent() {
+        let dir = sepolia_fixture();
+        let cp: B256 = std::fs::read_to_string(dir.join("checkpoint.txt")).unwrap().trim().parse().unwrap();
+        let boot = std::fs::read(dir.join("bootstrap.json")).unwrap();
+        let fin = std::fs::read(dir.join("finality.json")).unwrap();
+        let mut state = HeadState::from_bootstrap(Network::Sepolia, cp, &boot, None).unwrap();
+
+        // Advance optimistic to slot+3 with el_a.
+        let slot = state.beacon_slot + 3;
+        let el_a = ExecutionRef {
+            beacon_slot: slot,
+            beacon_parent_root: B256::repeat_byte(0x01),
+            el_hash: B256::repeat_byte(0xaa),
+            embedded: None,
+        };
+        let adv = state.advance_optimistic(el_a, 500, slot + 1).unwrap();
+        assert_eq!(adv.participants, 500);
+        let orig_signed_at = state.signed_at;
+
+        // Identical same-slot replay is a no-op and does NOT regress participants or signed_at.
+        let replay = state.advance_optimistic(el_a, 350, slot).unwrap();
+        assert!(!replay.el_changed);
+        assert_eq!(state.participants, 500);
+        assert_eq!(state.signed_at, orig_signed_at);
+
+        // Conflicting EL hash at the same slot is rejected as equivocation!
+        let el_conflict = ExecutionRef { el_hash: B256::repeat_byte(0xbb), ..el_a };
+        let err = state.advance_optimistic(el_conflict, 512, slot + 1).unwrap_err();
+        assert!(err.contains("equivocation"), "unexpected err: {err}");
+        assert_eq!(state.selected, el_a);
+
+        // Same-slot finality replay is idempotent, while equivocation at finalized slot is rejected.
+        let mut fstate = HeadState::from_bootstrap(Network::Sepolia, cp, &boot, None).unwrap();
+        let fa1 = fstate.apply_finality_update(&fin, None).unwrap();
+        let fa2 = fstate.apply_finality_update(&fin, None).unwrap();
+        assert!(!fa2.finalized_advanced);
+        assert_eq!(fstate.finalized, fa1.finalized);
+
+        // Simulate a conflicting finalized ref already recorded at the same finalized slot.
+        let mut equiv_state = HeadState::from_bootstrap(Network::Sepolia, cp, &boot, None).unwrap();
+        equiv_state.finalized = ExecutionRef {
+            el_hash: B256::repeat_byte(0xde),
+            ..fa1.finalized
+        };
+        let err = equiv_state.apply_finality_update(&fin, None).unwrap_err();
+        assert!(err.contains("equivocation"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn max_verifiable_period_avoids_period_boundary_deadlock_and_slot_time_saturates() {
+        let dir = sepolia_fixture();
+        let cp: B256 = std::fs::read_to_string(dir.join("checkpoint.txt")).unwrap().trim().parse().unwrap();
+        let boot = std::fs::read(dir.join("bootstrap.json")).unwrap();
+        let mut state = HeadState::from_bootstrap(Network::Sepolia, cp, &boot, None).unwrap();
+
+        let p = state.current_period();
+        assert!(state.store.next_sync_committee.is_none());
+        assert_eq!(state.max_verifiable_period(), p);
+
+        // Requesting period P+1 when next_sync_committee is absent requires an update for period P.
+        assert!(state.apply_period_updates_json(b"[]", p + 1, None).is_err());
+
+        // Simulate update_P having installed next_sync_committee while finality is still in period P.
+        state.store.next_sync_committee = Some(state.store.current_sync_committee.clone());
+        assert_eq!(state.current_period(), p);
+        assert_eq!(state.max_verifiable_period(), p + 1);
+
+        // Must be a clean no-op for both P and P+1 (never re-applying update_P -> NotRelevant!).
+        state.apply_period_updates_json(b"[]", p, None).unwrap();
+        state.apply_period_updates_json(b"[]", p + 1, None).unwrap();
+
+        // Saturating slot_time must never panic on u64::MAX.
+        assert_eq!(Network::Mainnet.slot_time(u64::MAX), u64::MAX);
     }
 
     #[test]

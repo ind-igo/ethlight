@@ -12,13 +12,22 @@
 
 use crate::codec::{ContractMeta, PackDepth, PackPtr, SubtreeKey, ACCOUNT_SUBTREE_COUNT};
 use crate::config::{OriginConfig, S3Config};
+use crate::disk_index::{
+    cleanup_unreferenced_files, encode_contract_meta_bytes, encode_immutable_key,
+    encode_pack_ptr_bytes, encode_storage_key, load_active_meta, load_upper_cache,
+    save_active_meta, save_upper_cache, ActiveIndexMeta, ContractMetaDisk, DiskIndexBundle,
+    ExternalSorter, ImmutablePtrDisk, SortedTableWriter, StoragePtrDisk,
+    DEFAULT_FENCEPOST_STRIDE, DEFAULT_SORTER_MEM_BYTES,
+};
 use crate::store::{FinalizedBackend, FinalizedSnapshot, ImmutableKind, ObjectStore, StoreError};
 use alloy_primitives::{keccak256, Bytes, B256};
 use alloy_trie::Nibbles;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::Cursor;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -715,20 +724,63 @@ pub struct PackMeta {
     /// `None` while active; `Some(seq)` while awaiting delayed deletion.
     #[serde(default)]
     pub retired_at_epoch: Option<u64>,
+    /// Unix timestamp (seconds) at which generational GC retired this pack.
+    /// `0` while active or for legacy manifests serialized before this field existed.
+    #[serde(default)]
+    pub retired_at_unix: u64,
 }
 
 impl PackMeta {
     /// Fraction of payload bytes in this pack that are still referenced.
     pub fn live_ratio(&self) -> f64 {
         if self.total_bytes == 0 {
-            1.0
+            0.0
         } else {
             (self.live_bytes as f64) / (self.total_bytes as f64)
         }
     }
 }
 
-/// Compute the deterministic deployment stamp persisted in [`Manifest::deployment_id`].
+/// Generate a CSPRNG 256-bit deployment stamp persisted in [`Manifest::deployment_id`]
+/// so wiping S3 and re-bootstrapping the exact same block always invalidates stale local NVMe caches.
+pub fn generate_deployment_id() -> B256 {
+    let mut os_bytes = [0u8; 32];
+    let got_urandom = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut os_bytes))
+        .is_ok();
+
+    let mut h = blake3::Hasher::new();
+    h.update(b"ethlight-bal-deployment-id-v2");
+    if got_urandom {
+        h.update(&os_bytes);
+    }
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    h.update(&seq.to_le_bytes());
+    h.update(&std::process::id().to_le_bytes());
+    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        h.update(&dur.as_nanos().to_le_bytes());
+    }
+    for i in 0..4u64 {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let rs = RandomState::new();
+        let mut rh = rs.build_hasher();
+        rh.write_u64(i);
+        rh.write_u64(seq);
+        h.update(&rh.finish().to_le_bytes());
+    }
+
+    let out = B256::from(*h.finalize().as_bytes());
+    if out.is_zero() {
+        B256::repeat_byte(1)
+    } else {
+        out
+    }
+}
+
+/// Legacy deterministic deployment stamp helper (superseded by [`generate_deployment_id`]).
 pub fn compute_deployment_id(
     finalized_hash: B256,
     finalized_state_root: B256,
@@ -739,6 +791,12 @@ pub fn compute_deployment_id(
     buf[32..64].copy_from_slice(finalized_state_root.as_slice());
     buf[64..72].copy_from_slice(&finalized_number.to_be_bytes());
     keccak256(buf)
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Authoritative cluster state committed atomically via `manifest.json` CAS.
@@ -980,6 +1038,637 @@ pub fn decode_checkpoint(bytes: &[u8], expected_seq: u64) -> Result<CheckpointDa
     })
 }
 
+/// RAII guard that removes a temporary file on drop (even on error/unwind).
+struct TempFileGuard(PathBuf);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+static CKPT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_ckpt_temp_path(idx_dir: &Path, tag: &str) -> PathBuf {
+    let n = CKPT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    idx_dir.join(format!("tmp_ckpt_{tag}_{}_{n}.ckpt", std::process::id()))
+}
+
+struct StreamBinReader<R: Read> {
+    inner: R,
+}
+
+impl<R: Read> StreamBinReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner }
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), StoreError> {
+        self.inner
+            .read_exact(buf)
+            .map_err(|e| StoreError::Backend(format!("stream checkpoint read: {e}")))
+    }
+
+    fn read_u8(&mut self) -> Result<u8, StoreError> {
+        let mut b = [0u8; 1];
+        self.read_exact(&mut b)?;
+        Ok(b[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, StoreError> {
+        let mut b = [0u8; 2];
+        self.read_exact(&mut b)?;
+        Ok(u16::from_le_bytes(b))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, StoreError> {
+        let mut b = [0u8; 4];
+        self.read_exact(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, StoreError> {
+        let mut b = [0u8; 8];
+        self.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn read_b256(&mut self) -> Result<B256, StoreError> {
+        let mut b = [0u8; 32];
+        self.read_exact(&mut b)?;
+        Ok(B256::from(b))
+    }
+
+    fn read_pack_ptr(&mut self) -> Result<PackPtr, StoreError> {
+        let pack_id = self.read_u32()?;
+        let offset = self.read_u32()?;
+        let len = self.read_u32()?;
+        if (pack_id == 0 && (offset != 0 || len != 0)) || (pack_id != 0 && len == 0) {
+            return Err(StoreError::Backend(format!(
+                "corrupt PackPtr in checkpoint: pack_id={pack_id} offset={offset} len={len}"
+            )));
+        }
+        Ok(PackPtr { pack_id, offset, len })
+    }
+
+    fn read_contract_meta(&mut self) -> Result<ContractMeta, StoreError> {
+        let depth = PackDepth::from_u8(self.read_u8()?).map_err(StoreError::Backend)?;
+        let approx_leaves = self.read_u64()?;
+        let approx_zstd_bytes = self.read_u64()?;
+        Ok(ContractMeta { depth, approx_leaves, approx_zstd_bytes })
+    }
+
+    fn read_nibbles(&mut self) -> Result<Nibbles, StoreError> {
+        let len = self.read_u16()? as usize;
+        if len > 64 {
+            return Err(StoreError::Backend(format!(
+                "corrupt nibble len {len} in checkpoint"
+            )));
+        }
+        let mut buf = vec![0u8; len];
+        self.read_exact(&mut buf)?;
+        if buf.iter().any(|&b| b >= 16) {
+            return Err(StoreError::Backend("corrupt nibble value >= 16 in checkpoint".into()));
+        }
+        Ok(Nibbles::from_nibbles_unchecked(buf))
+    }
+
+    fn read_bytes(&mut self) -> Result<Bytes, StoreError> {
+        let len = self.read_u32()? as usize;
+        if len > 64 * 1024 * 1024 {
+            return Err(StoreError::Backend(format!(
+                "corrupt checkpoint bytes len {len}"
+            )));
+        }
+        let mut buf = vec![0u8; len];
+        self.read_exact(&mut buf)?;
+        Ok(Bytes::from(buf))
+    }
+
+    fn ensure_eof(&mut self, what: &str) -> Result<(), StoreError> {
+        let mut extra = [0u8; 1];
+        let n = self
+            .inner
+            .read(&mut extra)
+            .map_err(|e| StoreError::Backend(format!("stream checkpoint eof check: {e}")))?;
+        if n != 0 {
+            return Err(StoreError::Backend(format!("trailing bytes in {what}")));
+        }
+        Ok(())
+    }
+}
+
+/// Stream-verify and stream-decode an `ELCK` v1 checkpoint file on disk directly into
+/// NVMe disk-backed sorted tables (`<idx_dir>/ckpt_<seq:08x>_*.idx` + `upper.bin` +
+/// `active.meta`) using bounded RAM (~64 MiB sorter buffer, zero full-table heap load).
+pub fn decode_checkpoint_file_to_disk_index(
+    ckpt_path: &Path,
+    expected_seq: u64,
+    deployment_id: B256,
+    dense_accounts: bool,
+    idx_dir: &Path,
+    sorter_mem_bytes: usize,
+) -> Result<(FinalizedSnapshot, ActiveIndexMeta), StoreError> {
+    fs::create_dir_all(idx_dir)
+        .map_err(|e| StoreError::Backend(format!("create idx dir {}: {e}", idx_dir.display())))?;
+
+    let mut file = File::open(ckpt_path)
+        .map_err(|e| StoreError::Backend(format!("open checkpoint {}: {e}", ckpt_path.display())))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| StoreError::Backend(format!("stat checkpoint {}: {e}", ckpt_path.display())))?
+        .len();
+    let min_len = (CHECKPOINT_HEADER_LEN + CHECKPOINT_TRAILER_LEN) as u64;
+    if file_len < min_len {
+        return Err(StoreError::Backend(format!(
+            "checkpoint truncated ({file_len} bytes)"
+        )));
+    }
+    let body_end = file_len - CHECKPOINT_TRAILER_LEN as u64;
+
+    // 1. Verify header + streaming BLAKE3 over 0..body_end against the 32-byte trailer.
+    let mut header = [0u8; CHECKPOINT_HEADER_LEN];
+    file.read_exact(&mut header)
+        .map_err(|e| StoreError::Backend(format!("read checkpoint header: {e}")))?;
+    if header[0..4] != CHECKPOINT_MAGIC {
+        return Err(StoreError::Backend("invalid checkpoint magic".into()));
+    }
+    let version = u16::from_le_bytes([header[4], header[5]]);
+    if version != CHECKPOINT_VERSION {
+        return Err(StoreError::Backend(format!(
+            "unsupported checkpoint version {version}"
+        )));
+    }
+    let flags = u16::from_le_bytes([header[6], header[7]]);
+    if flags != 0 {
+        return Err(StoreError::Backend(format!(
+            "unsupported checkpoint flags {flags:#x}"
+        )));
+    }
+    let seq = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    if seq != expected_seq {
+        return Err(StoreError::Backend(format!(
+            "checkpoint seq mismatch: expected {expected_seq}, got {seq}"
+        )));
+    }
+    let compressed_len = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    let actual_compressed_len = body_end - CHECKPOINT_HEADER_LEN as u64;
+    if compressed_len != actual_compressed_len {
+        return Err(StoreError::Backend(format!(
+            "checkpoint compressed_len mismatch: header {compressed_len}, actual {actual_compressed_len}"
+        )));
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&header);
+    let mut hash_buf = [0u8; 64 * 1024];
+    let mut remaining = actual_compressed_len;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(hash_buf.len());
+        file.read_exact(&mut hash_buf[..to_read])
+            .map_err(|e| StoreError::Backend(format!("hash checkpoint body: {e}")))?;
+        hasher.update(&hash_buf[..to_read]);
+        remaining -= to_read as u64;
+    }
+    let mut expected_hash = [0u8; CHECKPOINT_TRAILER_LEN];
+    file.read_exact(&mut expected_hash)
+        .map_err(|e| StoreError::Backend(format!("read checkpoint trailer: {e}")))?;
+    if hasher.finalize().as_bytes() != &expected_hash {
+        return Err(StoreError::Backend("checkpoint BLAKE3 checksum mismatch".into()));
+    }
+
+    // 2. Stream-decompress body via zstd directly into AccountPtrTable + ExternalSorters.
+    file.seek(SeekFrom::Start(CHECKPOINT_HEADER_LEN as u64))
+        .map_err(|e| StoreError::Backend(format!("seek checkpoint body: {e}")))?;
+    let limited = BufReader::with_capacity(256 * 1024, file.take(compressed_len));
+    let decoder = zstd::stream::read::Decoder::new(limited)
+        .map_err(|e| StoreError::Backend(format!("init zstd checkpoint decoder: {e}")))?;
+    let mut r = StreamBinReader::new(BufReader::with_capacity(256 * 1024, decoder));
+
+    let active = ActiveIndexMeta::for_generation(deployment_id, expected_seq);
+    let mut snap = FinalizedSnapshot::empty_authoritative(dense_accounts);
+
+    // Section 1: accounts
+    let acct_n = r.read_u32()? as usize;
+    for _ in 0..acct_n {
+        let prefix = r.read_u32()?;
+        validate_subtree_key(&SubtreeKey::Account(prefix))?;
+        let ptr = r.read_pack_ptr()?;
+        snap.accounts.set(prefix, ptr);
+    }
+
+    // Section 2: storage -> StoragePtrDisk (sorter dropped immediately after finish)
+    let stor_n = r.read_u32()? as usize;
+    let storage_path = idx_dir.join(&active.storage_file);
+    let storage_disk = {
+        let mut sorter = ExternalSorter::<37, 12>::new(idx_dir, "storage", sorter_mem_bytes)?;
+        for _ in 0..stor_n {
+            let owner = r.read_b256()?;
+            let depth = PackDepth::from_u8(r.read_u8()?).map_err(StoreError::Backend)?;
+            let prefix = r.read_u32()?;
+            validate_subtree_key(&SubtreeKey::Storage { owner, depth, prefix })?;
+            let ptr = r.read_pack_ptr()?;
+            if !ptr.is_empty() {
+                sorter.push(encode_storage_key(owner, depth, prefix), encode_pack_ptr_bytes(ptr))?;
+            }
+        }
+        Arc::new(StoragePtrDisk::from_table(sorter.finish(&storage_path)?))
+    };
+
+    // Section 3: immutables -> ImmutablePtrDisk (sorter dropped immediately after finish)
+    let imm_n = r.read_u32()? as usize;
+    let imm_path = idx_dir.join(&active.immutables_file);
+    let imm_disk = {
+        let mut sorter = ExternalSorter::<33, 12>::new(idx_dir, "imm", sorter_mem_bytes)?;
+        for _ in 0..imm_n {
+            let kind = immutable_kind_from_u8(r.read_u8()?)?;
+            let hash = r.read_b256()?;
+            let ptr = r.read_pack_ptr()?;
+            if !ptr.is_empty() {
+                sorter.push(encode_immutable_key(kind, hash), encode_pack_ptr_bytes(ptr))?;
+            }
+        }
+        Arc::new(ImmutablePtrDisk::from_table(sorter.finish(&imm_path)?))
+    };
+
+    // Section 4: contract_meta -> ContractMetaDisk (sorter dropped immediately after finish)
+    let meta_n = r.read_u32()? as usize;
+    let meta_path = idx_dir.join(&active.meta_file);
+    let meta_disk = {
+        let mut sorter = ExternalSorter::<32, 17>::new(idx_dir, "meta", sorter_mem_bytes)?;
+        for _ in 0..meta_n {
+            let owner = r.read_b256()?;
+            let meta = r.read_contract_meta()?;
+            sorter.push(*owner.as_ref(), encode_contract_meta_bytes(meta))?;
+        }
+        Arc::new(ContractMetaDisk::from_table(sorter.finish(&meta_path)?))
+    };
+
+    // Section 5: upper_account
+    let ua_n = r.read_u32()? as usize;
+    for _ in 0..ua_n {
+        let nibbles = r.read_nibbles()?;
+        let val = r.read_bytes()?;
+        snap.upper_account.insert(nibbles, val);
+    }
+
+    // Section 6: upper_storage
+    let us_n = r.read_u32()? as usize;
+    let mut by_owner: HashMap<B256, HashMap<Nibbles, Bytes>> = HashMap::new();
+    for _ in 0..us_n {
+        let owner = r.read_b256()?;
+        let nibbles = r.read_nibbles()?;
+        let val = r.read_bytes()?;
+        by_owner.entry(owner).or_default().insert(nibbles, val);
+    }
+    for (owner, inner) in by_owner {
+        snap.upper_storage.insert(owner, Arc::new(inner));
+    }
+
+    r.ensure_eof("checkpoint")?;
+
+    // 3. Persist local warm-restart upper cache + active.meta atomically.
+    let upper_path = idx_dir.join(&active.upper_file);
+    save_upper_cache(
+        &upper_path,
+        deployment_id,
+        expected_seq,
+        &snap.accounts,
+        &snap.upper_account,
+        &snap.upper_storage,
+    )?;
+    save_active_meta(idx_dir, &active)?;
+
+    let bundle = Arc::new(DiskIndexBundle::new(
+        Some(storage_disk),
+        Some(meta_disk),
+        Some(imm_disk),
+        deployment_id,
+        expected_seq,
+        vec![storage_path, meta_path, imm_path, upper_path],
+    ));
+    snap.install_disk_index(bundle);
+    Ok((snap, active))
+}
+
+/// Stream-encode a [`FinalizedSnapshot`] directly to an `ELCK` v1 file on disk
+/// (100% wire-compatible with [`encode_checkpoint`] / [`decode_checkpoint`])
+/// without buffering the full tables or compressed body in RAM.
+pub fn encode_checkpoint_snapshot_to_file(
+    seq: u64,
+    snap: &FinalizedSnapshot,
+    zstd_level: i32,
+    out_path: &Path,
+) -> Result<(), StoreError> {
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            StoreError::Backend(format!("create checkpoint dir {}: {e}", parent.display()))
+        })?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(out_path)
+        .map_err(|e| StoreError::Backend(format!("create {}: {e}", out_path.display())))?;
+
+    // Placeholder 24-byte ELCK v1 header (filled in once compressed_len is known).
+    file.write_all(&[0u8; CHECKPOINT_HEADER_LEN])
+        .map_err(|e| StoreError::Backend(format!("write ckpt placeholder header: {e}")))?;
+
+    {
+        let bw = BufWriter::with_capacity(256 * 1024, &mut file);
+        let mut enc = zstd::stream::write::Encoder::new(bw, zstd_level)
+            .map_err(|e| StoreError::Backend(format!("init zstd ckpt encoder: {e}")))?;
+
+        let write_all = |enc: &mut zstd::stream::write::Encoder<'_, BufWriter<&mut File>>,
+                         data: &[u8]|
+         -> Result<(), StoreError> {
+            enc.write_all(data)
+                .map_err(|e| StoreError::Backend(format!("zstd write ckpt: {e}")))
+        };
+
+        // 1. accounts (canonical sorted by prefix)
+        if snap.accounts.is_dense() {
+            let count = u32_checked(snap.accounts.live_count(), "checkpoint accounts")?;
+            write_all(&mut enc, &count.to_le_bytes())?;
+            let mut err: Option<StoreError> = None;
+            snap.accounts.for_each_live(|prefix, ptr| {
+                if err.is_some() {
+                    return;
+                }
+                let mut rec = [0u8; 16];
+                rec[0..4].copy_from_slice(&prefix.to_le_bytes());
+                rec[4..16].copy_from_slice(&encode_pack_ptr_bytes(ptr));
+                if let Err(e) = write_all(&mut enc, &rec) {
+                    err = Some(e);
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+        } else {
+            let mut accounts = Vec::with_capacity(snap.accounts.live_count());
+            snap.accounts.for_each_live(|prefix, ptr| accounts.push((prefix, ptr)));
+            accounts.sort_unstable_by_key(|(p, _)| *p);
+            let count = u32_checked(accounts.len(), "checkpoint accounts")?;
+            write_all(&mut enc, &count.to_le_bytes())?;
+            for (prefix, ptr) in accounts {
+                let mut rec = [0u8; 16];
+                rec[0..4].copy_from_slice(&prefix.to_le_bytes());
+                rec[4..16].copy_from_slice(&encode_pack_ptr_bytes(ptr));
+                write_all(&mut enc, &rec)?;
+            }
+        }
+
+        // 2. storage (canonical sorted by (owner, depth, prefix); wire prefix is LE!)
+        let stor_count = u32_checked(snap.storage_ptr_count()? as usize, "checkpoint storage")?;
+        write_all(&mut enc, &stor_count.to_le_bytes())?;
+        let mut emitted_stor = 0u64;
+        snap.for_each_storage_ptr(|(owner, depth, prefix), ptr| {
+            let mut rec = [0u8; 49];
+            rec[0..32].copy_from_slice(owner.as_slice());
+            rec[32] = depth as u8;
+            rec[33..37].copy_from_slice(&prefix.to_le_bytes());
+            rec[37..49].copy_from_slice(&encode_pack_ptr_bytes(ptr));
+            write_all(&mut enc, &rec)?;
+            emitted_stor += 1;
+            Ok(())
+        })?;
+        debug_assert_eq!(emitted_stor, stor_count as u64);
+
+        // 3. immutables (canonical sorted by (kind, hash))
+        let imm_count = u32_checked(snap.immutable_ptr_count()? as usize, "checkpoint immutables")?;
+        write_all(&mut enc, &imm_count.to_le_bytes())?;
+        let mut emitted_imm = 0u64;
+        snap.for_each_immutable_ptr(|(kind, hash), ptr| {
+            let mut rec = [0u8; 45];
+            rec[0] = kind as u8;
+            rec[1..33].copy_from_slice(hash.as_slice());
+            rec[33..45].copy_from_slice(&encode_pack_ptr_bytes(ptr));
+            write_all(&mut enc, &rec)?;
+            emitted_imm += 1;
+            Ok(())
+        })?;
+        debug_assert_eq!(emitted_imm, imm_count as u64);
+
+        // 4. contract_meta (canonical sorted by owner)
+        let meta_count =
+            u32_checked(snap.contract_meta_count()? as usize, "checkpoint contract_meta")?;
+        write_all(&mut enc, &meta_count.to_le_bytes())?;
+        let mut emitted_meta = 0u64;
+        snap.for_each_contract_meta(|owner, meta| {
+            let mut rec = [0u8; 49];
+            rec[0..32].copy_from_slice(owner.as_slice());
+            rec[32..49].copy_from_slice(&encode_contract_meta_bytes(meta));
+            write_all(&mut enc, &rec)?;
+            emitted_meta += 1;
+            Ok(())
+        })?;
+        debug_assert_eq!(emitted_meta, meta_count as u64);
+
+        // 5. upper_account (canonical sorted by nibbles)
+        let mut upper_account: Vec<(Nibbles, &Bytes)> =
+            snap.upper_account.iter().map(|(p, b)| (*p, b)).collect();
+        upper_account.sort_by(|(a, _), (b, _)| a.cmp(b));
+        let ua_count = u32_checked(upper_account.len(), "checkpoint upper_account")?;
+        write_all(&mut enc, &ua_count.to_le_bytes())?;
+        let mut tmp_buf = Vec::new();
+        for (nibbles, val) in upper_account {
+            tmp_buf.clear();
+            encode_nibbles(&mut tmp_buf, &nibbles)?;
+            encode_bytes(&mut tmp_buf, val)?;
+            write_all(&mut enc, &tmp_buf)?;
+        }
+
+        // 6. upper_storage (canonical sorted by (owner, nibbles))
+        let mut upper_storage: Vec<((B256, Nibbles), &Bytes)> = Vec::new();
+        for (&owner, inner) in &snap.upper_storage {
+            for (path, val) in inner.iter() {
+                upper_storage.push(((owner, *path), val));
+            }
+        }
+        upper_storage.sort_by(|((ao, an), _), ((bo, bn), _)| ao.cmp(bo).then(an.cmp(bn)));
+        let us_count = u32_checked(upper_storage.len(), "checkpoint upper_storage")?;
+        write_all(&mut enc, &us_count.to_le_bytes())?;
+        for ((owner, nibbles), val) in upper_storage {
+            tmp_buf.clear();
+            tmp_buf.extend_from_slice(owner.as_slice());
+            encode_nibbles(&mut tmp_buf, &nibbles)?;
+            encode_bytes(&mut tmp_buf, val)?;
+            write_all(&mut enc, &tmp_buf)?;
+        }
+
+        let mut bw = enc
+            .finish()
+            .map_err(|e| StoreError::Backend(format!("finish zstd ckpt encoder: {e}")))?;
+        bw.flush()
+            .map_err(|e| StoreError::Backend(format!("flush ckpt file: {e}")))?;
+    }
+
+    let body_end = file
+        .stream_position()
+        .map_err(|e| StoreError::Backend(format!("tell ckpt file: {e}")))?;
+    let compressed_len = body_end - CHECKPOINT_HEADER_LEN as u64;
+
+    let mut header = [0u8; CHECKPOINT_HEADER_LEN];
+    header[0..4].copy_from_slice(&CHECKPOINT_MAGIC);
+    header[4..6].copy_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
+    header[6..8].copy_from_slice(&0u16.to_le_bytes());
+    header[8..16].copy_from_slice(&seq.to_le_bytes());
+    header[16..24].copy_from_slice(&compressed_len.to_le_bytes());
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| StoreError::Backend(format!("seek ckpt header: {e}")))?;
+    file.write_all(&header)
+        .map_err(|e| StoreError::Backend(format!("write ckpt header: {e}")))?;
+
+    // Stream BLAKE3 over 0..body_end and append 32-byte trailer.
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| StoreError::Backend(format!("seek ckpt for hash: {e}")))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = body_end;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        file.read_exact(&mut buf[..to_read])
+            .map_err(|e| StoreError::Backend(format!("hash encoded ckpt: {e}")))?;
+        hasher.update(&buf[..to_read]);
+        remaining -= to_read as u64;
+    }
+    let digest = hasher.finalize();
+    file.write_all(digest.as_bytes())
+        .map_err(|e| StoreError::Backend(format!("write ckpt trailer: {e}")))?;
+    file.flush()
+        .map_err(|e| StoreError::Backend(format!("flush encoded ckpt: {e}")))?;
+    Ok(())
+}
+
+/// Update the `seq` field in an already-encoded in-memory `ELCK` v1 checkpoint
+/// and recompute its 32-byte BLAKE3 trailer without re-compressing zstd.
+fn rewrite_checkpoint_bytes_seq(bytes: &mut [u8], new_seq: u64) -> Result<(), StoreError> {
+    if bytes.len() < CHECKPOINT_HEADER_LEN + CHECKPOINT_TRAILER_LEN {
+        return Err(StoreError::Backend("in-memory checkpoint truncated during seq rewrite".into()));
+    }
+    bytes[8..16].copy_from_slice(&new_seq.to_le_bytes());
+    let body_end = bytes.len() - CHECKPOINT_TRAILER_LEN;
+    let digest = blake3::hash(&bytes[..body_end]);
+    bytes[body_end..].copy_from_slice(digest.as_bytes());
+    Ok(())
+}
+
+/// Update the `seq` field in an already-encoded `ELCK` v1 checkpoint file in place
+/// and recompute its 32-byte BLAKE3 trailer (avoids re-compressing on orphan seq bumps).
+fn rewrite_checkpoint_file_seq(path: &Path, new_seq: u64) -> Result<(), StoreError> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| StoreError::Backend(format!("reopen ckpt {}: {e}", path.display())))?;
+    let total_len = file
+        .metadata()
+        .map_err(|e| StoreError::Backend(format!("stat ckpt {}: {e}", path.display())))?
+        .len();
+    let body_end = total_len
+        .checked_sub(CHECKPOINT_TRAILER_LEN as u64)
+        .ok_or_else(|| StoreError::Backend("ckpt file truncated during seq rewrite".into()))?;
+
+    file.seek(SeekFrom::Start(8))
+        .map_err(|e| StoreError::Backend(format!("seek ckpt seq: {e}")))?;
+    file.write_all(&new_seq.to_le_bytes())
+        .map_err(|e| StoreError::Backend(format!("write ckpt seq: {e}")))?;
+
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| StoreError::Backend(format!("seek ckpt rehash: {e}")))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = body_end;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        file.read_exact(&mut buf[..to_read])
+            .map_err(|e| StoreError::Backend(format!("rehash ckpt: {e}")))?;
+        hasher.update(&buf[..to_read]);
+        remaining -= to_read as u64;
+    }
+    let digest = hasher.finalize();
+    file.write_all(digest.as_bytes())
+        .map_err(|e| StoreError::Backend(format!("rewrite ckpt trailer: {e}")))?;
+    file.flush()
+        .map_err(|e| StoreError::Backend(format!("flush rewritten ckpt: {e}")))?;
+    Ok(())
+}
+
+/// Compact a [`FinalizedSnapshot`] (base `DiskIndexBundle` + in-RAM delta overlays)
+/// into a fresh NVMe generation (`ckpt_<seq:08x>_*.idx` + `upper.bin` + `active.meta`)
+/// in a single streaming pass with zero temp sort runs.
+pub fn compact_snapshot_to_disk_index(
+    idx_dir: &Path,
+    deployment_id: B256,
+    checkpoint_seq: u64,
+    snap: &FinalizedSnapshot,
+) -> Result<Arc<DiskIndexBundle>, StoreError> {
+    fs::create_dir_all(idx_dir)
+        .map_err(|e| StoreError::Backend(format!("create idx dir {}: {e}", idx_dir.display())))?;
+    let active = ActiveIndexMeta::for_generation(deployment_id, checkpoint_seq);
+
+    let storage_path = idx_dir.join(&active.storage_file);
+    let mut stor_w = SortedTableWriter::<37, 12>::create(&storage_path, DEFAULT_FENCEPOST_STRIDE)?;
+    snap.for_each_storage_ptr(|(owner, depth, prefix), ptr| {
+        let k = encode_storage_key(owner, depth, prefix);
+        let v = encode_pack_ptr_bytes(ptr);
+        stor_w.push_sorted(&k, &v)
+    })?;
+    let storage_disk = Arc::new(StoragePtrDisk::from_table(stor_w.finish()?));
+
+    let imm_path = idx_dir.join(&active.immutables_file);
+    let mut imm_w = SortedTableWriter::<33, 12>::create(&imm_path, DEFAULT_FENCEPOST_STRIDE)?;
+    snap.for_each_immutable_ptr(|(kind, hash), ptr| {
+        let k = encode_immutable_key(kind, hash);
+        let v = encode_pack_ptr_bytes(ptr);
+        imm_w.push_sorted(&k, &v)
+    })?;
+    let imm_disk = Arc::new(ImmutablePtrDisk::from_table(imm_w.finish()?));
+
+    let meta_path = idx_dir.join(&active.meta_file);
+    let mut meta_w = SortedTableWriter::<32, 17>::create(&meta_path, DEFAULT_FENCEPOST_STRIDE)?;
+    snap.for_each_contract_meta(|owner, meta| {
+        let v = encode_contract_meta_bytes(meta);
+        meta_w.push_sorted(owner.as_ref(), &v)
+    })?;
+    let meta_disk = Arc::new(ContractMetaDisk::from_table(meta_w.finish()?));
+
+    let upper_path = idx_dir.join(&active.upper_file);
+    save_upper_cache(
+        &upper_path,
+        deployment_id,
+        checkpoint_seq,
+        &snap.accounts,
+        &snap.upper_account,
+        &snap.upper_storage,
+    )?;
+    save_active_meta(idx_dir, &active)?;
+
+    Ok(Arc::new(DiskIndexBundle::new(
+        Some(storage_disk),
+        Some(meta_disk),
+        Some(imm_disk),
+        deployment_id,
+        checkpoint_seq,
+        vec![storage_path, meta_path, imm_path, upper_path],
+    )))
+}
+
 // ============================================================================
 // Snapshot Helpers
 // ============================================================================
@@ -988,6 +1677,10 @@ struct PackStoreState {
     snapshot: Arc<FinalizedSnapshot>,
     manifest: Manifest,
     manifest_etag: Option<String>,
+    /// In-memory hint advancing past previously uploaded orphan pack IDs across retries.
+    next_pack_id_hint: u32,
+    /// In-memory hint advancing past previously uploaded orphan manifest/checkpoint seqs across retries.
+    next_seq_hint: u64,
 }
 
 impl PackStoreState {
@@ -996,37 +1689,37 @@ impl PackStoreState {
             snapshot: Arc::new(FinalizedSnapshot::empty_authoritative(dense_accounts)),
             manifest: Manifest::default(),
             manifest_etag: None,
+            next_pack_id_hint: 1,
+            next_seq_hint: 1,
         }
     }
 }
 
 /// Build a canonical sorted [`CheckpointData`] directly from a [`FinalizedSnapshot`].
-fn checkpoint_from_snapshot(seq: u64, snap: &FinalizedSnapshot) -> CheckpointData {
+fn checkpoint_from_snapshot(seq: u64, snap: &FinalizedSnapshot) -> Result<CheckpointData, StoreError> {
     let mut accounts = Vec::with_capacity(snap.accounts.live_count());
     snap.accounts.for_each_live(|prefix, ptr| accounts.push((prefix, ptr)));
     if !snap.accounts.is_dense() {
         accounts.sort_unstable_by_key(|(p, _)| *p);
     }
 
-    let mut storage: Vec<((B256, PackDepth, u32), PackPtr)> = snap
-        .storage
-        .iter()
-        .filter(|(_, ptr)| !ptr.is_empty())
-        .map(|(&k, &ptr)| (k, ptr))
-        .collect();
-    storage.sort_unstable_by_key(|((o, d, p), _)| (*o, *d, *p));
+    let mut storage: Vec<((B256, PackDepth, u32), PackPtr)> = Vec::new();
+    snap.for_each_storage_ptr(|k, ptr| {
+        storage.push((k, ptr));
+        Ok(())
+    })?;
 
-    let mut immutables: Vec<((ImmutableKind, B256), PackPtr)> = snap
-        .immutables
-        .iter()
-        .filter(|(_, ptr)| !ptr.is_empty())
-        .map(|(&k, &ptr)| (k, ptr))
-        .collect();
-    immutables.sort_unstable_by_key(|((k, h), _)| (*k as u8, *h));
+    let mut immutables: Vec<((ImmutableKind, B256), PackPtr)> = Vec::new();
+    snap.for_each_immutable_ptr(|k, ptr| {
+        immutables.push((k, ptr));
+        Ok(())
+    })?;
 
-    let mut contract_meta: Vec<(B256, ContractMeta)> =
-        snap.contract_meta.iter().map(|(&o, &m)| (o, m)).collect();
-    contract_meta.sort_unstable_by_key(|(o, _)| *o);
+    let mut contract_meta: Vec<(B256, ContractMeta)> = Vec::new();
+    snap.for_each_contract_meta(|o, m| {
+        contract_meta.push((o, m));
+        Ok(())
+    })?;
 
     let mut upper_account: Vec<(Nibbles, Bytes)> =
         snap.upper_account.iter().map(|(p, b)| (*p, b.clone())).collect();
@@ -1040,7 +1733,7 @@ fn checkpoint_from_snapshot(seq: u64, snap: &FinalizedSnapshot) -> CheckpointDat
     }
     upper_storage.sort_by(|((ao, an), _), ((bo, bn), _)| ao.cmp(bo).then(an.cmp(bn)));
 
-    CheckpointData {
+    Ok(CheckpointData {
         seq,
         accounts,
         storage,
@@ -1048,46 +1741,17 @@ fn checkpoint_from_snapshot(seq: u64, snap: &FinalizedSnapshot) -> CheckpointDat
         contract_meta,
         upper_account,
         upper_storage,
-    }
+    })
 }
 
-/// Apply a batch of owner-keyed upper-storage updates to `snap`, delegating single-entry
-/// updates to [`FinalizedSnapshot::apply_upper_storage_update`] and coalescing multi-entry
-/// updates per owner to avoid O(N^2) inner-map cloning on large checkpoints or splits.
+/// Apply a batch of owner-keyed upper-storage updates to `snap`, leveraging
+/// [`FinalizedSnapshot::apply_upper_storage_update`]'s `Arc::make_mut` + no-op fast path.
 fn apply_upper_storage_batch(
     snap: &mut FinalizedSnapshot,
     updates: impl IntoIterator<Item = ((B256, Nibbles), Option<Bytes>)>,
 ) {
-    let mut by_owner: HashMap<B256, Vec<(Nibbles, Option<Bytes>)>> = HashMap::new();
     for ((owner, path), val) in updates {
-        by_owner.entry(owner).or_default().push((path, val));
-    }
-    for (owner, entries) in by_owner {
-        if entries.len() == 1 {
-            let (path, val) = entries.into_iter().next().unwrap();
-            snap.apply_upper_storage_update(owner, path, val);
-        } else {
-            let mut inner = snap
-                .upper_storage
-                .get(&owner)
-                .map(|a| (**a).clone())
-                .unwrap_or_default();
-            for (path, val) in entries {
-                match val {
-                    Some(bytes) => {
-                        inner.insert(path, bytes);
-                    }
-                    None => {
-                        inner.remove(&path);
-                    }
-                }
-            }
-            if inner.is_empty() {
-                snap.upper_storage.remove(&owner);
-            } else {
-                snap.upper_storage.insert(owner, Arc::new(inner));
-            }
-        }
+        snap.apply_upper_storage_update(owner, path, val);
     }
 }
 
@@ -1151,16 +1815,18 @@ impl S3Pacer {
     /// Acquire a token (if `max_rps > 0`) and an in-flight concurrency permit.
     pub fn acquire(&self) -> PacerPermit<'_> {
         self.wait_for_token();
-        let mut active = self.in_flight_mu.lock();
-        while *active >= self.max_in_flight {
-            self.slot_available.wait(&mut active);
-        }
-        *active += 1;
-        let current = *active;
-        drop(active);
+        let current = {
+            let mut active = self.in_flight_mu.lock();
+            while *active >= self.max_in_flight {
+                self.slot_available.wait(&mut active);
+            }
+            *active += 1;
+            let current = *active;
+            self.in_flight_now.store(current, Ordering::Relaxed);
+            current
+        };
 
         self.total_requests.fetch_add(1, Ordering::Relaxed);
-        self.in_flight_now.store(current, Ordering::Relaxed);
         let mut peak = self.peak_in_flight.load(Ordering::Relaxed);
         while current > peak {
             match self.peak_in_flight.compare_exchange_weak(
@@ -1189,22 +1855,25 @@ impl S3Pacer {
             return;
         }
         let rate = self.max_rps as f64;
-        loop {
-            let sleep_dur = {
-                let mut tb = self.bucket.lock();
-                let now = Instant::now();
-                let elapsed = now.saturating_duration_since(tb.last_refill).as_secs_f64();
-                if elapsed > 0.0 {
-                    tb.tokens = (tb.tokens + elapsed * rate).min(tb.capacity);
-                    tb.last_refill = now;
-                }
-                if tb.tokens >= 1.0 {
-                    tb.tokens -= 1.0;
-                    return;
-                }
-                Duration::from_secs_f64((1.0 - tb.tokens) / rate)
-            };
-            std::thread::sleep(sleep_dur);
+        // Reserve a token slot under the bucket lock so concurrent callers
+        // sleep to distinct target times instead of waking in a thundering herd.
+        let sleep_dur = {
+            let mut tb = self.bucket.lock();
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(tb.last_refill).as_secs_f64();
+            if elapsed > 0.0 {
+                tb.tokens = (tb.tokens + elapsed * rate).min(tb.capacity);
+                tb.last_refill = now;
+            }
+            tb.tokens -= 1.0;
+            if tb.tokens >= 0.0 {
+                None
+            } else {
+                Some(Duration::from_secs_f64((-tb.tokens) / rate))
+            }
+        };
+        if let Some(dur) = sleep_dur {
+            std::thread::sleep(dur);
         }
     }
 
@@ -1261,6 +1930,9 @@ pub struct EpochFlushReport {
     pub checkpoint_seq: Option<u64>,
     pub gc_rewritten_packs: Vec<u32>,
     pub gc_relocated_entries: usize,
+    /// `(key, old_ptr, new_ptr)` for every subtree relocated by generational GC
+    /// during this epoch, enabling local Tier 1 NVMe re-keying with zero S3 GETs.
+    pub gc_relocated: Vec<(SubtreeKey, PackPtr, PackPtr)>,
     pub gc_deleted_packs: Vec<u32>,
     /// Newly committed immutable [`FinalizedSnapshot`] after this epoch.
     pub snapshot: Arc<FinalizedSnapshot>,
@@ -1274,6 +1946,7 @@ impl PartialEq for EpochFlushReport {
             && self.checkpoint_seq == other.checkpoint_seq
             && self.gc_rewritten_packs == other.gc_rewritten_packs
             && self.gc_relocated_entries == other.gc_relocated_entries
+            && self.gc_relocated == other.gc_relocated
             && self.gc_deleted_packs == other.gc_deleted_packs
             && (Arc::ptr_eq(&self.snapshot, &other.snapshot)
                 || (self.snapshot.manifest_seq == other.snapshot.manifest_seq
@@ -1293,17 +1966,25 @@ impl std::fmt::Debug for EpochFlushReport {
             .field("checkpoint_seq", &self.checkpoint_seq)
             .field("gc_rewritten_packs", &self.gc_rewritten_packs)
             .field("gc_relocated_entries", &self.gc_relocated_entries)
+            .field("gc_relocated_len", &self.gc_relocated.len())
             .field("gc_deleted_packs", &self.gc_deleted_packs)
             .field("snapshot_seq", &self.snapshot.manifest_seq)
             .finish()
     }
 }
 
-/// Direct-offset S3 pack store holding finalized state and RAM pointer tables.
+/// Default wall-clock grace window (seconds) before physically deleting retired
+/// packs in production (`idx_dir.is_some()`), protecting concurrent `ReadView`s
+/// and read replicas during fast catch-up.
+pub const DEFAULT_GC_DELETE_GRACE_SECS: u64 = 600;
+
+/// Direct-offset S3 pack store holding finalized state and RAM/NVMe pointer tables.
 pub struct PackStore<S: ObjectStore> {
     store: Arc<S>,
     config: OriginConfig,
     pacer: S3Pacer,
+    idx_dir: Option<PathBuf>,
+    gc_grace_secs: u64,
     state: RwLock<PackStoreState>,
     write_lock: Mutex<()>,
 }
@@ -1311,20 +1992,45 @@ pub struct PackStore<S: ObjectStore> {
 impl<S: ObjectStore> PackStore<S> {
     /// Create a fresh empty pack store using the production 201 MiB dense account table.
     pub fn new_dense(store: Arc<S>, config: OriginConfig) -> Self {
-        Self::new_inner(store, config, true)
+        Self::new_inner(store, config, true, None)
     }
 
     /// Create a fresh empty pack store using a sparse account table (ideal for fast unit tests).
     pub fn new_sparse(store: Arc<S>, config: OriginConfig) -> Self {
-        Self::new_inner(store, config, false)
+        Self::new_inner(store, config, false, None)
     }
 
-    fn new_inner(store: Arc<S>, config: OriginConfig, dense_accounts: bool) -> Self {
+    /// Create a fresh empty pack store with an optional NVMe disk-index directory for
+    /// streaming checkpoint compaction.
+    pub fn new_with_index_dir(
+        store: Arc<S>,
+        config: OriginConfig,
+        dense_accounts: bool,
+        idx_dir: Option<&Path>,
+    ) -> Self {
+        Self::new_inner(store, config, dense_accounts, idx_dir.map(Path::to_path_buf))
+    }
+
+    /// Override the wall-clock GC deletion grace window (seconds).
+    pub fn with_gc_grace_secs(mut self, secs: u64) -> Self {
+        self.gc_grace_secs = secs;
+        self
+    }
+
+    fn new_inner(
+        store: Arc<S>,
+        config: OriginConfig,
+        dense_accounts: bool,
+        idx_dir: Option<PathBuf>,
+    ) -> Self {
         let pacer = S3Pacer::new(&config.s3);
+        let gc_grace_secs = if idx_dir.is_some() { DEFAULT_GC_DELETE_GRACE_SECS } else { 0 };
         Self {
             store,
             config,
             pacer,
+            idx_dir,
+            gc_grace_secs,
             state: RwLock::new(PackStoreState::empty(dense_accounts)),
             write_lock: Mutex::new(()),
         }
@@ -1334,18 +2040,30 @@ impl<S: ObjectStore> PackStore<S> {
     /// `manifest.json` → latest `checkpoints/<seq>.ckpt` → replay footers of `packs_since_checkpoint`
     /// (validating every header, trailer, and BLAKE3 checksum).
     pub fn recover(store: Arc<S>, config: OriginConfig) -> Result<Self, StoreError> {
-        Self::recover_inner(store, config, true)
+        Self::recover_with_index_dir(store, config, true, None)
     }
 
     /// Same as [`PackStore::recover`], using a sparse account table for fast unit tests.
     pub fn recover_sparse(store: Arc<S>, config: OriginConfig) -> Result<Self, StoreError> {
-        Self::recover_inner(store, config, false)
+        Self::recover_with_index_dir(store, config, false, None)
     }
 
-    fn recover_inner(
+    /// Recover finalized state from S3 with optional low-RAM NVMe disk-backed pointer tables
+    /// in `idx_dir`.
+    ///
+    /// When `idx_dir` is `Some(dir)`:
+    /// - Warm restart: if `<dir>/active.meta` matches `(manifest.deployment_id, ckpt_seq)` and
+    ///   all `.idx` + `upper.bin` files validate cleanly, opens them in `< 100 ms` without
+    ///   re-downloading the checkpoint from S3.
+    /// - Cold start / mismatch / corruption: streams `checkpoints/<seq:08x>.ckpt` directly to a
+    ///   temp file in `dir`, verifies BLAKE3 streaming, stream-decodes via `ExternalSorter` into
+    ///   NVMe `.idx` files, deletes the temp `.ckpt` file immediately, and replays any
+    ///   `packs_since_checkpoint` footers into the small in-RAM overlay.
+    pub fn recover_with_index_dir(
         store: Arc<S>,
         config: OriginConfig,
         dense_accounts: bool,
+        idx_dir: Option<&Path>,
     ) -> Result<Self, StoreError> {
         let manifest_obj = store.get_object(MANIFEST_KEY)?;
         let manifest: Manifest = serde_json::from_slice(&manifest_obj.bytes)
@@ -1354,31 +2072,114 @@ impl<S: ObjectStore> PackStore<S> {
         let mut snap = FinalizedSnapshot::empty_authoritative(dense_accounts);
 
         if let Some(ckpt_seq) = manifest.latest_checkpoint_seq {
-            let ckpt_obj = store.get_object(&checkpoint_key(ckpt_seq))?;
-            let ckpt = decode_checkpoint(&ckpt_obj.bytes, ckpt_seq)?;
-            for (prefix, ptr) in ckpt.accounts {
-                snap.accounts.set(prefix, ptr);
-            }
-            for (k, ptr) in ckpt.storage {
-                if !ptr.is_empty() {
-                    snap.storage.insert(k, ptr);
+            if let Some(dir) = idx_dir {
+                fs::create_dir_all(dir).map_err(|e| {
+                    StoreError::Backend(format!("create idx dir {}: {e}", dir.display()))
+                })?;
+
+                let mut warm_loaded = false;
+                if let Some(meta) = load_active_meta(dir) {
+                    if meta.deployment_id == manifest.deployment_id
+                        && meta.checkpoint_seq == ckpt_seq
+                    {
+                        match (
+                            DiskIndexBundle::open_from_meta(dir, &meta),
+                            load_upper_cache(
+                                &dir.join(&meta.upper_file),
+                                manifest.deployment_id,
+                                ckpt_seq,
+                                dense_accounts,
+                            ),
+                        ) {
+                            (Ok(bundle), Ok((accounts, upper_account, upper_storage))) => {
+                                tracing::info!(
+                                    deployment_id = %manifest.deployment_id,
+                                    checkpoint_seq = ckpt_seq,
+                                    storage_ptrs = bundle.storage.as_ref().map_or(0, |t| t.record_count()),
+                                    contract_meta = bundle.contract_meta.as_ref().map_or(0, |t| t.record_count()),
+                                    immutables = bundle.immutables.as_ref().map_or(0, |t| t.record_count()),
+                                    "loaded existing NVMe disk index (warm restart)"
+                                );
+                                cleanup_unreferenced_files(dir, Some(&meta));
+                                snap.accounts = accounts;
+                                snap.upper_account = upper_account;
+                                snap.upper_storage = upper_storage;
+                                snap.install_disk_index(Arc::new(bundle));
+                                warm_loaded = true;
+                            }
+                            (bundle_res, upper_res) => {
+                                tracing::warn!(
+                                    bundle_err = ?bundle_res.err(),
+                                    upper_err = ?upper_res.err(),
+                                    "existing NVMe disk index corrupt or incomplete; rebuilding from S3 checkpoint"
+                                );
+                            }
+                        }
+                    } else {
+                        tracing::info!(
+                            disk_deployment_id = %meta.deployment_id,
+                            manifest_deployment_id = %manifest.deployment_id,
+                            disk_ckpt_seq = meta.checkpoint_seq,
+                            manifest_ckpt_seq = ckpt_seq,
+                            "NVMe disk index stamp mismatch; rebuilding from S3 checkpoint"
+                        );
+                    }
                 }
-            }
-            for (k, ptr) in ckpt.immutables {
-                if !ptr.is_empty() {
-                    snap.immutables.insert(k, ptr);
+
+                if !warm_loaded {
+                    let _ = fs::remove_file(dir.join(crate::disk_index::ACTIVE_META_FILENAME));
+                    cleanup_unreferenced_files(dir, None);
+
+                    let tmp_ckpt = TempFileGuard::new(next_ckpt_temp_path(dir, "dl"));
+                    let ckpt_key = checkpoint_key(ckpt_seq);
+                    tracing::info!(
+                        key = %ckpt_key,
+                        dest = %tmp_ckpt.path().display(),
+                        "streaming checkpoint from S3 to NVMe disk index..."
+                    );
+                    store.get_object_to_file(&ckpt_key, tmp_ckpt.path())?;
+                    let (decoded_snap, _active) = decode_checkpoint_file_to_disk_index(
+                        tmp_ckpt.path(),
+                        ckpt_seq,
+                        manifest.deployment_id,
+                        dense_accounts,
+                        dir,
+                        DEFAULT_SORTER_MEM_BYTES,
+                    )?;
+                    drop(tmp_ckpt);
+                    snap = decoded_snap;
                 }
+            } else {
+                let ckpt_obj = store.get_object(&checkpoint_key(ckpt_seq))?;
+                let ckpt = decode_checkpoint(&ckpt_obj.bytes, ckpt_seq)?;
+                for (prefix, ptr) in ckpt.accounts {
+                    snap.accounts.set(prefix, ptr);
+                }
+                for ((owner, depth, prefix), ptr) in ckpt.storage {
+                    if !ptr.is_empty() {
+                        snap.set_storage_ptr(owner, depth, prefix, ptr);
+                    }
+                }
+                for ((kind, hash), ptr) in ckpt.immutables {
+                    if !ptr.is_empty() {
+                        snap.set_immutable_ptr(kind, hash, ptr);
+                    }
+                }
+                for (owner, meta) in ckpt.contract_meta {
+                    snap.set_contract_meta(owner, meta);
+                }
+                for (k, v) in ckpt.upper_account {
+                    snap.upper_account.insert(k, v);
+                }
+                apply_upper_storage_batch(
+                    &mut snap,
+                    ckpt.upper_storage.into_iter().map(|(k, v)| (k, Some(v))),
+                );
             }
-            for (owner, meta) in ckpt.contract_meta {
-                snap.contract_meta.insert(owner, meta);
-            }
-            for (k, v) in ckpt.upper_account {
-                snap.upper_account.insert(k, v);
-            }
-            apply_upper_storage_batch(
-                &mut snap,
-                ckpt.upper_storage.into_iter().map(|(k, v)| (k, Some(v))),
-            );
+        } else if let Some(dir) = idx_dir {
+            let _ = fs::create_dir_all(dir);
+            let _ = fs::remove_file(dir.join(crate::disk_index::ACTIVE_META_FILENAME));
+            cleanup_unreferenced_files(dir, None);
         }
 
         for &pack_id in &manifest.packs_since_checkpoint {
@@ -1394,23 +2195,12 @@ impl<S: ObjectStore> PackStore<S> {
                         snap.set_subtree_ptr(sk, ptr);
                     }
                     PackEntryKey::Immutable { kind, hash } => {
-                        if ptr.is_empty() {
-                            snap.immutables.remove(&(kind, hash));
-                        } else {
-                            snap.immutables.insert((kind, hash), ptr);
-                        }
+                        snap.set_immutable_ptr(kind, hash, ptr);
                     }
                 }
             }
             for (owner, meta) in footer.contract_meta_updates {
-                match meta {
-                    Some(m) => {
-                        snap.contract_meta.insert(owner, m);
-                    }
-                    None => {
-                        snap.contract_meta.remove(&owner);
-                    }
-                }
+                snap.apply_contract_meta(owner, meta);
             }
             for (path, val) in footer.upper_account_updates {
                 match val {
@@ -1432,14 +2222,21 @@ impl<S: ObjectStore> PackStore<S> {
         snap.authoritative_ptrs = true;
 
         let pacer = S3Pacer::new(&config.s3);
+        let gc_grace_secs = if idx_dir.is_some() { DEFAULT_GC_DELETE_GRACE_SECS } else { 0 };
+        let next_pack_id_hint = manifest.next_pack_id.max(1);
+        let next_seq_hint = manifest.seq.saturating_add(1);
         Ok(Self {
             store,
             config,
             pacer,
+            idx_dir: idx_dir.map(Path::to_path_buf),
+            gc_grace_secs,
             state: RwLock::new(PackStoreState {
                 snapshot: Arc::new(snap),
                 manifest,
                 manifest_etag: Some(manifest_obj.etag),
+                next_pack_id_hint,
+                next_seq_hint,
             }),
             write_lock: Mutex::new(()),
         })
@@ -1509,24 +2306,17 @@ impl<S: ObjectStore> PackStore<S> {
     }
 
     pub fn all_contract_meta(&self) -> HashMap<B256, ContractMeta> {
-        self.state
-            .read()
-            .snapshot
-            .contract_meta
-            .iter()
-            .map(|(&o, &m)| (o, m))
-            .collect()
+        let snap = self.snapshot();
+        let mut out = HashMap::new();
+        let _ = snap.for_each_contract_meta(|o, m| {
+            out.insert(o, m);
+            Ok(())
+        });
+        out
     }
 
     pub fn storage_ptrs_for_contract(&self, owner: &B256) -> Vec<(SubtreeKey, PackPtr)> {
-        let snap = self.snapshot();
-        snap.storage
-            .iter()
-            .filter_map(|(&(o, depth, prefix), &ptr)| {
-                (o == *owner && !ptr.is_empty())
-                    .then_some((SubtreeKey::Storage { owner: o, depth, prefix }, ptr))
-            })
-            .collect()
+        self.snapshot().storage_ptrs_for_owner(owner)
     }
 
     /// Return all live storage subtree pointers for `owner` matching `depth`.
@@ -1535,14 +2325,7 @@ impl<S: ObjectStore> PackStore<S> {
         owner: &B256,
         target_depth: PackDepth,
     ) -> Vec<(SubtreeKey, PackPtr)> {
-        let snap = self.snapshot();
-        snap.storage
-            .iter()
-            .filter_map(|(&(o, depth, prefix), &ptr)| {
-                (o == *owner && depth == target_depth && !ptr.is_empty())
-                    .then_some((SubtreeKey::Storage { owner: o, depth, prefix }, ptr))
-            })
-            .collect()
+        self.snapshot().storage_ptrs_for_owner_at_depth(owner, target_depth)
     }
 
     /// Fetch raw compressed pack bytes directly by immutable [`PackPtr`] using strictly 1.0
@@ -1657,11 +2440,7 @@ impl<S: ObjectStore> PackStore<S> {
             manifest.next_pack_id = min_next_pack_id;
         }
         if manifest.deployment_id.is_zero() {
-            manifest.deployment_id = compute_deployment_id(
-                manifest.finalized_hash,
-                manifest.finalized_state_root,
-                manifest.finalized_number,
-            );
+            manifest.deployment_id = generate_deployment_id();
         }
 
         snapshot.manifest_seq = seq;
@@ -1670,7 +2449,7 @@ impl<S: ObjectStore> PackStore<S> {
         snapshot.finalized_state_root = manifest.finalized_state_root;
         snapshot.authoritative_ptrs = true;
 
-        let ckpt_data = checkpoint_from_snapshot(seq, &snapshot);
+        let ckpt_data = checkpoint_from_snapshot(seq, &snapshot)?;
         let ckpt_bytes = encode_checkpoint(&ckpt_data, self.config.packs.zstd_level)?;
         self.store.put_conditional(&checkpoint_key(seq), ckpt_bytes, None)?;
 
@@ -1685,6 +2464,8 @@ impl<S: ObjectStore> PackStore<S> {
         {
             let mut st = self.state.write();
             st.snapshot = Arc::clone(&committed_snap);
+            st.next_pack_id_hint = manifest.next_pack_id.max(1);
+            st.next_seq_hint = manifest.seq.saturating_add(1);
             st.manifest = manifest;
             st.manifest_etag = Some(new_etag);
         }
@@ -1724,23 +2505,29 @@ impl<S: ObjectStore> PackStore<S> {
     /// 5. Write `manifests/<seq:08x>.json` and CAS-commit `manifest.json` via `put_conditional`.
     ///    On `StoreError::PreconditionFailed` (split-brain fence) or any failure before commit,
     ///    in-memory state is untouched and no packs are deleted.
-    /// 6. Physically delete retired packs whose `gc_delete_delay_epochs` has elapsed.
+    /// 6. Physically delete retired packs whose `gc_delete_delay_epochs` and wall-clock grace
+    ///    window have elapsed.
     pub fn flush_epoch(&self, batch: EpochBatch) -> Result<EpochFlushReport, StoreError> {
+        self.flush_epoch_ref(&batch)
+    }
+
+    /// Borrowed variant of [`Self::flush_epoch`] that avoids cloning `batch.subtrees`.
+    pub fn flush_epoch_ref(&self, batch: &EpochBatch) -> Result<EpochFlushReport, StoreError> {
         let _writer_guard = self.write_lock.lock();
 
         // Validate & deduplicate batch entries; reject overlapping write + delete for the same key.
-        let deleted_set: HashSet<SubtreeKey> = batch.deleted_subtrees.into_iter().collect();
-        let mut subtree_writes: Vec<(SubtreeKey, Vec<u8>)> = Vec::new();
+        let deleted_set: HashSet<SubtreeKey> = batch.deleted_subtrees.iter().copied().collect();
+        let mut subtree_writes: Vec<(SubtreeKey, &[u8])> = Vec::new();
         {
-            let mut dedup: HashMap<SubtreeKey, Vec<u8>> = HashMap::new();
-            for (k, v) in batch.subtrees {
-                validate_subtree_key(&k)?;
-                if deleted_set.contains(&k) {
+            let mut dedup: HashMap<SubtreeKey, &[u8]> = HashMap::new();
+            for (k, v) in &batch.subtrees {
+                validate_subtree_key(k)?;
+                if deleted_set.contains(k) {
                     return Err(StoreError::Backend(format!(
                         "EpochBatch contains overlapping write and delete for subtree {k:?}"
                     )));
                 }
-                dedup.insert(k, v);
+                dedup.insert(*k, v.as_slice());
             }
             for k in &deleted_set {
                 validate_subtree_key(k)?;
@@ -1753,25 +2540,27 @@ impl<S: ObjectStore> PackStore<S> {
         deleted_keys.sort_by_key(subtree_sort_key);
 
         let mut meta_updates_map: HashMap<B256, Option<ContractMeta>> = HashMap::new();
-        for (owner, meta) in batch.contract_meta_updates {
+        for &(owner, meta) in &batch.contract_meta_updates {
             meta_updates_map.insert(owner, meta);
         }
         let mut upper_acct_map: HashMap<Nibbles, Option<Bytes>> = HashMap::new();
-        for (path, val) in batch.upper_account_updates {
-            upper_acct_map.insert(path, val);
+        for (path, val) in &batch.upper_account_updates {
+            upper_acct_map.insert(*path, val.clone());
         }
         let mut upper_stor_map: HashMap<(B256, Nibbles), Option<Bytes>> = HashMap::new();
-        for (key, val) in batch.upper_storage_updates {
-            upper_stor_map.insert(key, val);
+        for (key, val) in &batch.upper_storage_updates {
+            upper_stor_map.insert(*key, val.clone());
         }
 
         // Snapshot committed state in O(1) without holding the lock during S3 IO.
-        let (prev_snapshot, prev_manifest, prev_etag) = {
+        let (prev_snapshot, prev_manifest, prev_etag, prev_pack_id_hint, prev_seq_hint) = {
             let st = self.state.read();
             (
                 Arc::clone(&st.snapshot),
                 st.manifest.clone(),
                 st.manifest_etag.clone(),
+                st.next_pack_id_hint,
+                st.next_seq_hint,
             )
         };
 
@@ -1814,55 +2603,61 @@ impl<S: ObjectStore> PackStore<S> {
 
         // Filter immutable blobs: write-once, skip anything already present or duplicated.
         let mut seen_imm: HashSet<(ImmutableKind, B256)> = HashSet::new();
-        let mut new_immutables: Vec<(ImmutableKind, B256, Bytes)> = Vec::new();
-        for (kind, hash, bytes) in batch.immutables {
-            if !prev_snapshot.immutable_ptr(kind, &hash).is_empty() {
+        let mut new_immutables: Vec<(ImmutableKind, B256, &Bytes)> = Vec::new();
+        for (kind, hash, bytes) in &batch.immutables {
+            if !prev_snapshot.immutable_ptr(*kind, hash).is_empty() {
                 continue;
             }
-            if seen_imm.insert((kind, hash)) {
-                new_immutables.push((kind, hash, bytes));
+            if seen_imm.insert((*kind, *hash)) {
+                new_immutables.push((*kind, *hash, bytes));
             }
         }
 
         // Identify GC-eligible mutable packs after accounting for this epoch's overwrites.
-        // Tier A7: skip any pack still in `packs_since_checkpoint` so its tombstones,
-        // contract metadata, and upper-trie updates are already durable in the latest checkpoint.
-        // Still reclaim completely dead packs (`live_bytes == 0`) once they leave
-        // `packs_since_checkpoint`, and bound total relocated bytes per epoch.
+        // Skip any pack still in `packs_since_checkpoint` so its tombstones, contract metadata,
+        // and upper-trie updates are already durable in the latest checkpoint.
+        // Always reclaim completely dead packs (`live_bytes == 0`, including `total_bytes == 0`
+        // metadata/tombstone-only packs once checkpointed), and prioritize live candidates by
+        // lowest `live_ratio` first under the per-epoch relocation cap.
         const MAX_GC_RELOCATE_BYTES: u64 = 512 * 1024 * 1024;
         let min_pack_bytes = self.config.packs.gc_min_pack_mib.saturating_mul(1024 * 1024);
-        let mut relocated_budget_used: u64 = 0;
         let mut gc_candidates: Vec<(u32, u64)> = Vec::new();
+        let mut live_candidates: Vec<(f64, u32, u64)> = Vec::new();
         for m in &staged_packs {
             if m.kind != PackKind::Mutable
                 || m.retired_at_epoch.is_some()
-                || m.total_bytes == 0
                 || psc_set.contains(&m.pack_id)
             {
                 continue;
             }
-            let is_dead = m.live_bytes == 0;
-            let below_ratio = m.total_bytes >= min_pack_bytes
-                && (m.live_bytes as f64)
-                    < (m.total_bytes as f64) * self.config.packs.gc_live_ratio;
-            if is_dead {
+            if m.live_bytes == 0 {
                 gc_candidates.push((m.pack_id, 0));
-            } else if below_ratio
-                && relocated_budget_used.saturating_add(m.live_bytes) <= MAX_GC_RELOCATE_BYTES
+            } else if m.total_bytes >= min_pack_bytes
+                && (m.live_bytes as f64)
+                    < (m.total_bytes as f64) * self.config.packs.gc_live_ratio
             {
-                relocated_budget_used = relocated_budget_used.saturating_add(m.live_bytes);
-                gc_candidates.push((m.pack_id, m.live_bytes));
+                live_candidates.push((m.live_ratio(), m.pack_id, m.live_bytes));
+            }
+        }
+        live_candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut relocated_budget_used: u64 = 0;
+        for (_, pack_id, live_bytes) in live_candidates {
+            if relocated_budget_used.saturating_add(live_bytes) <= MAX_GC_RELOCATE_BYTES {
+                relocated_budget_used = relocated_budget_used.saturating_add(live_bytes);
+                gc_candidates.push((pack_id, live_bytes));
             }
         }
 
-        let new_seq = prev_manifest.seq + 1;
-        let mut next_pack_id = prev_manifest.next_pack_id;
+        let logical_next_seq = prev_manifest.seq + 1;
+        let start_seq = logical_next_seq.max(prev_seq_hint);
+        let mut next_pack_id = prev_manifest.next_pack_id.max(prev_pack_id_hint).max(1);
+        let now_unix = now_unix_secs();
 
         // O(1) COW snapshot clone for staging this epoch's committed state.
         let mut next_snap = (*prev_snapshot).clone();
 
         // Step 1: Generational GC — stream each live candidate pack once and relocate surviving entries.
-        let mut gc_relocated_subtrees: Vec<(SubtreeKey, Vec<u8>)> = Vec::new();
+        let mut gc_relocated_subtrees: Vec<(SubtreeKey, PackPtr, Vec<u8>)> = Vec::new();
         let mut gc_rewritten_packs: Vec<u32> = Vec::new();
         let mut gc_relocated_entries: usize = 0;
 
@@ -1890,30 +2685,24 @@ impl<S: ObjectStore> PackStore<S> {
                                     "GC entry out of bounds in pack {gc_pack_id}"
                                 ))
                             })?;
-                            gc_relocated_subtrees.push((sk, slice.to_vec()));
+                            gc_relocated_subtrees.push((sk, cur, slice.to_vec()));
                             gc_relocated_entries += 1;
                         }
                     }
                 }
             }
 
-            if let Some(meta) = staged_packs.iter_mut().find(|m| m.pack_id == gc_pack_id) {
-                meta.retired_at_epoch = Some(new_seq);
-                meta.live_bytes = 0;
+            if let Some(&idx) = pack_pos.get(&gc_pack_id) {
+                staged_packs[idx].retired_at_epoch = Some(start_seq);
+                staged_packs[idx].retired_at_unix = now_unix;
+                staged_packs[idx].live_bytes = 0;
             }
             gc_rewritten_packs.push(gc_pack_id);
         }
 
         // Apply metadata & upper-trie updates to the staged COW snapshot.
         for (&owner, &meta) in &meta_updates_map {
-            match meta {
-                Some(m) => {
-                    next_snap.contract_meta.insert(owner, m);
-                }
-                None => {
-                    next_snap.contract_meta.remove(&owner);
-                }
-            }
+            next_snap.apply_contract_meta(owner, meta);
         }
         for (path, val) in &upper_acct_map {
             match val {
@@ -1933,6 +2722,8 @@ impl<S: ObjectStore> PackStore<S> {
         // Step 2: Build & upload mutable pack (if non-empty) using If-None-Match: *
         // so a fenced/zombie writer can NEVER overwrite a live writer's committed pack.
         let mut mutable_pack_id: Option<u32> = None;
+        let mut gc_relocated: Vec<(SubtreeKey, PackPtr, PackPtr)> =
+            Vec::with_capacity(gc_relocated_subtrees.len());
         if !subtree_writes.is_empty()
             || !gc_relocated_subtrees.is_empty()
             || !effective_deletes.is_empty()
@@ -1945,10 +2736,15 @@ impl<S: ObjectStore> PackStore<S> {
                 batch.finalized_number,
                 self.config.packs.zstd_level,
             );
-            let mut written_ptrs: Vec<(SubtreeKey, u32, u32)> = Vec::new();
-            for (sk, blob) in subtree_writes.into_iter().chain(gc_relocated_subtrees) {
+            let mut written_ptrs: Vec<(SubtreeKey, Option<PackPtr>, u32, u32)> =
+                Vec::with_capacity(subtree_writes.len() + gc_relocated_subtrees.len());
+            for (sk, blob) in subtree_writes {
+                let (offset, len) = builder.push_blob(PackEntryKey::Subtree(sk), blob)?;
+                written_ptrs.push((sk, None, offset, len));
+            }
+            for (sk, old_ptr, blob) in gc_relocated_subtrees {
                 let (offset, len) = builder.push_blob(PackEntryKey::Subtree(sk), &blob)?;
-                written_ptrs.push((sk, offset, len));
+                written_ptrs.push((sk, Some(old_ptr), offset, len));
             }
             for sk in effective_deletes {
                 builder.push_tombstone(PackEntryKey::Subtree(sk))?;
@@ -1972,8 +2768,12 @@ impl<S: ObjectStore> PackStore<S> {
 
             let (pack_bytes, payload_bytes, _entries) = builder.finish()?;
             let pid = self.put_pack_unique(&mut next_pack_id, pack_bytes, prev_etag.as_deref())?;
-            for (sk, offset, len) in written_ptrs {
-                next_snap.set_subtree_ptr(sk, PackPtr { pack_id: pid, offset, len });
+            for (sk, old_ptr_opt, offset, len) in written_ptrs {
+                let new_ptr = PackPtr { pack_id: pid, offset, len };
+                next_snap.set_subtree_ptr(sk, new_ptr);
+                if let Some(old_ptr) = old_ptr_opt {
+                    gc_relocated.push((sk, old_ptr, new_ptr));
+                }
             }
 
             staged_packs.push(PackMeta {
@@ -1982,6 +2782,7 @@ impl<S: ObjectStore> PackStore<S> {
                 live_bytes: payload_bytes,
                 kind: PackKind::Mutable,
                 retired_at_epoch: None,
+                retired_at_unix: 0,
             });
             staged_packs_since_ckpt.push(pid);
             mutable_pack_id = Some(pid);
@@ -2009,8 +2810,8 @@ impl<S: ObjectStore> PackStore<S> {
 
             let (pack_bytes, payload_bytes, _entries) = builder.finish()?;
             let pid = self.put_pack_unique(&mut next_pack_id, pack_bytes, prev_etag.as_deref())?;
-            for (k, offset, len) in written_imm {
-                next_snap.immutables.insert(k, PackPtr { pack_id: pid, offset, len });
+            for ((kind, hash), offset, len) in written_imm {
+                next_snap.set_immutable_ptr(kind, hash, PackPtr { pack_id: pid, offset, len });
             }
 
             staged_packs.push(PackMeta {
@@ -2019,18 +2820,23 @@ impl<S: ObjectStore> PackStore<S> {
                 live_bytes: payload_bytes,
                 kind: PackKind::Immutable,
                 retired_at_epoch: None,
+                retired_at_unix: 0,
             });
             staged_packs_since_ckpt.push(pid);
             immutable_pack_id = Some(pid);
         }
 
-        // Step 4: Identify retired packs whose delayed-delete window has elapsed.
+        // Step 4: Identify retired packs whose epoch delay AND wall-clock grace have elapsed.
         let psc_after: HashSet<u32> = staged_packs_since_ckpt.iter().copied().collect();
-        let delay = self.config.packs.gc_delete_delay_epochs;
+        let delay = self.config.packs.gc_delete_delay_epochs.max(1);
         let mut packs_to_delete: Vec<u32> = Vec::new();
         staged_packs.retain(|m| {
             if let Some(retired_at) = m.retired_at_epoch {
-                if new_seq.saturating_sub(retired_at) >= delay && !psc_after.contains(&m.pack_id) {
+                let epoch_ok = logical_next_seq.saturating_sub(retired_at) >= delay;
+                let grace_ok = self.gc_grace_secs == 0
+                    || m.retired_at_unix == 0
+                    || now_unix.saturating_sub(m.retired_at_unix) >= self.gc_grace_secs;
+                if epoch_ok && grace_ok && !psc_after.contains(&m.pack_id) {
                     packs_to_delete.push(m.pack_id);
                     return false;
                 }
@@ -2042,37 +2848,46 @@ impl<S: ObjectStore> PackStore<S> {
         let ckpt_every = self.config.packs.checkpoint_every_epochs;
         let epochs_since_ckpt = prev_manifest
             .latest_checkpoint_seq
-            .map_or(new_seq, |c| new_seq.saturating_sub(c));
+            .map_or(logical_next_seq, |c| logical_next_seq.saturating_sub(c));
         let should_checkpoint = ckpt_every > 0 && epochs_since_ckpt >= ckpt_every;
-        let mut cached_ckpt_data =
-            should_checkpoint.then(|| checkpoint_from_snapshot(new_seq, &next_snap));
+
         let retired_this_epoch: HashSet<u32> = gc_rewritten_packs.iter().copied().collect();
 
         let deployment_id = if !prev_manifest.deployment_id.is_zero() {
             prev_manifest.deployment_id
         } else if prev_manifest.seq == 0 {
-            compute_deployment_id(
-                batch.finalized_hash,
-                batch.finalized_state_root,
-                batch.finalized_number,
-            )
+            generate_deployment_id()
         } else {
             B256::ZERO
         };
 
+        let mut streaming_ckpt_file: Option<TempFileGuard> = None;
+        let mut in_mem_ckpt_bytes: Option<Vec<u8>> = None;
+        let mut ckpt_encoded_seq: u64 = 0;
+
         let (final_seq, new_manifest, manifest_json, checkpoint_seq) = {
-            let mut seq = new_seq;
-            let mut attempt = 0usize;
+            let mut seq = start_seq;
+
+            // Probe `versioned_manifest_key(seq)` (and `checkpoint_key(seq)`) BEFORE
+            // encoding/uploading a checkpoint so an orphan manifest never orphans a
+            // freshly uploaded multi-GB checkpoint.
+            if should_checkpoint && self.seq_slot_occupied(seq, true)? {
+                self.check_not_fenced(prev_etag.as_deref())?;
+                seq = self.probe_free_seq(seq.saturating_add(1), true)?;
+                self.bump_seq_hint(seq);
+            }
+
+            let mut round = 0usize;
             loop {
-                attempt += 1;
-                if attempt > 64 {
+                round += 1;
+                if round > 64 {
                     return Err(StoreError::Backend(
                         "exceeded retry budget allocating unique manifest/checkpoint seq".into(),
                     ));
                 }
 
                 // Keep retired_at_epoch in sync if we bumped seq past an orphan.
-                if seq != new_seq && !retired_this_epoch.is_empty() {
+                if seq != start_seq && !retired_this_epoch.is_empty() {
                     for m in &mut staged_packs {
                         if retired_this_epoch.contains(&m.pack_id) {
                             m.retired_at_epoch = Some(seq);
@@ -2084,21 +2899,71 @@ impl<S: ObjectStore> PackStore<S> {
                 let mut psc_for_manifest = staged_packs_since_ckpt.clone();
                 let mut ckpt_seq_out = None;
 
-                if let Some(ref mut ckpt_data) = cached_ckpt_data {
-                    ckpt_data.seq = seq;
-                    let ckpt_bytes = encode_checkpoint(ckpt_data, self.config.packs.zstd_level)?;
-                    match self.store.put_conditional(&checkpoint_key(seq), ckpt_bytes, None) {
-                        Ok(_) => {
-                            latest_ckpt = Some(seq);
-                            psc_for_manifest.clear();
-                            ckpt_seq_out = Some(seq);
+                if should_checkpoint {
+                    // Encode checkpoint lazily once on the first free `seq`; on subsequent
+                    // race retries only rewrite the 8-byte seq + 32-byte BLAKE3 trailer.
+                    if let Some(ref dir) = self.idx_dir {
+                        if streaming_ckpt_file.is_none() {
+                            let guard = TempFileGuard::new(next_ckpt_temp_path(dir, "enc"));
+                            encode_checkpoint_snapshot_to_file(
+                                seq,
+                                &next_snap,
+                                self.config.packs.zstd_level,
+                                guard.path(),
+                            )?;
+                            streaming_ckpt_file = Some(guard);
+                            ckpt_encoded_seq = seq;
+                        } else if seq != ckpt_encoded_seq {
+                            let path = streaming_ckpt_file.as_ref().unwrap().path();
+                            rewrite_checkpoint_file_seq(path, seq)?;
+                            ckpt_encoded_seq = seq;
                         }
-                        Err(StoreError::PreconditionFailed(_)) => {
-                            self.check_not_fenced(prev_etag.as_deref())?;
-                            seq += 1;
-                            continue;
+                        let path = streaming_ckpt_file.as_ref().unwrap().path();
+                        match self.store.put_conditional_from_file(&checkpoint_key(seq), path, None)
+                        {
+                            Ok(_) => {
+                                self.bump_seq_hint(seq.saturating_add(1));
+                                latest_ckpt = Some(seq);
+                                psc_for_manifest.clear();
+                                ckpt_seq_out = Some(seq);
+                            }
+                            Err(StoreError::PreconditionFailed(_)) => {
+                                self.check_not_fenced(prev_etag.as_deref())?;
+                                seq = self.probe_free_seq(seq.saturating_add(1), true)?;
+                                self.bump_seq_hint(seq);
+                                continue;
+                            }
+                            Err(e) => return Err(e),
                         }
-                        Err(e) => return Err(e),
+                    } else {
+                        if in_mem_ckpt_bytes.is_none() {
+                            let ckpt_data = checkpoint_from_snapshot(seq, &next_snap)?;
+                            in_mem_ckpt_bytes =
+                                Some(encode_checkpoint(&ckpt_data, self.config.packs.zstd_level)?);
+                            ckpt_encoded_seq = seq;
+                        } else if seq != ckpt_encoded_seq {
+                            rewrite_checkpoint_bytes_seq(
+                                in_mem_ckpt_bytes.as_mut().unwrap(),
+                                seq,
+                            )?;
+                            ckpt_encoded_seq = seq;
+                        }
+                        let bytes = in_mem_ckpt_bytes.as_ref().unwrap().clone();
+                        match self.store.put_conditional(&checkpoint_key(seq), bytes, None) {
+                            Ok(_) => {
+                                self.bump_seq_hint(seq.saturating_add(1));
+                                latest_ckpt = Some(seq);
+                                psc_for_manifest.clear();
+                                ckpt_seq_out = Some(seq);
+                            }
+                            Err(StoreError::PreconditionFailed(_)) => {
+                                self.check_not_fenced(prev_etag.as_deref())?;
+                                seq = self.probe_free_seq(seq.saturating_add(1), true)?;
+                                self.bump_seq_hint(seq);
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
 
@@ -2117,18 +2982,44 @@ impl<S: ObjectStore> PackStore<S> {
                     .map_err(|e| StoreError::Backend(format!("serialize manifest: {e}")))?;
 
                 match self.store.put_conditional(&versioned_manifest_key(seq), json.clone(), None) {
-                    Ok(_) => break (seq, candidate, json, ckpt_seq_out),
+                    Ok(_) => {
+                        self.bump_seq_hint(seq.saturating_add(1));
+                        break (seq, candidate, json, ckpt_seq_out);
+                    }
                     Err(StoreError::PreconditionFailed(_)) => {
                         self.check_not_fenced(prev_etag.as_deref())?;
-                        seq += 1;
+                        seq = self.probe_free_seq(seq.saturating_add(1), should_checkpoint)?;
+                        self.bump_seq_hint(seq);
                         continue;
                     }
                     Err(e) => return Err(e),
                 }
             }
         };
+        drop(streaming_ckpt_file);
+        drop(in_mem_ckpt_bytes);
 
         let new_etag = self.commit_manifest_cas(&manifest_json, prev_etag.as_deref())?;
+
+        // Compact NVMe disk index + overlays into a fresh generation after a checkpoint
+        // commits so in-RAM overlays stay bounded forever while old pinned `ReadView`s
+        // retain their previous generation's files cleanly until dropped.
+        let mut superseded_bundle: Option<Arc<DiskIndexBundle>> = None;
+        if let (Some(ckpt_seq), Some(dir)) = (checkpoint_seq, &self.idx_dir) {
+            match compact_snapshot_to_disk_index(dir, deployment_id, ckpt_seq, &next_snap) {
+                Ok(new_bundle) => {
+                    superseded_bundle = next_snap.disk_index.clone();
+                    next_snap.install_disk_index(new_bundle);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        checkpoint_seq = ckpt_seq,
+                        error = %e,
+                        "NVMe disk index compaction failed after S3 checkpoint commit; retaining overlays"
+                    );
+                }
+            }
+        }
 
         // Commit point passed: swap immutable snapshot + manifest atomically.
         next_snap.manifest_seq = final_seq;
@@ -2140,8 +3031,13 @@ impl<S: ObjectStore> PackStore<S> {
         {
             let mut st = self.state.write();
             st.snapshot = Arc::clone(&committed_snap);
+            st.next_pack_id_hint = new_manifest.next_pack_id.max(1);
+            st.next_seq_hint = final_seq.saturating_add(1);
             st.manifest = new_manifest;
             st.manifest_etag = Some(new_etag);
+        }
+        if let Some(old_bundle) = superseded_bundle {
+            old_bundle.mark_superseded();
         }
 
         // Step 7: Physically delete expired retired packs (best-effort after manifest commit).
@@ -2162,6 +3058,7 @@ impl<S: ObjectStore> PackStore<S> {
             checkpoint_seq,
             gc_rewritten_packs,
             gc_relocated_entries,
+            gc_relocated,
             gc_deleted_packs,
             snapshot: committed_snap,
         })
@@ -2186,9 +3083,108 @@ impl<S: ObjectStore> PackStore<S> {
         }
     }
 
+    fn bump_pack_id_hint(&self, next_id: u32) {
+        let mut st = self.state.write();
+        if next_id > st.next_pack_id_hint {
+            st.next_pack_id_hint = next_id;
+        }
+    }
+
+    fn bump_seq_hint(&self, next_seq: u64) {
+        let mut st = self.state.write();
+        if next_seq > st.next_seq_hint {
+            st.next_seq_hint = next_seq;
+        }
+    }
+
+    fn pack_exists(&self, pid: u32) -> Result<bool, StoreError> {
+        match self.store.head_len(&pack_key(pid)) {
+            Ok(_) => Ok(true),
+            Err(StoreError::NotFound(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Find the smallest unoccupied `pack_id >= start` via lightweight `head_len`
+    /// exponential gallop + binary search (O(log(orphans)) HEADs, zero body uploads).
+    fn probe_free_pack_id(&self, start: u32) -> Result<u32, StoreError> {
+        if !self.pack_exists(start)? {
+            return Ok(start);
+        }
+        let mut lo = start;
+        let mut step: u32 = 1;
+        let mut hi = loop {
+            if lo == u32::MAX {
+                return Err(StoreError::Backend("pack_id u32 space exhausted".into()));
+            }
+            let cand = lo.saturating_add(step);
+            if !self.pack_exists(cand)? {
+                break cand;
+            }
+            lo = cand;
+            step = step.saturating_mul(2).max(1);
+        };
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.pack_exists(mid)? {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(hi)
+    }
+
+    fn seq_slot_occupied(&self, seq: u64, check_ckpt: bool) -> Result<bool, StoreError> {
+        match self.store.head_len(&versioned_manifest_key(seq)) {
+            Ok(_) => return Ok(true),
+            Err(StoreError::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+        if check_ckpt {
+            match self.store.head_len(&checkpoint_key(seq)) {
+                Ok(_) => return Ok(true),
+                Err(StoreError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Find the smallest unoccupied `seq >= start` via lightweight `head_len`
+    /// exponential gallop + binary search (O(log(orphans)) HEADs, zero body uploads).
+    fn probe_free_seq(&self, start: u64, check_ckpt: bool) -> Result<u64, StoreError> {
+        if !self.seq_slot_occupied(start, check_ckpt)? {
+            return Ok(start);
+        }
+        let mut lo = start;
+        let mut step: u64 = 1;
+        let mut hi = loop {
+            if lo == u64::MAX {
+                return Err(StoreError::Backend("manifest seq u64 space exhausted".into()));
+            }
+            let cand = lo.saturating_add(step);
+            if !self.seq_slot_occupied(cand, check_ckpt)? {
+                break cand;
+            }
+            lo = cand;
+            step = step.saturating_mul(2).max(1);
+        };
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.seq_slot_occupied(mid, check_ckpt)? {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Ok(hi)
+    }
+
     /// Upload an immutable pack with `If-None-Match: *`. If the key already exists,
     /// check whether another writer advanced `manifest.json` (fail loudly with
-    /// [`StoreError::PreconditionFailed`]); otherwise skip the dead orphan pack ID.
+    /// [`StoreError::PreconditionFailed`]); otherwise probe the next free `pack_id`
+    /// using lightweight `head_len` galloping before uploading the pack body again.
     fn put_pack_unique(
         &self,
         next_pack_id: &mut u32,
@@ -2197,13 +3193,20 @@ impl<S: ObjectStore> PackStore<S> {
     ) -> Result<u32, StoreError> {
         for _ in 0..64 {
             let pid = *next_pack_id;
-            *next_pack_id = pid
+            let after_pid = pid
                 .checked_add(1)
                 .ok_or_else(|| StoreError::Backend("pack_id u32 overflow".into()))?;
             match self.store.put_conditional(&pack_key(pid), pack_bytes.clone(), None) {
-                Ok(_) => return Ok(pid),
+                Ok(_) => {
+                    *next_pack_id = after_pid;
+                    self.bump_pack_id_hint(after_pid);
+                    return Ok(pid);
+                }
                 Err(StoreError::PreconditionFailed(_)) => {
                     self.check_not_fenced(prev_etag)?;
+                    let free_pid = self.probe_free_pack_id(after_pid)?;
+                    *next_pack_id = free_pid;
+                    self.bump_pack_id_hint(free_pid);
                 }
                 Err(e) => return Err(e),
             }
@@ -2259,6 +3262,10 @@ impl<S: ObjectStore> FinalizedBackend for PackStore<S> {
 
     fn contract_meta(&self, owner: &B256) -> Option<ContractMeta> {
         PackStore::contract_meta(self, owner)
+    }
+
+    fn s3_stats(&self) -> Option<(u64, u64, u64)> {
+        Some(self.store.stats())
     }
 }
 
@@ -3260,12 +4267,13 @@ mod tests {
         let mut snap = FinalizedSnapshot::empty_authoritative(false);
         snap.set_subtree_ptr(k_acc, PackPtr { pack_id: 1, offset: acc_off, len: acc_len });
         snap.set_subtree_ptr(k_stor, PackPtr { pack_id: 1, offset: st_off, len: st_len });
-        snap.immutables.insert(
-            (ImmutableKind::Bytecode, code_hash),
+        snap.set_immutable_ptr(
+            ImmutableKind::Bytecode,
+            code_hash,
             PackPtr { pack_id: 2, offset: c_off, len: c_len },
         );
         let meta = ContractMeta::new(PackDepth::D3, 1_000, 40_000);
-        snap.contract_meta.insert(owner, meta);
+        snap.set_contract_meta(owner, meta);
         let upper_path = Nibbles::from_nibbles_unchecked([0x01, 0x02]);
         let upper_val = Bytes::from_static(b"upper-stor-node");
         snap.apply_upper_storage_update(owner, upper_path, Some(upper_val.clone()));
@@ -3285,6 +4293,7 @@ mod tests {
                     live_bytes: mut_payload,
                     kind: PackKind::Mutable,
                     retired_at_epoch: None,
+                    retired_at_unix: 0,
                 },
                 PackMeta {
                     pack_id: 2,
@@ -3292,22 +4301,22 @@ mod tests {
                     live_bytes: imm_payload,
                     kind: PackKind::Immutable,
                     retired_at_epoch: None,
+                    retired_at_unix: 0,
                 },
             ],
             packs_since_checkpoint: Vec::new(),
         };
 
         let committed = store.commit_bootstrap(manifest, snap).unwrap();
-        let expected_dep_id =
-            compute_deployment_id(B256::repeat_byte(0x10), B256::repeat_byte(0x20), 1_000);
-        assert_eq!(store.deployment_id(), expected_dep_id);
+        let dep_id = store.deployment_id();
+        assert!(!dep_id.is_zero(), "bootstrap must generate a non-zero CSPRNG deployment_id");
         assert_eq!(committed.manifest_seq, 1);
         assert_eq!(committed.finalized_number, 1_000);
         assert_eq!(store.manifest().latest_checkpoint_seq, Some(1));
 
         // Recover fresh PackStore from S3 and verify everything!
         let rec = PackStore::recover_sparse(mem, cfg).unwrap();
-        assert_eq!(rec.deployment_id(), expected_dep_id);
+        assert_eq!(rec.deployment_id(), dep_id);
         assert_eq!(rec.get_subtree_zstd(&k_acc).unwrap().unwrap(), b_acc);
         assert_eq!(rec.get_subtree_zstd(&k_stor).unwrap().unwrap(), b_stor);
         assert_eq!(
@@ -3436,5 +4445,415 @@ mod tests {
         );
         assert_eq!(backend.contract_meta(&owner), Some(meta));
         assert!(backend.get_subtree_zstd(&SubtreeKey::Account(0), None).unwrap().is_none());
+    }
+
+    #[test]
+    fn streaming_checkpoint_elck_v1_parity_with_legacy_codec() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner_a = keccak256(b"owner-a");
+        let owner_b = keccak256(b"owner-b");
+        let code_hash = keccak256(b"bytecode-1");
+        let hdr_hash = keccak256(b"header-1");
+
+        let mut ckpt_in = CheckpointData {
+            seq: 7,
+            accounts: vec![
+                (1, PackPtr { pack_id: 1, offset: 16, len: 100 }),
+                (4096, PackPtr { pack_id: 1, offset: 116, len: 250 }),
+            ],
+            storage: vec![
+                ((owner_a, PackDepth::D0, 0), PackPtr { pack_id: 2, offset: 16, len: 80 }),
+                ((owner_b, PackDepth::D4, 0x1234), PackPtr { pack_id: 2, offset: 96, len: 90 }),
+                ((owner_b, PackDepth::D4, 0x00ff), PackPtr { pack_id: 2, offset: 186, len: 95 }),
+            ],
+            immutables: vec![
+                ((ImmutableKind::Bytecode, code_hash), PackPtr { pack_id: 3, offset: 16, len: 42 }),
+                ((ImmutableKind::Header, hdr_hash), PackPtr { pack_id: 3, offset: 58, len: 120 }),
+            ],
+            contract_meta: vec![
+                (owner_a, ContractMeta::new(PackDepth::D0, 12, 80)),
+                (owner_b, ContractMeta::new(PackDepth::D4, 98_765_432_100, 123_456_789_000)),
+            ],
+            upper_account: vec![(Nibbles::from_nibbles([1, 2, 3]), Bytes::from_static(b"ua-rlp"))],
+            upper_storage: vec![
+                ((owner_b, Nibbles::from_nibbles([0xa])), Bytes::from_static(b"us-rlp-1")),
+                ((owner_b, Nibbles::from_nibbles([0xb, 0xc])), Bytes::from_static(b"us-rlp-2")),
+            ],
+        };
+        // Sort expected canonical order (matching legacy checkpoint_from_snapshot).
+        ckpt_in.accounts.sort_by_key(|(p, _)| *p);
+        ckpt_in.storage.sort_by_key(|((o, d, p), _)| (*o, *d, *p));
+        ckpt_in.immutables.sort_by_key(|((k, h), _)| (*k as u8, *h));
+        ckpt_in.contract_meta.sort_by_key(|(o, _)| *o);
+        ckpt_in.upper_account.sort_by(|(a, _), (b, _)| a.cmp(b));
+        ckpt_in.upper_storage.sort_by(|((ao, an), _), ((bo, bn), _)| ao.cmp(bo).then(an.cmp(bn)));
+
+        // 1. Legacy encode -> streaming decode into NVMe DiskIndexBundle.
+        let legacy_bytes = encode_checkpoint(&ckpt_in, 1).unwrap();
+        let legacy_path = dir.path().join("legacy.ckpt");
+        fs::write(&legacy_path, &legacy_bytes).unwrap();
+
+        let dep_id = B256::repeat_byte(0x42);
+        let idx_dir = dir.path().join("idx");
+        let (snap, _active) = decode_checkpoint_file_to_disk_index(
+            &legacy_path,
+            7,
+            dep_id,
+            false,
+            &idx_dir,
+            2048,
+        )
+        .unwrap();
+
+        assert!(snap.disk_index.is_some());
+        assert_eq!(snap.storage_ptr_count().unwrap(), 3);
+        assert_eq!(snap.immutable_ptr_count().unwrap(), 2);
+        assert_eq!(snap.contract_meta_count().unwrap(), 2);
+        assert_eq!(snap.accounts.get(4096), PackPtr { pack_id: 1, offset: 116, len: 250 });
+        assert_eq!(
+            snap.storage_ptr(owner_b, PackDepth::D4, 0x1234),
+            PackPtr { pack_id: 2, offset: 96, len: 90 }
+        );
+        assert_eq!(
+            snap.immutable_ptr(ImmutableKind::Header, &hdr_hash),
+            PackPtr { pack_id: 3, offset: 58, len: 120 }
+        );
+        assert_eq!(
+            snap.contract_meta(&owner_b),
+            Some(ContractMeta::new(PackDepth::D4, 98_765_432_100, 123_456_789_000))
+        );
+
+        // 2. Streaming encode from disk-backed snapshot -> legacy decode_checkpoint!
+        let stream_path = dir.path().join("streamed.ckpt");
+        encode_checkpoint_snapshot_to_file(7, &snap, 1, &stream_path).unwrap();
+        let streamed_bytes = fs::read(&stream_path).unwrap();
+        let decoded = decode_checkpoint(&streamed_bytes, 7).unwrap();
+
+        assert_eq!(decoded.seq, ckpt_in.seq);
+        assert_eq!(decoded.accounts, ckpt_in.accounts);
+        assert_eq!(decoded.storage, ckpt_in.storage);
+        assert_eq!(decoded.immutables, ckpt_in.immutables);
+        assert_eq!(decoded.contract_meta, ckpt_in.contract_meta);
+        assert_eq!(decoded.upper_account, ckpt_in.upper_account);
+        assert_eq!(decoded.upper_storage, ckpt_in.upper_storage);
+
+        // 3. In-place seq rewrite updates header + BLAKE3 trailer validly.
+        rewrite_checkpoint_file_seq(&stream_path, 9).unwrap();
+        let rewritten = fs::read(&stream_path).unwrap();
+        let decoded9 = decode_checkpoint(&rewritten, 9).unwrap();
+        assert_eq!(decoded9.seq, 9);
+        assert_eq!(decoded9.storage, ckpt_in.storage);
+    }
+
+    #[test]
+    fn disk_index_warm_restart_mismatch_rebuild_and_pinned_compaction_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx_dir = dir.path().join("idx");
+        let mem = Arc::new(MemObjectStore::new());
+        let mut cfg = test_config();
+        cfg.packs.checkpoint_every_epochs = 2;
+
+        let owner_a = keccak256(b"contract-a");
+        let owner_b = keccak256(b"contract-b");
+        let k_a0 = SubtreeKey::Storage { owner: owner_a, depth: PackDepth::D0, prefix: 0 };
+        let k_b0 = SubtreeKey::Storage { owner: owner_b, depth: PackDepth::D1, prefix: 0 };
+        let k_b1 = SubtreeKey::Storage { owner: owner_b, depth: PackDepth::D1, prefix: 1 };
+        let code1 = Bytes::from_static(b"code-v1");
+        let code1_hash = keccak256(&code1);
+
+        // Build initial state through epoch 2 (triggers checkpoint seq=2).
+        let writer = PackStore::new_sparse(mem.clone(), cfg.clone());
+        writer
+            .flush_epoch(EpochBatch {
+                finalized_number: 100,
+                finalized_hash: B256::repeat_byte(0x01),
+                finalized_state_root: B256::repeat_byte(0x11),
+                subtrees: vec![
+                    (k_a0, make_subtree_zstd("a0-v1")),
+                    (k_b0, make_subtree_zstd("b0-v1")),
+                ],
+                immutables: vec![(ImmutableKind::Bytecode, code1_hash, code1.clone())],
+                contract_meta_updates: vec![
+                    (owner_a, Some(ContractMeta::new(PackDepth::D0, 5, 100))),
+                    (owner_b, Some(ContractMeta::new(PackDepth::D1, 50, 500))),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        let r2 = writer
+            .flush_epoch(EpochBatch {
+                finalized_number: 132,
+                finalized_hash: B256::repeat_byte(0x02),
+                finalized_state_root: B256::repeat_byte(0x12),
+                subtrees: vec![(k_b1, make_subtree_zstd("b1-v1"))],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r2.checkpoint_seq, Some(2));
+
+        // 1. Cold recover with idx_dir downloads manifest.json + checkpoints/00000002.ckpt (2 GETs).
+        let gets_before_cold = mem.get_count.load(Ordering::Relaxed);
+        let rec1 = PackStore::recover_with_index_dir(
+            mem.clone(),
+            cfg.clone(),
+            false,
+            Some(&idx_dir),
+        )
+        .unwrap();
+        assert_eq!(mem.get_count.load(Ordering::Relaxed) - gets_before_cold, 2);
+        assert!(rec1.snapshot().disk_index.is_some());
+        assert_eq!(rec1.storage_ptrs_for_contract(&owner_b).len(), 2);
+
+        // 2. Warm restart against same idx_dir skips R2 checkpoint download (ONLY 1 GET for manifest.json!).
+        let gets_before_warm = mem.get_count.load(Ordering::Relaxed);
+        let rec2 = PackStore::recover_with_index_dir(
+            mem.clone(),
+            cfg.clone(),
+            false,
+            Some(&idx_dir),
+        )
+        .unwrap();
+        assert_eq!(mem.get_count.load(Ordering::Relaxed) - gets_before_warm, 1);
+        assert_eq!(rec2.snapshot().contract_meta(&owner_a).unwrap().depth, PackDepth::D0);
+        assert_eq!(rec2.snapshot().immutable_ptr(ImmutableKind::Bytecode, &code1_hash), rec1.snapshot().immutable_ptr(ImmutableKind::Bytecode, &code1_hash));
+
+        // 3. Deployment ID mismatch in active.meta forces clean rebuild from S3.
+        let mut bad_meta = load_active_meta(&idx_dir).unwrap();
+        bad_meta.deployment_id = B256::repeat_byte(0xff);
+        save_active_meta(&idx_dir, &bad_meta).unwrap();
+        let gets_before_rebuild = mem.get_count.load(Ordering::Relaxed);
+        let rec3 = PackStore::recover_with_index_dir(
+            mem.clone(),
+            cfg.clone(),
+            false,
+            Some(&idx_dir),
+        )
+        .unwrap();
+        assert_eq!(mem.get_count.load(Ordering::Relaxed) - gets_before_rebuild, 2);
+        assert_eq!(
+            load_active_meta(&idx_dir).unwrap().deployment_id,
+            rec3.deployment_id()
+        );
+
+        // 4. Pin snapshot at gen 2 (seq=2), then apply tombstones + updates + compact at seq=4!
+        let pinned_v2 = rec3.snapshot();
+        let gen2_files: Vec<PathBuf> = pinned_v2
+            .disk_index
+            .as_ref()
+            .unwrap()
+            .owned_files()
+            .to_vec();
+        let orig_a0_ptr = pinned_v2.subtree_ptr(&k_a0);
+        assert!(!orig_a0_ptr.is_empty());
+
+        // Epoch 3 (overlay delta + tombstone deleting k_a0 and owner_a contract_meta).
+        let r3 = rec3
+            .flush_epoch(EpochBatch {
+                finalized_number: 164,
+                finalized_hash: B256::repeat_byte(0x03),
+                finalized_state_root: B256::repeat_byte(0x13),
+                deleted_subtrees: vec![k_a0],
+                contract_meta_updates: vec![
+                    (owner_a, None),
+                    (owner_b, Some(ContractMeta::new(PackDepth::D2, 500, 5_000))),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r3.checkpoint_seq, None);
+        // Live snapshot sees tombstones; pinned_v2 STILL sees original values!
+        assert!(r3.snapshot.subtree_ptr(&k_a0).is_empty());
+        assert_eq!(r3.snapshot.contract_meta(&owner_a), None);
+        assert_eq!(r3.snapshot.contract_meta(&owner_b).unwrap().depth, PackDepth::D2);
+        assert_eq!(pinned_v2.subtree_ptr(&k_a0), orig_a0_ptr);
+        assert_eq!(pinned_v2.contract_meta(&owner_a).unwrap().depth, PackDepth::D0);
+        assert_eq!(pinned_v2.contract_meta(&owner_b).unwrap().depth, PackDepth::D1);
+
+        // Epoch 4 triggers streaming checkpoint encode + NVMe compaction to gen 4!
+        let k_b2 = SubtreeKey::Storage { owner: owner_b, depth: PackDepth::D2, prefix: 0x05 };
+        let r4 = rec3
+            .flush_epoch(EpochBatch {
+                finalized_number: 196,
+                finalized_hash: B256::repeat_byte(0x04),
+                finalized_state_root: B256::repeat_byte(0x14),
+                subtrees: vec![(k_b2, make_subtree_zstd("b2-v2"))],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r4.checkpoint_seq, Some(4));
+        assert!(r4.snapshot.storage_overlay.is_empty(), "overlays compacted away");
+        assert!(r4.snapshot.contract_meta_overlay.is_empty());
+        assert!(r4.snapshot.immutables_overlay.is_empty());
+        assert_eq!(r4.snapshot.disk_index.as_ref().unwrap().checkpoint_seq, 4);
+
+        // While pinned_v2 is still alive, gen 2 files stay readable and untouched!
+        for p in &gen2_files {
+            assert!(p.exists(), "gen 2 file {} unlinked prematurely", p.display());
+        }
+        assert_eq!(pinned_v2.subtree_ptr(&k_a0), orig_a0_ptr);
+        assert_eq!(pinned_v2.contract_meta(&owner_a).unwrap().depth, PackDepth::D0);
+
+        // Live gen 4 sees compacted state cleanly.
+        assert!(r4.snapshot.subtree_ptr(&k_a0).is_empty());
+        assert!(!r4.snapshot.subtree_ptr(&k_b2).is_empty());
+        assert_eq!(r4.snapshot.contract_meta(&owner_a), None);
+        assert_eq!(r4.snapshot.contract_meta(&owner_b).unwrap().depth, PackDepth::D2);
+
+        // Drop all references to gen 2 (rec1, rec2, r3, pinned_v2) -> gen 2 files unlinked!
+        drop(rec1);
+        drop(rec2);
+        drop(r3);
+        drop(pinned_v2);
+        for p in &gen2_files {
+            assert!(!p.exists(), "superseded gen 2 file {} was not cleaned up", p.display());
+        }
+        // Gen 4 files remain alive and warm-restart cleanly!
+        let rec4 = PackStore::recover_with_index_dir(
+            mem.clone(),
+            cfg,
+            false,
+            Some(&idx_dir),
+        )
+        .unwrap();
+        assert_eq!(rec4.snapshot().contract_meta(&owner_a), None);
+        assert_eq!(rec4.snapshot().contract_meta(&owner_b).unwrap().depth, PackDepth::D2);
+        assert!(!rec4.snapshot().subtree_ptr(&k_b2).is_empty());
+    }
+
+    #[test]
+    fn orphan_pack_and_manifest_gallop_past_more_than_64_orphans() {
+        let mem = Arc::new(MemObjectStore::new());
+        // Pre-populate 120 orphan packs and 100 orphan versioned manifests (far past the old 64 cap!).
+        for pid in 1..=120u32 {
+            mem.put_object(&pack_key(pid), b"orphan-pack".to_vec()).unwrap();
+        }
+        for seq in 1..=100u64 {
+            mem.put_object(&versioned_manifest_key(seq), b"{}".to_vec()).unwrap();
+        }
+
+        let mut cfg = test_config();
+        cfg.packs.checkpoint_every_epochs = 1;
+        let store = PackStore::new_sparse(mem.clone(), cfg.clone());
+
+        let k = SubtreeKey::Account(7);
+        let blob = make_subtree_zstd("past-120-orphans");
+        let rep = store
+            .flush_epoch(EpochBatch {
+                finalized_number: 64,
+                finalized_hash: B256::repeat_byte(0x01),
+                finalized_state_root: B256::repeat_byte(0x02),
+                subtrees: vec![(k, blob.clone())],
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert_eq!(rep.mutable_pack_id, Some(121));
+        assert_eq!(rep.manifest_seq, 101);
+        assert_eq!(rep.checkpoint_seq, Some(101));
+        // Because `versioned_manifest_key(seq)` was probed BEFORE checkpoint upload,
+        // NO orphan checkpoints were uploaded at seq 1..=100!
+        assert!(matches!(mem.head_len(&checkpoint_key(1)), Err(StoreError::NotFound(_))));
+        assert!(matches!(mem.head_len(&checkpoint_key(100)), Err(StoreError::NotFound(_))));
+        assert!(mem.head_len(&checkpoint_key(101)).is_ok());
+
+        // Recovery from S3 succeeds cleanly.
+        let rec = PackStore::recover_sparse(mem, cfg).unwrap();
+        assert_eq!(rec.manifest().seq, 101);
+        assert_eq!(rec.get_subtree_zstd(&k).unwrap().unwrap(), blob);
+    }
+
+    #[test]
+    fn csprng_deployment_id_gc_wall_clock_grace_and_zero_byte_pack_gc() {
+        // 1. Two independent bootstraps of the exact same anchor block must get distinct deployment_ids.
+        let cfg = test_config();
+        let mem_a = Arc::new(MemObjectStore::new());
+        let mem_b = Arc::new(MemObjectStore::new());
+        let sa = PackStore::new_sparse(mem_a, cfg.clone());
+        let sb = PackStore::new_sparse(mem_b, cfg.clone());
+        let batch = EpochBatch {
+            finalized_number: 100,
+            finalized_hash: B256::repeat_byte(0xaa),
+            finalized_state_root: B256::repeat_byte(0xbb),
+            subtrees: vec![(SubtreeKey::Account(1), make_subtree_zstd("same-anchor"))],
+            ..Default::default()
+        };
+        sa.flush_epoch(batch.clone()).unwrap();
+        sb.flush_epoch(batch).unwrap();
+        assert!(!sa.deployment_id().is_zero());
+        assert!(!sb.deployment_id().is_zero());
+        assert_ne!(sa.deployment_id(), sb.deployment_id());
+
+        // 2. Legacy PackMeta JSON without `retired_at_unix` deserializes cleanly with default 0.
+        let legacy_json =
+            r#"{"pack_id":7,"total_bytes":100,"live_bytes":50,"kind":"Mutable","retired_at_epoch":null}"#;
+        let parsed: PackMeta = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.pack_id, 7);
+        assert_eq!(parsed.retired_at_unix, 0);
+
+        // 3. Wall-clock GC grace holds back deletion even after `gc_delete_delay_epochs` elapses.
+        let mem_grace = Arc::new(MemObjectStore::new());
+        let mut gcfg = test_config();
+        gcfg.packs.checkpoint_every_epochs = 1;
+        gcfg.packs.gc_delete_delay_epochs = 1;
+        gcfg.packs.gc_min_pack_mib = 0;
+        let store_grace = PackStore::new_sparse(mem_grace.clone(), gcfg.clone()).with_gc_grace_secs(600);
+        let k1 = SubtreeKey::Account(1);
+        store_grace
+            .flush_epoch(EpochBatch {
+                finalized_number: 10,
+                subtrees: vec![(k1, make_subtree_zstd("v1"))],
+                ..Default::default()
+            })
+            .unwrap();
+        // Epoch 2 overwrites k1 -> pack 1 has live_bytes == 0 and is retired with retired_at_unix > 0.
+        let r2 = store_grace
+            .flush_epoch(EpochBatch {
+                finalized_number: 20,
+                subtrees: vec![(k1, make_subtree_zstd("v2"))],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(r2.gc_rewritten_packs, vec![1]);
+        assert!(store_grace
+            .manifest()
+            .active_packs
+            .iter()
+            .find(|m| m.pack_id == 1)
+            .unwrap()
+            .retired_at_unix
+            > 0);
+        // Epoch 3 (delay=1 satisfied, but 600s grace NOT elapsed) -> pack 1 MUST NOT be deleted yet!
+        let r3 = store_grace
+            .flush_epoch(EpochBatch { finalized_number: 30, ..Default::default() })
+            .unwrap();
+        assert!(r3.gc_deleted_packs.is_empty());
+        assert!(mem_grace.head_len(&pack_key(1)).is_ok());
+
+        // 4. A `total_bytes == 0` metadata-only mutable pack IS retired & deleted once checkpointed.
+        let mem_zero = Arc::new(MemObjectStore::new());
+        let store_zero = PackStore::new_sparse(mem_zero.clone(), gcfg);
+        let r_meta = store_zero
+            .flush_epoch(EpochBatch {
+                finalized_number: 10,
+                contract_meta_updates: vec![(
+                    B256::repeat_byte(0x42),
+                    Some(ContractMeta::new(PackDepth::D0, 1, 64)),
+                )],
+                ..Default::default()
+            })
+            .unwrap();
+        let meta_pid = r_meta.mutable_pack_id.unwrap();
+        assert_eq!(store_zero.manifest().active_packs[0].total_bytes, 0);
+        // Epoch 1 checkpointed -> meta_pid is no longer in `packs_since_checkpoint`, so epoch 2 retires it.
+        let r_retire = store_zero
+            .flush_epoch(EpochBatch { finalized_number: 20, ..Default::default() })
+            .unwrap();
+        assert_eq!(r_retire.gc_rewritten_packs, vec![meta_pid]);
+        // Epoch 3 deletes retired zero-byte pack.
+        let r_del = store_zero
+            .flush_epoch(EpochBatch { finalized_number: 30, ..Default::default() })
+            .unwrap();
+        assert_eq!(r_del.gc_deleted_packs, vec![meta_pid]);
+        assert!(matches!(mem_zero.head_len(&pack_key(meta_pid)), Err(StoreError::NotFound(_))));
     }
 }

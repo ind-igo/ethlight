@@ -814,6 +814,7 @@ impl<'a, S: ObjectStore> RollingPackWriter<'a, S> {
             live_bytes: payload_bytes,
             kind: self.kind,
             retired_at_epoch: None,
+            retired_at_unix: 0,
         });
         Ok(())
     }
@@ -822,6 +823,19 @@ impl<'a, S: ObjectStore> RollingPackWriter<'a, S> {
 // ============================================================================
 // Bootstrap Export Pipeline (Streaming, O(1)-Bucket RAM, Single Atomic Commit)
 // ============================================================================
+
+fn record_subtree_blob<S: ObjectStore>(
+    writer: &mut RollingPackWriter<'_, S>,
+    next_pack_id: &mut u32,
+    active_packs: &mut Vec<PackMeta>,
+    snapshot: &mut FinalizedSnapshot,
+    key: SubtreeKey,
+    encoded: &[u8],
+) -> Result<(), BootstrapError> {
+    let ptr = writer.push_blob(next_pack_id, active_packs, PackEntryKey::Subtree(key), encoded)?;
+    snapshot.set_subtree_ptr(key, ptr);
+    Ok(())
+}
 
 /// Export a complete verified state snapshot from `source` into S3 via [`PackStore`].
 ///
@@ -885,6 +899,19 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
             "anchor header state_root {:#x} != source state_root {expected_state_root:#x}",
             decoded_header.state_root
         )));
+    }
+
+    // Preflight: fail fast if the target bucket already holds a live `manifest.json`
+    // so an accidental re-run does not burn hours of upload bandwidth before CAS fails.
+    match store.head_len(crate::packs::MANIFEST_KEY) {
+        Ok(_) => {
+            return Err(BootstrapError::Store(StoreError::PreconditionFailed(format!(
+                "{} already exists in target bucket; refusing to overwrite existing snapshot",
+                crate::packs::MANIFEST_KEY
+            ))));
+        }
+        Err(StoreError::NotFound(_)) => {}
+        Err(e) => return Err(BootstrapError::Store(e)),
     }
 
     let zstd_level = config.packs.zstd_level;
@@ -976,16 +1003,15 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
             let depth = choose_storage_pack_depth(leaf_count);
             let mut stor_sink = StreamingTrieSink::new(depth, zstd_level);
             let mut stor_emitter = StreamingMptEmitter::new();
-            let mut on_stor_subtree = |prefix: u32, encoded: Vec<u8>| -> Result<(), BootstrapError> {
-                let key = SubtreeKey::Storage { owner, depth, prefix };
-                let ptr = mut_writer.push_blob(
+            let mut on_stor_subtree = |prefix: u32, encoded: Vec<u8>| {
+                record_subtree_blob(
+                    &mut mut_writer,
                     &mut next_pack_id,
                     &mut active_packs,
-                    PackEntryKey::Subtree(key),
+                    &mut snapshot,
+                    SubtreeKey::Storage { owner, depth, prefix },
                     &encoded,
-                )?;
-                snapshot.set_subtree_ptr(key, ptr);
-                Ok(())
+                )
             };
             let mut on_stor_node = |path: Nibbles, hash: B256, rlp: Bytes| {
                 stor_sink.on_node(path, hash, rlp, &mut on_stor_subtree)
@@ -1021,7 +1047,7 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
             if !stor_sink.upper.is_empty() {
                 snapshot.upper_storage.insert(owner, Arc::new(stor_sink.upper));
             }
-            snapshot.contract_meta.insert(
+            snapshot.set_contract_meta(
                 owner,
                 ContractMeta::new(depth, leaf_count, stor_sink.total_zstd_bytes),
             );
@@ -1048,16 +1074,15 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
             referenced_code_hashes.insert(trie_acc.code_hash);
         }
 
-        let mut on_acct_subtree = |prefix: u32, encoded: Vec<u8>| -> Result<(), BootstrapError> {
-            let key = SubtreeKey::Account(prefix);
-            let ptr = mut_writer.push_blob(
+        let mut on_acct_subtree = |prefix: u32, encoded: Vec<u8>| {
+            record_subtree_blob(
+                &mut mut_writer,
                 &mut next_pack_id,
                 &mut active_packs,
-                PackEntryKey::Subtree(key),
+                &mut snapshot,
+                SubtreeKey::Account(prefix),
                 &encoded,
-            )?;
-            snapshot.set_subtree_ptr(key, ptr);
-            Ok(())
+            )
         };
         let mut on_acct_node = |path: Nibbles, hash: B256, rlp: Bytes| {
             acct_sink.on_node(path, hash, rlp, &mut on_acct_subtree)
@@ -1079,16 +1104,15 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
     }
 
     let recomputed_state_root = {
-        let mut on_acct_subtree = |prefix: u32, encoded: Vec<u8>| -> Result<(), BootstrapError> {
-            let key = SubtreeKey::Account(prefix);
-            let ptr = mut_writer.push_blob(
+        let mut on_acct_subtree = |prefix: u32, encoded: Vec<u8>| {
+            record_subtree_blob(
+                &mut mut_writer,
                 &mut next_pack_id,
                 &mut active_packs,
-                PackEntryKey::Subtree(key),
+                &mut snapshot,
+                SubtreeKey::Account(prefix),
                 &encoded,
-            )?;
-            snapshot.set_subtree_ptr(key, ptr);
-            Ok(())
+            )
         };
         let mut on_acct_node = |path: Nibbles, hash: B256, rlp: Bytes| {
             acct_sink.on_node(path, hash, rlp, &mut on_acct_subtree)
@@ -1129,7 +1153,7 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
         PackEntryKey::Immutable { kind: ImmutableKind::Header, hash: block_hash },
         &header_zstd,
     )?;
-    snapshot.immutables.insert((ImmutableKind::Header, block_hash), header_ptr);
+    snapshot.set_immutable_ptr(ImmutableKind::Header, block_hash, header_ptr);
 
     let mut seen_codes: HashSet<B256> = HashSet::new();
     let mut bytecodes_exported: u64 = 0;
@@ -1162,7 +1186,7 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
                 PackEntryKey::Immutable { kind: ImmutableKind::Bytecode, hash: code_hash },
                 &code_zstd,
             )?;
-            snapshot.immutables.insert((ImmutableKind::Bytecode, code_hash), ptr);
+            snapshot.set_immutable_ptr(ImmutableKind::Bytecode, code_hash, ptr);
             bytecodes_exported += 1;
         }
     }
@@ -1904,20 +1928,17 @@ mod reth_adapter {
                 .map_err(|e| BootstrapError::Source(format!("read Finish checkpoint: {e}")))?
                 .map(|c| c.block_number);
 
-            let block_number = match (expected_block, finish_block) {
-                (Some(req), Some(tip)) if req != tip => {
+            let tip = finish_block.ok_or_else(|| {
+                BootstrapError::Source("reth Finish stage checkpoint not found".into())
+            })?;
+            if let Some(req) = expected_block {
+                if req != tip {
                     return Err(BootstrapError::InvalidSnapshot(format!(
                         "requested block {req} does not match frozen reth tip {tip}"
                     )));
                 }
-                (Some(req), _) => req,
-                (None, Some(tip)) => tip,
-                (None, None) => {
-                    return Err(BootstrapError::Source(
-                        "reth Finish stage checkpoint not found".into(),
-                    ));
-                }
-            };
+            }
+            let block_number = tip;
 
             let (raw_header, block_hash, state_root) = if let Some(raw) = header_rlp {
                 let hash = keccak256(&raw);
@@ -3029,5 +3050,31 @@ mod tests {
         );
         assert!(store.keys().is_empty(), "S3 store must remain completely untouched on mismatch");
         assert_eq!(store.put_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn export_preflight_fails_fast_when_manifest_already_exists() {
+        let (src, _, _, _, _, _) = rich_snapshot();
+        let store = Arc::new(MemObjectStore::new());
+        export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+
+        let puts_before = store.put_count.load(Ordering::Relaxed);
+        let keys_before = store.keys();
+
+        // Re-running export against a bucket that already has manifest.json must
+        // fail immediately without uploading any staged packs (even with tiny pack target).
+        let err =
+            export_snapshot_with_pack_target(Arc::clone(&store), test_config(), &src, false, 64)
+                .unwrap_err();
+        assert!(
+            matches!(err, BootstrapError::Store(StoreError::PreconditionFailed(_))),
+            "expected PreconditionFailed from preflight manifest check, got: {err:?}"
+        );
+        assert_eq!(
+            store.put_count.load(Ordering::Relaxed),
+            puts_before,
+            "preflight failure must perform zero S3 PUTs"
+        );
+        assert_eq!(store.keys(), keys_before);
     }
 }

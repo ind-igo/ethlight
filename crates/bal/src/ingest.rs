@@ -66,8 +66,14 @@ pub const DEFAULT_MAX_CHAIN_WALK: usize = 256;
 /// Consecutive transient errors before `/healthz` reports `"degraded"`.
 const TRANSIENT_DEGRADED_THRESHOLD: u32 = 3;
 
-/// Chunk size (in beacon slots) logged/processed per step during forward catch-up.
+/// Chunk size (in beacon slots) prefetched in parallel during two-phase catch-up.
 const FORWARD_CATCHUP_CHUNK_SLOTS: u64 = 64;
+
+/// Concurrent worker threads used to prefetch beacon slots & envelopes during catch-up.
+const CATCHUP_FETCH_WORKERS: usize = 8;
+
+/// Number of authenticated envelopes fetched & verified in parallel per replay window.
+const CATCHUP_REPLAY_BATCH: usize = 32;
 
 /// Compressed size trigger to split a `D0` contract even if `approx_leaves` is
 /// below `TARGET_STORAGE_LEAVES_PER_BUCKET`.
@@ -421,6 +427,12 @@ impl BeaconSource for HttpBeaconSource {
 /// verification, and mockable in offline multi-block unit tests.
 pub trait HeadTracker {
     fn current_period(&self) -> u64;
+    /// Highest sync-committee period currently verifiable (includes
+    /// `next_sync_committee` if already installed while finality is still in
+    /// `current_period()`).
+    fn max_verifiable_period(&self) -> u64 {
+        self.current_period()
+    }
     fn beacon_slot(&self) -> u64;
     fn selected(&self) -> ExecutionRef;
     fn finalized(&self) -> ExecutionRef;
@@ -448,6 +460,10 @@ pub trait HeadTracker {
 impl HeadTracker for HeadState {
     fn current_period(&self) -> u64 {
         HeadState::current_period(self)
+    }
+
+    fn max_verifiable_period(&self) -> u64 {
+        HeadState::max_verifiable_period(self)
     }
 
     fn beacon_slot(&self) -> u64 {
@@ -736,7 +752,7 @@ pub fn materialize_epoch_layers<S: ObjectStore>(
     // 2. Materialize account trie (fixed PackDepth::D6) using O(1) COW `imbl::HashMap`.
     if !acct_folded.is_noop() {
         let mut new_upper_account = snap.upper_account.clone();
-        let acct_upper_ops = apply_upper_delta_imbl(
+        let acct_upper_ops = apply_upper_delta(
             &acct_folded,
             PackDepth::D6,
             &mut new_upper_account,
@@ -748,9 +764,8 @@ pub fn materialize_epoch_layers<S: ObjectStore>(
             None,
             PackDepth::D6,
             &acct_folded,
-            |p| snap.upper_account.get(p),
-            |p| new_upper_account.get(p),
-            !new_upper_account.is_empty(),
+            &snap.upper_account,
+            &new_upper_account,
             snap,
             backend,
             config.packs.zstd_level,
@@ -793,12 +808,90 @@ pub fn materialize_epoch_layers<S: ObjectStore>(
     })
 }
 
-/// Apply upper-trie (`path.len() < depth`) changes from `folded` onto an
-/// `imbl::HashMap` (O(1) clone for the 1M-node account upper trie).
-fn apply_upper_delta_imbl(
+/// Unified map operations over both `imbl::HashMap` (O(1) COW account upper
+/// trie) and `std::collections::HashMap` (per-contract storage upper tries).
+trait UpperTrieMap {
+    fn get_upper(&self, path: &Nibbles) -> Option<&Bytes>;
+    fn insert_upper(&mut self, path: Nibbles, val: Bytes) -> Option<Bytes>;
+    fn remove_upper(&mut self, path: &Nibbles) -> Option<Bytes>;
+    fn is_upper_empty(&self) -> bool;
+    fn find_subtree_root(
+        &self,
+        depth: PackDepth,
+        prefix: u32,
+        expected_hash: Option<B256>,
+    ) -> Option<(Nibbles, B256)>;
+}
+
+impl UpperTrieMap for HashMap<Nibbles, Bytes> {
+    fn get_upper(&self, path: &Nibbles) -> Option<&Bytes> {
+        self.get(path)
+    }
+    fn insert_upper(&mut self, path: Nibbles, val: Bytes) -> Option<Bytes> {
+        self.insert(path, val)
+    }
+    fn remove_upper(&mut self, path: &Nibbles) -> Option<Bytes> {
+        self.remove(path)
+    }
+    fn is_upper_empty(&self) -> bool {
+        self.is_empty()
+    }
+    fn find_subtree_root(
+        &self,
+        depth: PackDepth,
+        prefix: u32,
+        expected_hash: Option<B256>,
+    ) -> Option<(Nibbles, B256)> {
+        find_subtree_root_in_upper(self, depth, prefix, expected_hash)
+    }
+}
+
+impl UpperTrieMap for imbl::HashMap<Nibbles, Bytes> {
+    fn get_upper(&self, path: &Nibbles) -> Option<&Bytes> {
+        self.get(path)
+    }
+    fn insert_upper(&mut self, path: Nibbles, val: Bytes) -> Option<Bytes> {
+        self.insert(path, val)
+    }
+    fn remove_upper(&mut self, path: &Nibbles) -> Option<Bytes> {
+        self.remove(path)
+    }
+    fn is_upper_empty(&self) -> bool {
+        self.is_empty()
+    }
+    fn find_subtree_root(
+        &self,
+        depth: PackDepth,
+        prefix: u32,
+        expected_hash: Option<B256>,
+    ) -> Option<(Nibbles, B256)> {
+        let depth_nibbles = depth.nibbles();
+        if depth_nibbles == 0 {
+            return None;
+        }
+        let prefix_nib = prefix_to_nibbles(prefix, depth_nibbles);
+        for len in 0..depth_nibbles {
+            let anc = prefix_nib.slice(..len);
+            let Some(rlp) = self.get(&anc) else { continue };
+            let Ok(kids) = ethlight_tile::children(&anc, rlp) else { continue };
+            for (child_path, child_hash) in kids {
+                if nibbles_prefix_u32(&child_path, depth_nibbles) == Some(prefix)
+                    && (expected_hash.is_none() || expected_hash == Some(child_hash))
+                {
+                    return Some((child_path, child_hash));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Apply upper-trie (`path.len() < depth`) changes from `folded` onto any
+/// [`UpperTrieMap`].
+fn apply_upper_delta<M: UpperTrieMap>(
     folded: &FoldedTrieDelta,
     depth: PackDepth,
-    upper_map: &mut imbl::HashMap<Nibbles, Bytes>,
+    upper_map: &mut M,
     overwritten_map: &mut HashMap<B256, Bytes>,
 ) -> Vec<(Nibbles, Option<Bytes>)> {
     let depth_nibbles = depth.nibbles();
@@ -825,15 +918,15 @@ fn apply_upper_delta_imbl(
     for path in sorted {
         match folded.net_written.get(&path) {
             Some((_, new_rlp)) => {
-                if upper_map.get(&path) != Some(new_rlp) {
-                    if let Some(old_rlp) = upper_map.insert(path, new_rlp.clone()) {
+                if upper_map.get_upper(&path) != Some(new_rlp) {
+                    if let Some(old_rlp) = upper_map.insert_upper(path, new_rlp.clone()) {
                         overwritten_map.insert(keccak256(&old_rlp), old_rlp);
                     }
                     ops.push((path, Some(new_rlp.clone())));
                 }
             }
             None => {
-                if let Some(old_rlp) = upper_map.remove(&path) {
+                if let Some(old_rlp) = upper_map.remove_upper(&path) {
                     overwritten_map.insert(keccak256(&old_rlp), old_rlp);
                     ops.push((path, None));
                 }
@@ -841,82 +934,6 @@ fn apply_upper_delta_imbl(
         }
     }
     ops
-}
-
-/// Apply upper-trie (`path.len() < depth`) changes from `folded` onto a single
-/// contract's `HashMap<Nibbles, Bytes>`.
-fn apply_upper_delta(
-    folded: &FoldedTrieDelta,
-    depth: PackDepth,
-    upper_map: &mut HashMap<Nibbles, Bytes>,
-    overwritten_map: &mut HashMap<B256, Bytes>,
-) -> Vec<(Nibbles, Option<Bytes>)> {
-    let depth_nibbles = depth.nibbles();
-    if depth_nibbles == 0 {
-        return Vec::new();
-    }
-
-    let mut touched_paths: HashSet<Nibbles> = HashSet::new();
-    for path in folded.net_written.keys() {
-        if path.len() < depth_nibbles {
-            touched_paths.insert(*path);
-        }
-    }
-    for path in folded.orig_deleted.keys() {
-        if path.len() < depth_nibbles {
-            touched_paths.insert(*path);
-        }
-    }
-
-    let mut sorted: Vec<Nibbles> = touched_paths.into_iter().collect();
-    sorted.sort();
-
-    let mut ops = Vec::with_capacity(sorted.len());
-    for path in sorted {
-        match folded.net_written.get(&path) {
-            Some((_, new_rlp)) => {
-                if upper_map.get(&path) != Some(new_rlp) {
-                    if let Some(old_rlp) = upper_map.insert(path, new_rlp.clone()) {
-                        overwritten_map.insert(keccak256(&old_rlp), old_rlp);
-                    }
-                    ops.push((path, Some(new_rlp.clone())));
-                }
-            }
-            None => {
-                if let Some(old_rlp) = upper_map.remove(&path) {
-                    overwritten_map.insert(keccak256(&old_rlp), old_rlp);
-                    ops.push((path, None));
-                }
-            }
-        }
-    }
-    ops
-}
-
-fn find_subtree_root_with<'a>(
-    get_upper: impl Fn(&Nibbles) -> Option<&'a Bytes>,
-    depth: PackDepth,
-    prefix: u32,
-    expected_hash: Option<B256>,
-) -> Option<(Nibbles, B256)> {
-    let depth_nibbles = depth.nibbles();
-    if depth_nibbles == 0 {
-        return None;
-    }
-    let prefix_nib = prefix_to_nibbles(prefix, depth_nibbles);
-    for len in 0..depth_nibbles {
-        let anc = prefix_nib.slice(..len);
-        let Some(rlp) = get_upper(&anc) else { continue };
-        let Ok(kids) = ethlight_tile::children(&anc, rlp) else { continue };
-        for (child_path, child_hash) in kids {
-            if nibbles_prefix_u32(&child_path, depth_nibbles) == Some(prefix)
-                && (expected_hash.is_none() || expected_hash == Some(child_hash))
-            {
-                return Some((child_path, child_hash));
-            }
-        }
-    }
-    None
 }
 
 fn fetch_subtree_from_snap<S: ObjectStore>(
@@ -941,13 +958,12 @@ fn fetch_subtree_from_snap<S: ObjectStore>(
 ///
 /// Returns `(delta_leaves, delta_zstd_bytes, max_written_blob_len)`.
 #[allow(clippy::too_many_arguments)]
-fn materialize_bottom_subtrees<'a, S: ObjectStore>(
+fn materialize_bottom_subtrees<S: ObjectStore, M: UpperTrieMap>(
     owner: Option<B256>,
     depth: PackDepth,
     folded: &FoldedTrieDelta,
-    old_upper: impl Fn(&Nibbles) -> Option<&'a Bytes>,
-    new_upper: impl Fn(&Nibbles) -> Option<&'a Bytes>,
-    new_upper_non_empty: bool,
+    old_upper: &M,
+    new_upper: &M,
     snap: &FinalizedSnapshot,
     backend: &TieredBackend<S>,
     zstd_level: i32,
@@ -1008,14 +1024,10 @@ fn materialize_bottom_subtrees<'a, S: ObjectStore>(
                 old_by_hash.insert(h, node.clone());
             }
 
-            let old_root_path = find_subtree_root_with(
-                &old_upper,
-                depth,
-                prefix,
-                Some(old_blob.root_hash),
-            )
-            .map(|(p, _)| p)
-            .unwrap_or_else(|| prefix_to_nibbles(prefix, depth_nibbles));
+            let old_root_path = old_upper
+                .find_subtree_root(depth, prefix, Some(old_blob.root_hash))
+                .map(|(p, _)| p)
+                .unwrap_or_else(|| prefix_to_nibbles(prefix, depth_nibbles));
 
             index_subtree_by_path(
                 old_root_path,
@@ -1042,10 +1054,10 @@ fn materialize_bottom_subtrees<'a, S: ObjectStore>(
                 Some((Nibbles::default(), folded.final_root))
             }
         } else {
-            match find_subtree_root_with(&new_upper, depth, prefix, None) {
+            match new_upper.find_subtree_root(depth, prefix, None) {
                 Some(found) => Some(found),
                 None => {
-                    if live_by_path.is_empty() || new_upper_non_empty {
+                    if live_by_path.is_empty() || !new_upper.is_upper_empty() {
                         None
                     } else {
                         live_by_path
@@ -1333,9 +1345,8 @@ fn materialize_contract_storage<S: ObjectStore>(
             Some(owner),
             depth,
             folded,
-            |p| old_owner_upper.get(p),
-            |p| new_owner_upper.get(p),
-            !new_owner_upper.is_empty(),
+            &old_owner_upper,
+            &new_owner_upper,
             snap,
             backend,
             zstd_level,
@@ -1360,9 +1371,8 @@ fn materialize_contract_storage<S: ObjectStore>(
             Some(owner),
             meta.depth,
             folded,
-            |p| old_owner_upper.get(p),
-            |p| new_owner_upper.get(p),
-            !new_owner_upper.is_empty(),
+            &old_owner_upper,
+            &new_owner_upper,
             snap,
             backend,
             zstd_level,
@@ -1391,9 +1401,8 @@ fn materialize_contract_storage<S: ObjectStore>(
         Some(owner),
         meta.depth,
         folded,
-        |p| old_owner_upper.get(p),
-        |p| local_upper.get(p),
-        !local_upper.is_empty(),
+        &old_owner_upper,
+        &local_upper,
         snap,
         backend,
         zstd_level,
@@ -1504,6 +1513,14 @@ pub struct Ingestor<S: ObjectStore, C: BeaconSource, H: HeadTracker = HeadState>
     initial_period: u64,
     period_updates_backfilled: bool,
     consecutive_transient_errors: u32,
+    /// Last cryptographically verified raw finality update bytes (skip redundant BLS pairings on identical polls).
+    last_finality_bytes: Option<Bytes>,
+    /// Last cryptographically verified raw optimistic update bytes (skip redundant BLS pairings on identical polls).
+    last_optimistic_bytes: Option<Bytes>,
+    /// Verified finality update awaiting publication to `/head/finality` once execution blocks are applied.
+    unpublished_finality: Option<Bytes>,
+    /// Verified optimistic update awaiting publication to `/head/optimistic` once execution blocks are applied.
+    unpublished_optimistic: Option<Bytes>,
 }
 
 impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
@@ -1519,13 +1536,26 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         let view = state.snapshot();
         // Prefer the tip header's actual Gloas `slot_number` when available (handles
         // restarts after long downtime where the beacon checkpoint is far ahead of S3).
+        // If S3 lags the beacon checkpoint and lacks `slot_number`, use `0` so chain-walk
+        // / two-phase catch-up resolves the true anchor instead of mis-anchoring at `fin_slot`.
         let tip_slot_from_header = state
             .get_header(&view.tip_hash)
             .ok()
             .flatten()
             .and_then(|raw| verify_rlp_header(&raw, view.tip_hash).ok())
             .and_then(|hdr| hdr.slot_number);
-        let initial_slot = tip_slot_from_header.unwrap_or_else(|| head.finalized().beacon_slot);
+        let initial_slot = tip_slot_from_header.unwrap_or_else(|| {
+            let fin = head.finalized();
+            if view.tip_hash == fin.el_hash {
+                if fin.embedded.is_none() {
+                    fin.beacon_slot.saturating_sub(1)
+                } else {
+                    fin.beacon_slot
+                }
+            } else {
+                0
+            }
+        });
 
         Self {
             head,
@@ -1543,6 +1573,10 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             initial_period,
             period_updates_backfilled: false,
             consecutive_transient_errors: 0,
+            last_finality_bytes: None,
+            last_optimistic_bytes: None,
+            unpublished_finality: None,
+            unpublished_optimistic: None,
         }
     }
 
@@ -1843,26 +1877,33 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         let mut report = PollReport::default();
 
         // 1a. Fetch & verify finality update (pulling sync-committee period updates if needed).
+        // Skip redundant BLS re-verification when the response is byte-identical to the last verified bytes.
         let finality_bytes = self.beacon.fetch_finality_update()?;
-        self.sync_period_updates_for(&finality_bytes, now_unix)?;
-        let fin_adv = self
-            .head
-            .apply_finality_update(&finality_bytes, now_unix)
-            .map_err(IngestError::Head)?;
-        self.state.set_finality_update(finality_bytes);
-        report.finality_advanced = fin_adv.finalized_advanced;
-
-        // 1b. Fetch & verify optimistic update.
-        let opt_bytes = self.beacon.fetch_optimistic_update()?;
-        self.sync_period_updates_for(&opt_bytes, now_unix)?;
-        let opt_slot = parse_optimistic_attested_slot(&opt_bytes);
-        if opt_slot.is_none_or(|s| s >= self.head.beacon_slot()) {
-            let opt_adv = self
+        if self.last_finality_bytes.as_ref() != Some(&finality_bytes) {
+            self.sync_period_updates_for(&finality_bytes, now_unix)?;
+            let fin_adv = self
                 .head
-                .apply_optimistic_update(&opt_bytes, now_unix)
+                .apply_finality_update(&finality_bytes, now_unix)
                 .map_err(IngestError::Head)?;
-            self.state.set_optimistic_update(opt_bytes);
-            report.optimistic_changed = opt_adv.el_changed;
+            self.last_finality_bytes = Some(finality_bytes.clone());
+            self.unpublished_finality = Some(finality_bytes);
+            report.finality_advanced = fin_adv.finalized_advanced;
+        }
+
+        // 1b. Fetch & verify optimistic update (skipping redundant BLS re-verification on identical bytes).
+        let opt_bytes = self.beacon.fetch_optimistic_update()?;
+        if self.last_optimistic_bytes.as_ref() != Some(&opt_bytes) {
+            self.sync_period_updates_for(&opt_bytes, now_unix)?;
+            let opt_slot = parse_optimistic_attested_slot(&opt_bytes);
+            if opt_slot.is_none_or(|s| s >= self.head.beacon_slot()) {
+                let opt_adv = self
+                    .head
+                    .apply_optimistic_update(&opt_bytes, now_unix)
+                    .map_err(IngestError::Head)?;
+                self.last_optimistic_bytes = Some(opt_bytes.clone());
+                self.unpublished_optimistic = Some(opt_bytes);
+                report.optimistic_changed = opt_adv.el_changed;
+            }
         }
 
         // 1c. On startup / first poll, ensure `/head/updates/<period>` is backfilled.
@@ -1879,7 +1920,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         }
 
         // 2. Sync execution chain from beacon selected tip back to a known ancestor
-        //    (or catch up forward by slot in chunks when > max_chain_walk behind).
+        //    (or run authenticated two-phase catch-up when > max_chain_walk behind).
         let selected = self.head.selected();
         let view = self.state.snapshot();
         if selected.el_hash != view.tip_hash {
@@ -1887,8 +1928,9 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 self.ensure_not_behind_pending_finalized(&view, selected.el_hash)?;
                 let dropped = self.state.reorg_to(selected.el_hash)?;
                 report.reorged_blocks = dropped;
-            } else if selected.beacon_slot.saturating_sub(self.last_applied_slot)
-                > self.max_chain_walk as u64
+            } else if self.last_applied_slot > 0
+                && selected.beacon_slot.saturating_sub(self.last_applied_slot)
+                    > self.max_chain_walk as u64
             {
                 let catchup = self.catch_up_forward_by_slot(selected)?;
                 report.applied_blocks += catchup.applied_blocks;
@@ -1919,6 +1961,16 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             }
         }
 
+        // Publish `/head/finality` & `/head/optimistic` ONLY AFTER execution blocks
+        // up to `selected.el_hash` are applied to `BalState`, so clients never read
+        // a head pointing at uningested blocks (404s during catch-up or after halt).
+        if let Some(bytes) = self.unpublished_finality.take() {
+            self.state.set_finality_update(bytes);
+        }
+        if let Some(bytes) = self.unpublished_optimistic.take() {
+            self.state.set_optimistic_update(bytes);
+        }
+
         // 3. Advance beacon finality if finalized EL hash is now in our canonical chain.
         let fin_el_hash = self.head.finalized().el_hash;
         let promoted = self.mark_finalized_up_to(fin_el_hash);
@@ -1944,86 +1996,65 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         Ok(report)
     }
 
-    /// Forward slot-based catch-up for downtime longer than `max_chain_walk`:
-    /// iterates slots from `last_applied_slot + 1` up to `target.beacon_slot` in
-    /// chunks, fetching Gloas envelopes for non-empty slots, verifying header
-    /// reconstruction + parent linkage, applying each verified envelope, and
-    /// flushing finalized epochs along the way so memory stays bounded.
+    /// Authenticated two-phase catch-up for downtime longer than `max_chain_walk`:
+    ///
+    /// - **Phase 1 (Authenticate chain):** Resolve `target.el_hash` starting from
+    ///   `target.beacon_parent_root` (never touching `target.beacon_slot`'s own
+    ///   unreferenced child payload) and walk backward through cryptographically
+    ///   verified `parent_hash` links using parallel 64-slot prefetch batches
+    ///   (falling back to exact-root `resolve_gloas_envelope_with` across long
+    ///   empty gaps or non-canonical forks) until hitting a known hash in `view`
+    ///   (`>= view.finalized_number`). Retains only lightweight `LightBlockMeta`
+    ///   (~144 B/block), rejects any chain that forks behind `view.finalized_number`
+    ///   or doesn't connect to `target.el_hash`, and locates the exact index of
+    ///   `head.finalized().el_hash` along the authenticated chain.
+    /// - **Phase 2 (Replay forward):** If `anchor` is behind an orphaned
+    ///   unfinalized tip, reorg back to `anchor` first (`>= view.finalized_hash`).
+    ///   Fetch & verify each authenticated `(beacon_block_root, expected_el_hash)`
+    ///   in parallel windows via `verify_gloas_envelope(&env, expected_el_hash)`,
+    ///   apply sequentially up to `target.el_hash`, and mark finalized / flush
+    ///   epochs incrementally ONLY for blocks `<= head.finalized().el_hash`
+    ///   (never finalizing by `slot <= fin_slot`).
     fn catch_up_forward_by_slot(
         &mut self,
         target: ExecutionRef,
     ) -> Result<ForwardCatchupReport, IngestError> {
-        let start_slot = self.last_applied_slot.saturating_add(1);
-        if start_slot > target.beacon_slot {
-            return Err(IngestError::ParentLinkage(format!(
-                "forward catch-up cannot advance: last_applied_slot {} >= target slot {} for {:#x}",
-                self.last_applied_slot, target.beacon_slot, target.el_hash
-            )));
-        }
-
-        let fin_slot = self.head.finalized().beacon_slot;
-        let mut out = ForwardCatchupReport::default();
+        let view = self.state.snapshot();
+        let fin_el_hash = self.head.finalized().el_hash;
 
         tracing::info!(
-            from_slot = start_slot,
-            to_slot = target.beacon_slot,
-            finalized_slot = fin_slot,
-            "starting forward slot-based catch-up"
+            target_slot = target.beacon_slot,
+            target_el = %target.el_hash,
+            finalized_el = %fin_el_hash,
+            view_tip = view.tip_number,
+            "starting authenticated two-phase catch-up"
         );
 
-        let mut chunk_start = start_slot;
-        while chunk_start <= target.beacon_slot {
-            let chunk_end = chunk_start
-                .saturating_add(FORWARD_CATCHUP_CHUNK_SLOTS - 1)
-                .min(target.beacon_slot);
+        // Phase 1: Authenticate the exact hash chain `[anchor+1 ..= target.el_hash]`.
+        let (anchor, chain_asc) = self.authenticate_catchup_chain(&view, target)?;
+        let finalized_idx = chain_asc.iter().position(|m| m.el_hash == fin_el_hash);
 
-            for slot in chunk_start..=chunk_end {
-                let Some(beacon_root) = self.beacon.fetch_beacon_root_at_slot(slot)? else {
-                    continue;
-                };
-                let Some(env_bytes) = self.beacon.fetch_gloas_envelope(beacon_root)? else {
-                    continue;
-                };
-                let claimed_block_hash = parse_envelope_block_hash(&env_bytes)?;
-                let verified = verify_gloas_envelope(&env_bytes, claimed_block_hash)
-                    .map_err(IngestError::Beacon)?;
-                if verified.beacon_block_root != beacon_root {
-                    return Err(IngestError::Beacon(format!(
-                        "slot {slot}: envelope beacon_block_root {:#x} != header root {beacon_root:#x}",
-                        verified.beacon_block_root
-                    )));
+        let mut out = ForwardCatchupReport::default();
+
+        // Phase 2: Reorg any unfinalized orphan fork back to `anchor`, then replay forward.
+        if anchor != view.tip_hash {
+            self.ensure_not_behind_pending_finalized(&view, anchor)?;
+            out.reorged_blocks = self.state.reorg_to(anchor)?;
+        }
+
+        let mut global_idx = 0usize;
+        for batch in chain_asc.chunks(CATCHUP_REPLAY_BATCH) {
+            let verified_batch = self.fetch_and_verify_batch(batch)?;
+            for (meta, verified) in batch.iter().zip(verified_batch) {
+                self.apply_verified_envelope(&verified)?;
+                out.applied_blocks += 1;
+                if meta.slot > 0 {
+                    self.last_applied_slot = self.last_applied_slot.max(meta.slot);
                 }
 
-                let cur_view = self.state.snapshot();
-                if verified.header.hash == cur_view.tip_hash
-                    || is_known_in_view(&cur_view, verified.header.hash)
-                {
-                    self.last_applied_slot = self.last_applied_slot.max(slot);
-                    continue;
-                }
-
-                if verified.header.parent_hash == cur_view.tip_hash {
-                    self.apply_verified_envelope(&verified)?;
-                    out.applied_blocks += 1;
-                } else if slot > fin_slot && is_known_in_view(&cur_view, verified.header.parent_hash)
-                {
-                    let applied = self.apply_chain_to_tip(&[verified.clone()])?;
-                    out.reorged_blocks += applied.reorged_blocks;
-                    out.applied_blocks += applied.applied_blocks;
-                } else {
-                    return Err(IngestError::ParentLinkage(format!(
-                        "forward catch-up slot {slot}: block {} ({:#x}) parent {:#x} != tip {:#x}",
-                        verified.header.number,
-                        verified.header.hash,
-                        verified.header.parent_hash,
-                        cur_view.tip_hash
-                    )));
-                }
-                self.last_applied_slot = self.last_applied_slot.max(slot);
-
-                // Flush finalized epochs incrementally along the way so catch-up
-                // over hours/days of downtime never exhausts RAM.
-                if slot <= fin_slot {
+                // Mark finalized & flush incrementally ONLY for authenticated blocks
+                // at or before `head.finalized().el_hash` (never `slot <= fin_slot`).
+                if finalized_idx.is_some_and(|fi| global_idx <= fi) {
                     self.mark_finalized_up_to(verified.header.hash);
                     if self.pending_finalized_count >= self.config.packs.epoch_flush_blocks {
                         if let Some((flush_report, rebal_report)) =
@@ -2034,20 +2065,274 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                         }
                     }
                 }
+                global_idx += 1;
             }
-
             self.refresh_health_metrics();
-            chunk_start = chunk_end.saturating_add(1);
         }
 
         let final_view = self.state.snapshot();
         if final_view.tip_hash != target.el_hash {
             return Err(IngestError::ParentLinkage(format!(
-                "forward catch-up finished at slot {} (tip {:#x}) without reaching target EL hash {:#x}",
-                target.beacon_slot, final_view.tip_hash, target.el_hash
+                "authenticated catch-up finished at tip {:#x} != target EL hash {:#x}",
+                final_view.tip_hash, target.el_hash
             )));
         }
 
+        Ok(out)
+    }
+
+    fn resolve_one_light_meta(
+        &self,
+        start_beacon_root: B256,
+        expected_el_hash: B256,
+    ) -> Result<LightBlockMeta, IngestError> {
+        let verified = resolve_gloas_envelope_with(
+            start_beacon_root,
+            expected_el_hash,
+            self.max_slot_walk,
+            |root| {
+                self.beacon
+                    .fetch_gloas_envelope(root)
+                    .map(|opt| opt.map(|b| b.to_vec()))
+                    .map_err(|e| e.to_string())
+            },
+            |root| {
+                self.beacon
+                    .fetch_parent_beacon_root(root)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("missing beacon header for {root:#x}"))
+            },
+        )
+        .map_err(IngestError::Beacon)?;
+        Ok(LightBlockMeta {
+            slot: verified.header.slot_number.unwrap_or(0),
+            beacon_block_root: verified.beacon_block_root,
+            parent_beacon_block_root: verified.parent_beacon_block_root,
+            el_hash: verified.header.hash,
+            parent_hash: verified.header.parent_hash,
+            number: verified.header.number,
+        })
+    }
+
+    fn prefetch_light_meta_slots(
+        &self,
+        batch_lo: u64,
+        batch_hi: u64,
+    ) -> Result<Vec<LightBlockMeta>, IngestError> {
+        if batch_lo > batch_hi {
+            return Ok(Vec::new());
+        }
+        let beacon = &self.beacon;
+        let slots: Vec<u64> = (batch_lo..=batch_hi).collect();
+        let workers = CATCHUP_FETCH_WORKERS.min(slots.len()).max(1);
+        let next_idx = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let first_err: Mutex<Option<IngestError>> = Mutex::new(None);
+        let results: Mutex<Vec<LightBlockMeta>> = Mutex::new(Vec::with_capacity(slots.len()));
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while !abort.load(Ordering::Relaxed) {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(&slot) = slots.get(idx) else {
+                            break;
+                        };
+                        let beacon_root = match beacon.fetch_beacon_root_at_slot(slot) {
+                            Ok(Some(r)) => r,
+                            Ok(None) => continue,
+                            Err(e) => {
+                                let mut g = first_err.lock();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                abort.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        };
+                        let env_bytes = match beacon.fetch_gloas_envelope(beacon_root) {
+                            Ok(Some(b)) => b,
+                            Ok(None) => continue,
+                            Err(e) => {
+                                let mut g = first_err.lock();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                abort.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        };
+                        let Ok(claimed) = parse_envelope_block_hash(&env_bytes) else {
+                            continue;
+                        };
+                        let Ok(verified) = verify_gloas_envelope(&env_bytes, claimed) else {
+                            continue;
+                        };
+                        if verified.beacon_block_root != beacon_root {
+                            continue;
+                        }
+                        results.lock().push(LightBlockMeta {
+                            slot: verified.header.slot_number.unwrap_or(slot),
+                            beacon_block_root: verified.beacon_block_root,
+                            parent_beacon_block_root: verified.parent_beacon_block_root,
+                            el_hash: verified.header.hash,
+                            parent_hash: verified.header.parent_hash,
+                            number: verified.header.number,
+                        });
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner() {
+            return Err(err);
+        }
+        Ok(results.into_inner())
+    }
+
+    fn authenticate_catchup_chain(
+        &self,
+        view: &ReadView,
+        target: ExecutionRef,
+    ) -> Result<(B256, Vec<LightBlockMeta>), IngestError> {
+        let tip_meta = self.resolve_one_light_meta(target.beacon_parent_root, target.el_hash)?;
+        if tip_meta.number <= view.finalized_number && !is_known_in_view(view, tip_meta.el_hash) {
+            return Err(IngestError::BehindFinalized(format!(
+                "catch-up target block {} ({:#x}) is at or behind finalized block {} ({:#x})",
+                tip_meta.number, tip_meta.el_hash, view.finalized_number, view.finalized_hash
+            )));
+        }
+
+        let mut chain_desc: Vec<LightBlockMeta> = vec![tip_meta];
+        let mut need_el_hash = tip_meta.parent_hash;
+        let mut need_beacon_root = tip_meta.parent_beacon_block_root;
+        let mut need_number = tip_meta.number.saturating_sub(1);
+        let mut scanned_below = tip_meta.slot;
+        let mut by_el_hash: HashMap<B256, LightBlockMeta> = HashMap::new();
+
+        while !is_known_in_view(view, need_el_hash) {
+            if need_number <= view.finalized_number {
+                return Err(IngestError::BehindFinalized(format!(
+                    "catch-up walked back to block {need_number} ({need_el_hash:#x}) diverging from finalized block {} ({:#x})",
+                    view.finalized_number, view.finalized_hash
+                )));
+            }
+
+            if let Some(meta) = by_el_hash.remove(&need_el_hash) {
+                if meta.number != need_number {
+                    return Err(IngestError::ParentLinkage(format!(
+                        "catch-up block number mismatch for {need_el_hash:#x}: got {}, expected {need_number}",
+                        meta.number
+                    )));
+                }
+                need_el_hash = meta.parent_hash;
+                need_beacon_root = meta.parent_beacon_block_root;
+                need_number = meta.number.saturating_sub(1);
+                chain_desc.push(meta);
+                continue;
+            }
+
+            let last_slot = chain_desc.last().unwrap().slot;
+            let scan_ceiling = scanned_below.min(last_slot);
+            if scan_ceiling > 0 {
+                let batch_hi = scan_ceiling - 1;
+                let batch_lo = batch_hi.saturating_sub(FORWARD_CATCHUP_CHUNK_SLOTS - 1);
+                scanned_below = batch_lo;
+                by_el_hash.retain(|_, m| m.slot < last_slot);
+                for meta in self.prefetch_light_meta_slots(batch_lo, batch_hi)? {
+                    by_el_hash.insert(meta.el_hash, meta);
+                }
+                if by_el_hash.contains_key(&need_el_hash) {
+                    continue;
+                }
+            }
+
+            // Fallback to exact-root parent walk (handles >64 empty slots,
+            // non-canonical fork slots, or mocks without a slot index).
+            let meta = self.resolve_one_light_meta(need_beacon_root, need_el_hash)?;
+            if meta.number != need_number {
+                return Err(IngestError::ParentLinkage(format!(
+                    "catch-up block number mismatch for {need_el_hash:#x}: got {}, expected {need_number}",
+                    meta.number
+                )));
+            }
+            need_el_hash = meta.parent_hash;
+            need_beacon_root = meta.parent_beacon_block_root;
+            need_number = meta.number.saturating_sub(1);
+            chain_desc.push(meta);
+        }
+
+        let anchor = need_el_hash;
+        chain_desc.reverse();
+        Ok((anchor, chain_desc))
+    }
+
+    fn fetch_and_verify_batch(
+        &self,
+        batch: &[LightBlockMeta],
+    ) -> Result<Vec<VerifiedEnvelope>, IngestError> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let beacon = &self.beacon;
+        let workers = CATCHUP_FETCH_WORKERS.min(batch.len()).max(1);
+        let next_idx = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+        let first_err: Mutex<Option<IngestError>> = Mutex::new(None);
+        let slots: Vec<Mutex<Option<VerifiedEnvelope>>> =
+            (0..batch.len()).map(|_| Mutex::new(None)).collect();
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while !abort.load(Ordering::Relaxed) {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(&meta) = batch.get(idx) else {
+                            break;
+                        };
+                        let fetched = match beacon.fetch_gloas_envelope(meta.beacon_block_root) {
+                            Ok(Some(bytes)) => match verify_gloas_envelope(&bytes, meta.el_hash) {
+                                Ok(v) if v.beacon_block_root == meta.beacon_block_root => Ok(v),
+                                Ok(v) => Err(IngestError::Beacon(format!(
+                                    "catch-up replay slot {}: beacon_block_root {:#x} != expected {:#x}",
+                                    meta.slot, v.beacon_block_root, meta.beacon_block_root
+                                ))),
+                                Err(e) => Err(IngestError::Beacon(e)),
+                            },
+                            Ok(None) => Err(IngestError::Beacon(format!(
+                                "catch-up replay slot {}: missing envelope for authenticated root {:#x} (el_hash {:#x})",
+                                meta.slot, meta.beacon_block_root, meta.el_hash
+                            ))),
+                            Err(e) => Err(e),
+                        };
+                        match fetched {
+                            Ok(verified) => {
+                                *slots[idx].lock() = Some(verified);
+                            }
+                            Err(e) => {
+                                let mut g = first_err.lock();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                abort.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Some(err) = first_err.into_inner() {
+            return Err(err);
+        }
+        let mut out = Vec::with_capacity(batch.len());
+        for slot_mu in slots {
+            let env = slot_mu.into_inner().ok_or_else(|| {
+                IngestError::Beacon("catch-up replay batch missing verified envelope".into())
+            })?;
+            out.push(env);
+        }
         Ok(out)
     }
 
@@ -2101,6 +2386,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                     checkpoint_seq: None,
                     gc_rewritten_packs: Vec::new(),
                     gc_relocated_entries: 0,
+                    gc_relocated: Vec::new(),
                     gc_deleted_packs: Vec::new(),
                     snapshot: Arc::clone(&snap),
                 };
@@ -2239,8 +2525,9 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
     }
 
     /// Sync beacon sync-committee period updates if `update_json`'s `signature_slot`
-    /// lies in a later sync-committee period than `self.head.current_period()`,
-    /// caching both `/head/updates` and immutable per-period `/head/updates/<period>`.
+    /// lies in a later sync-committee period than `self.head.max_verifiable_period()`,
+    /// chunking `fetch_updates` at <= 128 periods per call and caching both
+    /// `/head/updates` and immutable per-period `/head/updates/<period>`.
     fn sync_period_updates_for(
         &mut self,
         update_json: &[u8],
@@ -2250,17 +2537,27 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             return Ok(());
         };
         let target_period = sig_slot / SLOTS_PER_SYNC_COMMITTEE_PERIOD;
-        let current_period = self.head.current_period();
-        if target_period <= current_period {
+        let mut start = self.head.max_verifiable_period();
+        if target_period <= start {
             return Ok(());
         }
-        let count = target_period - current_period;
-        let updates = self.beacon.fetch_updates(current_period, count)?;
-        self.head
-            .apply_period_updates_json(&updates, target_period, now_unix)
-            .map_err(IngestError::Head)?;
-        self.cache_period_updates(current_period, &updates);
-        self.state.set_updates(updates);
+        while start < target_period {
+            let count = (target_period - start).min(128);
+            let chunk_target = start.saturating_add(count);
+            let updates = self.beacon.fetch_updates(start, count)?;
+            self.head
+                .apply_period_updates_json(&updates, chunk_target, now_unix)
+                .map_err(IngestError::Head)?;
+            let new_max = self.head.max_verifiable_period();
+            if new_max < chunk_target {
+                return Err(IngestError::Head(format!(
+                    "sync period updates {start}..{chunk_target} did not advance max_verifiable_period (got {new_max})"
+                )));
+            }
+            self.cache_period_updates(start, &updates);
+            self.state.set_updates(updates);
+            start = new_max;
+        }
         Ok(())
     }
 
@@ -2320,10 +2617,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
 
             let parent_el_hash = verified.header.parent_hash;
             let block_number = verified.header.number;
-            let next_beacon_root = self
-                .beacon
-                .fetch_parent_beacon_root(verified.beacon_block_root)?
-                .unwrap_or(verified.parent_beacon_block_root);
+            let next_beacon_root = verified.parent_beacon_block_root;
 
             chain_desc.push(verified);
 
@@ -2356,15 +2650,17 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         } else {
             tip_slot.saturating_sub(self.last_applied_slot)
         };
-        let s3_puts = self.s3_puts;
-        let s3_errors = self.s3_errors;
+        let (store_gets, store_puts, store_errors) = self.backend.s3_stats().unwrap_or((0, 0, 0));
+        let s3_gets = store_gets.max(pacer_stats.total_requests);
+        let s3_puts = store_puts.max(self.s3_puts);
+        let s3_errors = store_errors.max(self.s3_errors);
 
         self.state.update_health_metrics(|m| {
             m.tip_slot = tip_slot;
             m.finalized_slot = finalized_slot;
             m.lag_blocks = lag_blocks;
             m.pinned_contracts = nvme_stats.pinned_contracts;
-            m.s3_gets = pacer_stats.total_requests;
+            m.s3_gets = s3_gets;
             m.s3_puts = s3_puts;
             m.s3_errors = s3_errors;
         });
@@ -2374,6 +2670,16 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
 enum WalkOutcome {
     Found(Vec<VerifiedEnvelope>),
     ExceededMaxWalk,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LightBlockMeta {
+    slot: u64,
+    beacon_block_root: B256,
+    parent_beacon_block_root: B256,
+    el_hash: B256,
+    parent_hash: B256,
+    number: u64,
 }
 
 #[derive(Default)]
@@ -4247,5 +4553,612 @@ mod tests {
             Some(U256::from(2_000)),
             "retained D1 slot 200 must still be servable after D1 -> D2 resplit"
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 11: P0 #1 — Sync-committee period-boundary transition P -> P+1
+    //          (finality still in P, optimistic in P+1, then finality into P+1)
+    //          does NOT deadlock, and sync_period_updates_for chunks at <= 128!
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn period_boundary_transition_does_not_deadlock_and_chunks_over_128_periods() {
+        /// Strict HeadTracker modeling Helios's exact `next_sync_committee` and
+        /// `NotRelevant` rejection if period `P` is re-applied once `next_sync_committee`
+        /// is already installed.
+        struct StrictPeriodHeadTracker {
+            fin_period: u64,
+            has_next_committee: bool,
+            beacon_slot: u64,
+            selected: ExecutionRef,
+            finalized: ExecutionRef,
+            applied_periods: Vec<u64>,
+        }
+
+        impl StrictPeriodHeadTracker {
+            fn new(initial_el: B256, initial_slot: u64, initial_beacon: B256) -> Self {
+                let r = ExecutionRef {
+                    beacon_slot: initial_slot,
+                    beacon_parent_root: initial_beacon,
+                    el_hash: initial_el,
+                    embedded: None,
+                };
+                Self {
+                    fin_period: initial_slot / SLOTS_PER_SYNC_COMMITTEE_PERIOD,
+                    has_next_committee: false,
+                    beacon_slot: initial_slot,
+                    selected: r,
+                    finalized: r,
+                    applied_periods: Vec::new(),
+                }
+            }
+        }
+
+        impl HeadTracker for StrictPeriodHeadTracker {
+            fn current_period(&self) -> u64 {
+                self.fin_period
+            }
+            fn max_verifiable_period(&self) -> u64 {
+                self.fin_period + u64::from(self.has_next_committee)
+            }
+            fn beacon_slot(&self) -> u64 {
+                self.beacon_slot
+            }
+            fn selected(&self) -> ExecutionRef {
+                self.selected
+            }
+            fn finalized(&self) -> ExecutionRef {
+                self.finalized
+            }
+
+            fn apply_period_updates_json(
+                &mut self,
+                updates_json: &[u8],
+                target_period: u64,
+                _now_unix: Option<u64>,
+            ) -> Result<(), String> {
+                let start = self.max_verifiable_period();
+                if target_period <= start {
+                    return Ok(());
+                }
+                let arr: Vec<serde_json::Value> =
+                    serde_json::from_slice(updates_json).map_err(|e| e.to_string())?;
+                for (i, period) in (start..target_period).enumerate() {
+                    let elem = arr.get(i).ok_or_else(|| format!("missing update for {period}"))?;
+                    let att_slot: u64 = elem["data"]["attested_header"]["beacon"]["slot"]
+                        .as_str()
+                        .ok_or("missing slot")?
+                        .parse()
+                        .map_err(|e: std::num::ParseIntError| e.to_string())?;
+                    let att_period = att_slot / SLOTS_PER_SYNC_COMMITTEE_PERIOD;
+                    if att_period != period {
+                        return Err(format!("update attested period {att_period} != {period}"));
+                    }
+                    // Reproduce Helios `ConsensusError::NotRelevant` if period P is re-applied!
+                    if period == self.fin_period && self.has_next_committee {
+                        return Err("NotRelevant: next_sync_committee already installed".into());
+                    }
+                    if period == self.fin_period {
+                        self.has_next_committee = true;
+                    } else if period == self.fin_period + 1 && self.has_next_committee {
+                        self.fin_period = period;
+                        self.has_next_committee = true;
+                    } else {
+                        return Err(format!("cannot verify period {period} at fin_period {}", self.fin_period));
+                    }
+                    self.applied_periods.push(period);
+                }
+                Ok(())
+            }
+
+            fn apply_finality_update(
+                &mut self,
+                finality_json: &[u8],
+                _now_unix: Option<u64>,
+            ) -> Result<HeadFinalityAdvance, String> {
+                let v: serde_json::Value =
+                    serde_json::from_slice(finality_json).map_err(|e| e.to_string())?;
+                let sig_slot: u64 = v["data"]["signature_slot"].as_str().unwrap().parse().unwrap();
+                let sig_period = sig_slot / SLOTS_PER_SYNC_COMMITTEE_PERIOD;
+                if sig_period > self.max_verifiable_period() {
+                    return Err(format!("cannot verify sig_period {sig_period} > {}", self.max_verifiable_period()));
+                }
+                let fin_slot: u64 = v["data"]["finalized_header"]["beacon"]["slot"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let att_slot: u64 = v["data"]["attested_header"]["beacon"]["slot"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let new_fin_period = fin_slot / SLOTS_PER_SYNC_COMMITTEE_PERIOD;
+                if new_fin_period > self.fin_period {
+                    assert!(self.has_next_committee, "rotating into next period requires next_sync_committee");
+                    self.fin_period = new_fin_period;
+                    self.has_next_committee = false;
+                }
+                let finalized_advanced = fin_slot > self.finalized.beacon_slot;
+                self.finalized.beacon_slot = fin_slot;
+                if att_slot > self.beacon_slot {
+                    self.beacon_slot = att_slot;
+                    self.selected.beacon_slot = att_slot;
+                }
+                Ok(HeadFinalityAdvance {
+                    finalized: self.finalized,
+                    attested: self.selected,
+                    participants: 500,
+                    signed_at: 1_700_000_000,
+                    finalized_advanced,
+                })
+            }
+
+            fn apply_optimistic_update(
+                &mut self,
+                optimistic_json: &[u8],
+                _now_unix: Option<u64>,
+            ) -> Result<HeadOptimisticAdvance, String> {
+                let v: serde_json::Value =
+                    serde_json::from_slice(optimistic_json).map_err(|e| e.to_string())?;
+                let sig_slot: u64 = v["data"]["signature_slot"].as_str().unwrap().parse().unwrap();
+                let sig_period = sig_slot / SLOTS_PER_SYNC_COMMITTEE_PERIOD;
+                if sig_period > self.max_verifiable_period() {
+                    return Err(format!("cannot verify opt sig_period {sig_period} > {}", self.max_verifiable_period()));
+                }
+                let att_slot: u64 = v["data"]["attested_header"]["beacon"]["slot"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                self.beacon_slot = att_slot;
+                self.selected.beacon_slot = att_slot;
+                Ok(HeadOptimisticAdvance {
+                    exec: self.selected,
+                    participants: 500,
+                    signed_at: 1_700_000_000,
+                    el_changed: false,
+                    skipped_slots: 0,
+                })
+            }
+        }
+
+        struct ChunkRecordingBeacon {
+            inner: MockBeaconSource,
+            fetch_calls: Arc<Mutex<Vec<(u64, u64)>>>,
+        }
+        impl BeaconSource for ChunkRecordingBeacon {
+            fn fetch_bootstrap(&self, cp: B256) -> Result<Bytes, IngestError> {
+                self.inner.fetch_bootstrap(cp)
+            }
+            fn fetch_updates(&self, start_period: u64, count: u64) -> Result<Bytes, IngestError> {
+                assert!(count <= 128, "Beacon API fetch_updates count {count} exceeds 128 max");
+                self.fetch_calls.lock().push((start_period, count));
+                self.inner.fetch_updates(start_period, count)
+            }
+            fn fetch_finality_update(&self) -> Result<Bytes, IngestError> {
+                self.inner.fetch_finality_update()
+            }
+            fn fetch_optimistic_update(&self) -> Result<Bytes, IngestError> {
+                self.inner.fetch_optimistic_update()
+            }
+            fn fetch_gloas_envelope(&self, r: B256) -> Result<Option<Bytes>, IngestError> {
+                self.inner.fetch_gloas_envelope(r)
+            }
+            fn fetch_parent_beacon_root(&self, r: B256) -> Result<Option<B256>, IngestError> {
+                self.inner.fetch_parent_beacon_root(r)
+            }
+            fn fetch_beacon_root_at_slot(&self, s: u64) -> Result<Option<B256>, IngestError> {
+                self.inner.fetch_beacon_root_at_slot(s)
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let cfg = test_config(4);
+        let mem = Arc::new(MemObjectStore::new());
+        let packs = Arc::new(PackStore::new_sparse(Arc::clone(&mem), cfg.clone()));
+        let nvme = Arc::new(
+            NvmeTier::open(dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap(),
+        );
+        let backend = Arc::new(TieredBackend::new(nvme, packs));
+
+        let genesis_hash = B256::repeat_byte(0x01);
+        let genesis_beacon = B256::repeat_byte(0x20);
+        let p = 10u64;
+        let p_fin_slot = p * SLOTS_PER_SYNC_COMMITTEE_PERIOD + 8_160;
+        let state = Arc::new(BalState::new(
+            Arc::clone(&backend),
+            cfg.clone(),
+            genesis_view(genesis_hash),
+        ));
+        let mock_beacon = MockBeaconSource::default();
+        for period in p..=(p + 140) {
+            mock_beacon.insert_period_update(
+                period,
+                serde_json::json!({
+                    "data": {
+                        "attested_header": {
+                            "beacon": { "slot": (period * SLOTS_PER_SYNC_COMMITTEE_PERIOD + 10).to_string() }
+                        }
+                    }
+                }),
+            );
+        }
+        let fetch_calls = Arc::new(Mutex::new(Vec::new()));
+        let beacon = ChunkRecordingBeacon {
+            inner: mock_beacon.clone(),
+            fetch_calls: Arc::clone(&fetch_calls),
+        };
+        let head = StrictPeriodHeadTracker::new(genesis_hash, p_fin_slot, genesis_beacon);
+        let mut ingestor =
+            Ingestor::new(head, Arc::clone(&backend), Arc::clone(&state), beacon, cfg);
+
+        // 1. Period P+1 begins: finality is STILL in P, while attested/signature is in P+1.
+        // Previously this deadlocked on the optimistic update (NotRelevant on re-applying P)!
+        let p1_slot_a = (p + 1) * SLOTS_PER_SYNC_COMMITTEE_PERIOD + 2;
+        mock_beacon.set_heads(
+            MockHeadTracker::encode_finality(
+                p_fin_slot,
+                genesis_beacon,
+                genesis_hash,
+                p1_slot_a,
+                genesis_beacon,
+                genesis_hash,
+            ),
+            MockHeadTracker::encode_optimistic(p1_slot_a, genesis_beacon, genesis_hash),
+        );
+        ingestor.poll_once(None).unwrap();
+        assert_eq!(ingestor.head().current_period(), p);
+        assert_eq!(ingestor.head().max_verifiable_period(), p + 1);
+
+        // 2. Subsequent poll while finality is STILL in P, optimistic advances in P+1.
+        let p1_slot_b = (p + 1) * SLOTS_PER_SYNC_COMMITTEE_PERIOD + 5;
+        mock_beacon.set_heads(
+            MockHeadTracker::encode_finality(
+                p_fin_slot,
+                genesis_beacon,
+                genesis_hash,
+                p1_slot_b,
+                genesis_beacon,
+                genesis_hash,
+            ),
+            MockHeadTracker::encode_optimistic(p1_slot_b, genesis_beacon, genesis_hash),
+        );
+        ingestor.poll_once(None).unwrap();
+        assert_eq!(ingestor.head().current_period(), p);
+        assert_eq!(ingestor.head().max_verifiable_period(), p + 1);
+
+        // 3. Finality crosses into P+1: rotates current_period -> P+1, clears next_sync_committee.
+        let p1_fin_slot = (p + 1) * SLOTS_PER_SYNC_COMMITTEE_PERIOD + 64;
+        let p1_slot_c = p1_fin_slot + 32;
+        mock_beacon.set_heads(
+            MockHeadTracker::encode_finality(
+                p1_fin_slot,
+                genesis_beacon,
+                genesis_hash,
+                p1_slot_c,
+                genesis_beacon,
+                genesis_hash,
+            ),
+            MockHeadTracker::encode_optimistic(p1_slot_c, genesis_beacon, genesis_hash),
+        );
+        ingestor.poll_once(None).unwrap();
+        assert_eq!(ingestor.head().current_period(), p + 1);
+        assert_eq!(ingestor.head().max_verifiable_period(), p + 1);
+
+        // 4. Jump 134 periods ahead (P+1 -> P+135): must chunk fetch_updates at <= 128!
+        fetch_calls.lock().clear();
+        let far_slot = (p + 135) * SLOTS_PER_SYNC_COMMITTEE_PERIOD + 10;
+        mock_beacon.set_heads(
+            MockHeadTracker::encode_finality(
+                p1_fin_slot,
+                genesis_beacon,
+                genesis_hash,
+                far_slot,
+                genesis_beacon,
+                genesis_hash,
+            ),
+            MockHeadTracker::encode_optimistic(far_slot, genesis_beacon, genesis_hash),
+        );
+        ingestor.poll_once(None).unwrap();
+        assert_eq!(ingestor.head().max_verifiable_period(), p + 135);
+        assert_eq!(*fetch_calls.lock(), vec![(p + 1, 128), (p + 129, 6)]);
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 12: P0 #2 — Authenticated two-phase catch-up rejects fake chains,
+    //          fixes Gloas off-by-one at fin_slot & target.beacon_slot, and
+    //          reorgs unfinalized orphan forks across long downtime!
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn authenticated_catchup_rejects_fake_chain_fixes_gloas_off_by_one_and_reorgs_orphan() {
+        let dir = tempdir().unwrap();
+        let cfg = test_config(16);
+        let mem = Arc::new(MemObjectStore::new());
+        let packs = Arc::new(PackStore::new_sparse(Arc::clone(&mem), cfg.clone()));
+        let nvme = Arc::new(
+            NvmeTier::open(dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap(),
+        );
+        let backend = Arc::new(TieredBackend::new(nvme, packs));
+
+        let genesis_hash = B256::repeat_byte(0x01);
+        let genesis_beacon = B256::repeat_byte(0x10);
+        let base_slot = 2_000u64;
+        let state = Arc::new(BalState::new(
+            Arc::clone(&backend),
+            cfg.clone(),
+            genesis_view(genesis_hash),
+        ));
+        let beacon = MockBeaconSource::default();
+        let head = MockHeadTracker::new(genesis_hash, base_slot, genesis_beacon);
+        let mut ingestor =
+            Ingestor::new(head, Arc::clone(&backend), Arc::clone(&state), beacon.clone(), cfg)
+                .with_walk_limits(8, 16);
+
+        let alice = Address::repeat_byte(0xaa);
+        let bob = Address::repeat_byte(0xbb);
+
+        // Apply an unfinalized orphan block U1 at slot base_slot + 1 BEFORE long downtime!
+        let mut orphan_ref = RefState::new();
+        let orphan_bal = vec![AccountChanges {
+            address: bob,
+            balance_changes: vec![BalanceChange::new(bai(1), U256::from(999))],
+            ..Default::default()
+        }];
+        let orphan_root = orphan_ref.apply(&orphan_bal);
+        let orphan_beacon = keccak256(b"orphan-u1");
+        let (u1_hash, _, u1_env) = build_gloas_envelope_json(
+            1,
+            genesis_hash,
+            orphan_root,
+            base_slot + 1,
+            &encode_bal(&orphan_bal),
+            orphan_beacon,
+            genesis_beacon,
+        );
+        ingestor.apply_verified_envelope(&u1_env).unwrap();
+        assert_eq!(state.snapshot().tip_hash, u1_hash);
+
+        // Part A: Malicious Beacon API serves a self-consistent 40-block FAKE chain from genesis,
+        // while light-client head points to an authentic (unreachable) hash.
+        let mut fake_ref = RefState::new();
+        let mut fake_prev_el = genesis_hash;
+        let mut fake_prev_beacon = genesis_beacon;
+        for i in 1u64..=40 {
+            let slot = base_slot + i;
+            let b_root = keccak256([b"fake".as_slice(), &slot.to_be_bytes()].concat());
+            let bal = vec![AccountChanges {
+                address: alice,
+                balance_changes: vec![BalanceChange::new(bai(1), U256::from(i * 1_000))],
+                ..Default::default()
+            }];
+            let root = fake_ref.apply(&bal);
+            let (h, json, _) = build_gloas_envelope_json(
+                i,
+                fake_prev_el,
+                root,
+                slot,
+                &encode_bal(&bal),
+                b_root,
+                fake_prev_beacon,
+            );
+            beacon.insert_envelope_at_slot(slot, b_root, fake_prev_beacon, json);
+            fake_prev_el = h;
+            fake_prev_beacon = b_root;
+        }
+        let authentic_unreached_el = B256::repeat_byte(0xee);
+        beacon.set_heads(
+            MockHeadTracker::encode_finality(
+                base_slot + 30,
+                fake_prev_beacon,
+                authentic_unreached_el,
+                base_slot + 41,
+                fake_prev_beacon,
+                authentic_unreached_el,
+            ),
+            MockHeadTracker::encode_optimistic(
+                base_slot + 41,
+                fake_prev_beacon,
+                authentic_unreached_el,
+            ),
+        );
+        // Must reject in Phase 1 with ZERO blocks applied and ZERO S3 flushes!
+        assert!(ingestor.poll_once(None).is_err());
+        assert_eq!(state.snapshot().tip_hash, u1_hash, "fake chain must not mutate BalState");
+        assert_eq!(state.snapshot().finalized_number, 0, "fake chain must not finalize anything");
+        assert_eq!(backend.packs().manifest().seq, 0, "fake chain must not flush to S3");
+
+        // Part B: Now build a genuine 60-block Gloas chain from genesis (overriding slot_roots),
+        // modeling exact Gloas parent_block_hash semantics:
+        // - `fin_slot = base_slot + 45`: carries block 45 (UNFINALIZED!), while its beacon header's
+        //   `parent_block_hash` is block 44 (at slot base_slot + 44, FINALIZED!).
+        // - `target_slot = base_slot + 60`: carries block 60 (UNREFERENCED child!), while its
+        //   beacon header's `parent_block_hash` is block 59 (at slot base_slot + 59, SELECTED!).
+        let mut canon_ref = RefState::new();
+        let mut prev_el = genesis_hash;
+        let mut prev_beacon = genesis_beacon;
+        let mut hashes = vec![genesis_hash];
+        let mut roots = vec![EMPTY_ROOT_HASH];
+        let mut beacon_roots = vec![genesis_beacon];
+        for i in 1u64..=60 {
+            let slot = base_slot + i;
+            let b_root = keccak256([b"canon".as_slice(), &slot.to_be_bytes()].concat());
+            let bal = vec![AccountChanges {
+                address: alice,
+                balance_changes: vec![BalanceChange::new(bai(1), U256::from(i * 7))],
+                ..Default::default()
+            }];
+            let root = canon_ref.apply(&bal);
+            let (h, json, _) = build_gloas_envelope_json(
+                i,
+                prev_el,
+                root,
+                slot,
+                &encode_bal(&bal),
+                b_root,
+                prev_beacon,
+            );
+            beacon.insert_envelope_at_slot(slot, b_root, prev_beacon, json);
+            prev_el = h;
+            prev_beacon = b_root;
+            hashes.push(h);
+            roots.push(root);
+            beacon_roots.push(b_root);
+        }
+
+        let fin_slot = base_slot + 45;
+        let target_slot = base_slot + 60;
+        beacon.set_heads(
+            MockHeadTracker::encode_finality(
+                fin_slot,
+                beacon_roots[44], // parent_root of fin_slot (carries block 44)
+                hashes[44],       // finalized EL hash = block 44 (NOT block 45!)
+                target_slot,
+                beacon_roots[59], // parent_root of target_slot (carries block 59)
+                hashes[59],       // selected EL hash = block 59 (NOT block 60!)
+            ),
+            MockHeadTracker::encode_optimistic(target_slot, beacon_roots[59], hashes[59]),
+        );
+
+        let poll = ingestor.poll_once(None).unwrap();
+        assert_eq!(poll.reorged_blocks, 1, "must reorg off unfinalized orphan U1");
+        assert_eq!(poll.applied_blocks, 59, "must apply blocks 1..=59 and NEVER block 60 at target_slot");
+        assert_eq!(poll.tip_number, 59);
+        assert_eq!(poll.tip_hash, hashes[59]);
+        // Must NEVER finalize block 45 (at fin_slot) — finalized_number must be <= 44!
+        assert!(
+            poll.finalized_number <= 44 && poll.finalized_number >= 32,
+            "finalized_number {} must be <= 44 (block 45 at fin_slot is NOT finalized!)",
+            poll.finalized_number
+        );
+        // Flushing remaining pending finalized blocks must stop at EXACTLY block 44 (not 45)!
+        ingestor.flush_pending_epoch().unwrap();
+        assert_eq!(state.snapshot().finalized_number, 44);
+        assert_eq!(state.snapshot().finalized_hash, hashes[44]);
+        // Orphan Bob must be gone; canonical Alice must have block 59's balance!
+        assert!(verify_account_via_tiles(&state, roots[59], bob).is_none());
+        assert_eq!(
+            verify_account_via_tiles(&state, roots[59], alice).unwrap().balance,
+            U256::from(59 * 7)
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 13: P1 — Head files published only AFTER execution succeeds, and
+    //          byte-identical polls skip redundant BLS re-verification!
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn head_files_published_after_execution_and_identical_polls_skip_reverification() {
+        struct CountingHead {
+            inner: MockHeadTracker,
+            fin_calls: Arc<AtomicUsize>,
+            opt_calls: Arc<AtomicUsize>,
+        }
+        impl HeadTracker for CountingHead {
+            fn current_period(&self) -> u64 {
+                self.inner.current_period()
+            }
+            fn beacon_slot(&self) -> u64 {
+                self.inner.beacon_slot()
+            }
+            fn selected(&self) -> ExecutionRef {
+                self.inner.selected()
+            }
+            fn finalized(&self) -> ExecutionRef {
+                self.inner.finalized()
+            }
+            fn apply_period_updates_json(
+                &mut self,
+                u: &[u8],
+                t: u64,
+                n: Option<u64>,
+            ) -> Result<(), String> {
+                self.inner.apply_period_updates_json(u, t, n)
+            }
+            fn apply_finality_update(
+                &mut self,
+                f: &[u8],
+                n: Option<u64>,
+            ) -> Result<HeadFinalityAdvance, String> {
+                self.fin_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.apply_finality_update(f, n)
+            }
+            fn apply_optimistic_update(
+                &mut self,
+                o: &[u8],
+                n: Option<u64>,
+            ) -> Result<HeadOptimisticAdvance, String> {
+                self.opt_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.apply_optimistic_update(o, n)
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let cfg = test_config(4);
+        let mem = Arc::new(MemObjectStore::new());
+        let packs = Arc::new(PackStore::new_sparse(Arc::clone(&mem), cfg.clone()));
+        let nvme = Arc::new(
+            NvmeTier::open(dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap(),
+        );
+        let backend = Arc::new(TieredBackend::new(nvme, packs));
+
+        let genesis_hash = B256::repeat_byte(0x01);
+        let genesis_beacon = B256::repeat_byte(0x20);
+        let state = Arc::new(BalState::new(
+            Arc::clone(&backend),
+            cfg.clone(),
+            genesis_view(genesis_hash),
+        ));
+        let beacon = MockBeaconSource::default();
+        let fin_calls = Arc::new(AtomicUsize::new(0));
+        let opt_calls = Arc::new(AtomicUsize::new(0));
+        let head = CountingHead {
+            inner: MockHeadTracker::new(genesis_hash, 100, genesis_beacon),
+            fin_calls: Arc::clone(&fin_calls),
+            opt_calls: Arc::clone(&opt_calls),
+        };
+        let mut ingestor =
+            Ingestor::new(head, Arc::clone(&backend), Arc::clone(&state), beacon.clone(), cfg);
+
+        // 1. Point head to a block whose envelope is missing (transient Step 2 failure):
+        //    `/head/finality` and `/head/optimistic` must NOT be published yet!
+        let mut ref_state = RefState::new();
+        let bal1 = vec![AccountChanges {
+            address: Address::repeat_byte(0x11),
+            balance_changes: vec![BalanceChange::new(bai(1), U256::from(42))],
+            ..Default::default()
+        }];
+        let root1 = ref_state.apply(&bal1);
+        let b1 = B256::repeat_byte(0x21);
+        let (h1, j1, _) = build_gloas_envelope_json(
+            1,
+            genesis_hash,
+            root1,
+            101,
+            &encode_bal(&bal1),
+            b1,
+            genesis_beacon,
+        );
+        let fin_json = MockHeadTracker::encode_finality(100, genesis_beacon, genesis_hash, 102, b1, h1);
+        let opt_json = MockHeadTracker::encode_optimistic(102, b1, h1);
+        beacon.set_heads(fin_json.clone(), opt_json.clone());
+
+        assert!(ingestor.poll_once(None).is_err());
+        assert!(state.head_files.read().finality.is_none(), "must not publish finality before EL sync");
+        assert!(state.head_files.read().optimistic.is_none(), "must not publish optimistic before EL sync");
+        assert_eq!(fin_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(opt_calls.load(Ordering::Relaxed), 1);
+
+        // 2. Now make the envelope available and retry with byte-identical head JSON:
+        //    Must skip redundant BLS re-verification AND publish head files after EL sync succeeds!
+        beacon.insert_envelope(b1, genesis_beacon, j1);
+        let poll = ingestor.poll_once(None).unwrap();
+        assert_eq!(poll.tip_hash, h1);
+        assert_eq!(fin_calls.load(Ordering::Relaxed), 1, "identical finality must skip re-verification");
+        assert_eq!(opt_calls.load(Ordering::Relaxed), 1, "identical optimistic must skip re-verification");
+        assert_eq!(state.head_files.read().finality.as_ref(), Some(&fin_json));
+        assert_eq!(state.head_files.read().optimistic.as_ref(), Some(&opt_json));
     }
 }

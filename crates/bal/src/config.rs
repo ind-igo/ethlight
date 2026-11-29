@@ -50,6 +50,9 @@ impl OriginConfig {
         if self.nvme.pin_ewma_half_life_blocks == 0 {
             return Err("nvme.pin_ewma_half_life_blocks must be > 0".into());
         }
+        if !self.nvme.pin_promote_min_misses.is_finite() || self.nvme.pin_promote_min_misses < 0.0 {
+            return Err("nvme.pin_promote_min_misses must be finite and >= 0".into());
+        }
         if !self.nvme.pin_hysteresis.is_finite() || self.nvme.pin_hysteresis < 1.0 {
             return Err("nvme.pin_hysteresis must be finite and >= 1.0".into());
         }
@@ -61,6 +64,9 @@ impl OriginConfig {
         }
         if self.packs.checkpoint_every_epochs == 0 {
             return Err("packs.checkpoint_every_epochs must be > 0".into());
+        }
+        if !(-7..=22).contains(&self.packs.zstd_level) {
+            return Err("packs.zstd_level must be in -7..=22".into());
         }
         if !self.packs.gc_live_ratio.is_finite()
             || self.packs.gc_live_ratio <= 0.0
@@ -175,5 +181,52 @@ pub struct StateConfig {
 impl Default for StateConfig {
     fn default() -> Self {
         Self { retention_blocks: 256, max_unfinalized_blocks: 512 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_and_compact_configs_validate() {
+        OriginConfig::default().validate().unwrap();
+        OriginConfig::compact().validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_non_finite_or_negative_pin_promote_min_misses() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, -1.0] {
+            let mut cfg = OriginConfig::default();
+            cfg.nvme.pin_promote_min_misses = bad;
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.contains("pin_promote_min_misses"),
+                "expected pin_promote_min_misses error for {bad}, got: {err}"
+            );
+        }
+
+        let mut ok_zero = OriginConfig::default();
+        ok_zero.nvme.pin_promote_min_misses = 0.0;
+        ok_zero.validate().unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_zstd_level() {
+        for bad in [i32::MIN, -100, -8, 23, 100, i32::MAX] {
+            let mut cfg = OriginConfig::default();
+            cfg.packs.zstd_level = bad;
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.contains("zstd_level"),
+                "expected zstd_level error for {bad}, got: {err}"
+            );
+        }
+
+        for good in [-7, -1, 0, 1, 3, 19, 22] {
+            let mut cfg = OriginConfig::default();
+            cfg.packs.zstd_level = good;
+            cfg.validate().unwrap();
+        }
     }
 }

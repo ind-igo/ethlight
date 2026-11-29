@@ -117,7 +117,7 @@ enum Command {
         /// Beacon slot carrying the anchor block's Gloas execution payload envelope (used with `--beacon`).
         #[arg(long)]
         beacon_slot: Option<u64>,
-        /// Expected anchor execution block hash (required when fetching the header via `--beacon`).
+        /// Expected anchor execution block hash (required when using `--header-rlp` or `--beacon`).
         #[arg(long)]
         expect_block_hash: Option<String>,
         /// Use sparse account pointer table during export.
@@ -197,6 +197,44 @@ fn parse_b256_hex(s: &str) -> Result<B256, String> {
         .or_else(|| trimmed.strip_prefix("0X"))
         .unwrap_or(trimmed);
     stripped.parse::<B256>().map_err(|e| format!("invalid B256 hex '{trimmed}': {e}"))
+}
+
+fn resolve_origin_secret(cli: Option<String>, env: Option<String>) -> Option<String> {
+    let cli_non_empty = match cli {
+        Some(s) if s.is_empty() => {
+            tracing::warn!("ignoring empty --origin-secret");
+            None
+        }
+        other => other,
+    };
+    let env_non_empty = match env {
+        Some(s) if s.is_empty() => {
+            tracing::warn!("ignoring empty ETHLIGHT_ORIGIN_SECRET env var");
+            None
+        }
+        other => other,
+    };
+    cli_non_empty.or(env_non_empty)
+}
+
+#[cfg_attr(not(feature = "reth-export"), allow(dead_code))]
+fn load_verified_header_rlp(
+    path: &Path,
+    expect_block_hash: Option<&str>,
+) -> Result<alloy_primitives::Bytes, String> {
+    let expected_hash = parse_b256_hex(expect_block_hash.ok_or_else(|| {
+        "--expect-block-hash is required when using --header-rlp with export".to_owned()
+    })?)?;
+    let raw = fs::read(path)
+        .map_err(|e| format!("read --header-rlp {}: {e}", path.display()))?;
+    let actual_hash = alloy_primitives::keccak256(&raw);
+    if actual_hash != expected_hash {
+        return Err(format!(
+            "--header-rlp {} hash mismatch: expected {expected_hash:#x}, got {actual_hash:#x}",
+            path.display()
+        ));
+    }
+    Ok(alloy_primitives::Bytes::from(raw))
 }
 
 fn now_unix_secs() -> u64 {
@@ -418,9 +456,7 @@ fn run() -> Result<(), String> {
                     })?;
                 }
                 let supplied_header_rlp: Option<Bytes> = if let Some(ref path) = header_rlp {
-                    let raw = fs::read(path)
-                        .map_err(|e| format!("read --header-rlp {}: {e}", path.display()))?;
-                    Some(Bytes::from(raw))
+                    Some(load_verified_header_rlp(path, expect_block_hash.as_deref())?)
                 } else if let Some(ref beacon_url) = beacon {
                     let slot = beacon_slot.ok_or_else(|| {
                         "--beacon-slot is required when using --beacon with export".to_owned()
@@ -460,6 +496,15 @@ fn run() -> Result<(), String> {
                     supplied_header_rlp,
                 )
                 .map_err(|e| format!("open reth datadir: {e}"))?;
+                if let Some(ref exp_str) = expect_block_hash {
+                    let expected_hash = parse_b256_hex(exp_str)?;
+                    if src.block_hash() != expected_hash {
+                        return Err(format!(
+                            "reth anchor header hash mismatch: expected {expected_hash:#x}, got {:#x}",
+                            src.block_hash()
+                        ));
+                    }
+                }
                 tracing::info!(
                     datadir = %reth_datadir.display(),
                     block = src.block_number(),
@@ -536,18 +581,17 @@ fn run() -> Result<(), String> {
                 })?;
             }
 
-            tracing::info!("recovering finalized PackStore from S3...");
-            let packs = if sparse_accounts {
-                Arc::new(
-                    PackStore::recover_sparse(store, origin_cfg.clone())
-                        .map_err(|e| format!("recover PackStore: {e}"))?,
+            let idx_dir = nvme_dir.join("idx");
+            tracing::info!(idx_dir = %idx_dir.display(), "recovering finalized PackStore from S3...");
+            let packs = Arc::new(
+                PackStore::recover_with_index_dir(
+                    store,
+                    origin_cfg.clone(),
+                    !sparse_accounts,
+                    Some(&idx_dir),
                 )
-            } else {
-                Arc::new(
-                    PackStore::recover(store, origin_cfg.clone())
-                        .map_err(|e| format!("recover PackStore: {e}"))?,
-                )
-            };
+                .map_err(|e| format!("recover PackStore: {e}"))?,
+            );
 
             let manifest = packs.manifest();
             let deployment_id = packs.deployment_id();
@@ -632,12 +676,15 @@ fn run() -> Result<(), String> {
             }
             state.set_bootstrap(active_cp, bootstrap_json);
 
-            if origin_secret.is_some() {
+            if origin_secret.as_deref().is_some_and(|s| !s.is_empty()) {
                 tracing::warn!(
                     "--origin-secret was passed via CLI argument (visible in process listings); prefer ETHLIGHT_ORIGIN_SECRET env var"
                 );
             }
-            let secret = origin_secret.or_else(|| std::env::var("ETHLIGHT_ORIGIN_SECRET").ok());
+            let secret = resolve_origin_secret(
+                origin_secret,
+                std::env::var("ETHLIGHT_ORIGIN_SECRET").ok(),
+            );
             let http_handle = spawn_http_with_config(
                 listen,
                 http_threads,
@@ -792,5 +839,48 @@ mod tests {
             beacon_block_header_ssz_root(123_456, 42, parent, state, body)
         );
         assert!(!root.is_zero());
+    }
+
+    #[test]
+    fn resolve_origin_secret_filters_empty_values() {
+        assert_eq!(resolve_origin_secret(None, None), None);
+        assert_eq!(resolve_origin_secret(None, Some(String::new())), None);
+        assert_eq!(resolve_origin_secret(Some(String::new()), None), None);
+        assert_eq!(
+            resolve_origin_secret(Some(String::new()), Some("env-secret".into())),
+            Some("env-secret".into())
+        );
+        assert_eq!(
+            resolve_origin_secret(Some("cli-secret".into()), Some("env-secret".into())),
+            Some("cli-secret".into())
+        );
+        assert_eq!(
+            resolve_origin_secret(None, Some("env-secret".into())),
+            Some("env-secret".into())
+        );
+    }
+
+    #[test]
+    fn load_verified_header_rlp_requires_and_verifies_expected_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("header.rlp");
+        let raw = b"sample-header-rlp-bytes".to_vec();
+        fs::write(&path, &raw).unwrap();
+        let good_hash = alloy_primitives::keccak256(&raw);
+        let bad_hash = B256::repeat_byte(0x42);
+
+        // Missing --expect-block-hash must fail.
+        let err_missing = load_verified_header_rlp(&path, None).unwrap_err();
+        assert!(err_missing.contains("--expect-block-hash"));
+
+        // Wrong hash must fail.
+        let err_mismatch =
+            load_verified_header_rlp(&path, Some(&format!("{bad_hash:#x}"))).unwrap_err();
+        assert!(err_mismatch.contains("hash mismatch"));
+
+        // Matching hash succeeds and returns exact raw bytes.
+        let loaded =
+            load_verified_header_rlp(&path, Some(&format!("{good_hash:#x}"))).unwrap();
+        assert_eq!(loaded.as_ref(), raw.as_slice());
     }
 }

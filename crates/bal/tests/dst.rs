@@ -1813,12 +1813,13 @@ fn pinned_view_has_deleted_pack(view: &ReadView, deleted_packs: &HashSet<u32>) -
     if hit {
         return true;
     }
-    for ptr in view.finalized.storage.values() {
+    let _ = view.finalized.for_each_storage_ptr(|_, ptr| {
         if !ptr.is_empty() && deleted_packs.contains(&ptr.pack_id) {
-            return true;
+            hit = true;
         }
-    }
-    false
+        Ok(())
+    });
+    hit
 }
 
 /// Verify a pinned historical `Arc<ReadView>` across subsequent epoch flushes, contract
