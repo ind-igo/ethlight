@@ -1880,11 +1880,20 @@ mod reth_adapter {
             datadir: impl AsRef<Path>,
             expected_block: Option<u64>,
         ) -> Result<Self, BootstrapError> {
+            Self::open_with_header_rlp(datadir, expected_block, None)
+        }
+
+        /// Open a frozen `reth` datadir read-only, optionally supplying the verified
+        /// canonical RLP execution header directly (allows exporting from `db/mdbx.dat`
+        /// alone without extracting `static_files/`).
+        pub fn open_with_header_rlp(
+            datadir: impl AsRef<Path>,
+            expected_block: Option<u64>,
+            header_rlp: Option<Bytes>,
+        ) -> Result<Self, BootstrapError> {
             let datadir = datadir.as_ref();
             let db = open_db_read_only(datadir.join("db"), DatabaseArguments::default())
                 .map_err(|e| BootstrapError::Source(format!("open reth db: {e}")))?;
-            let sf = StaticFileProvider::<EthPrimitives>::read_only(datadir.join("static_files"))
-                .map_err(|e| BootstrapError::Source(format!("open reth static_files: {e}")))?;
 
             let tx = db
                 .tx()
@@ -1910,17 +1919,41 @@ mod reth_adapter {
                 }
             };
 
-            let header = sf
-                .header_by_number(block_number)
-                .map_err(|e| BootstrapError::Source(format!("read header {block_number}: {e}")))?
-                .or_else(|| tx.get::<tables::Headers>(block_number).ok().flatten())
-                .ok_or_else(|| {
-                    BootstrapError::Source(format!("header {block_number} not found in reth"))
+            let (raw_header, block_hash, state_root) = if let Some(raw) = header_rlp {
+                let hash = keccak256(&raw);
+                let verified = ethlight_head::verify_rlp_header(&raw, hash).map_err(|e| {
+                    BootstrapError::InvalidSnapshot(format!("invalid supplied header RLP: {e}"))
                 })?;
-
-            let raw_header = Bytes::from(alloy_rlp::encode(&header));
-            let block_hash = keccak256(&raw_header);
-            let state_root = header.state_root;
+                if verified.number != block_number {
+                    return Err(BootstrapError::InvalidSnapshot(format!(
+                        "supplied header block {} does not match frozen reth tip {block_number}",
+                        verified.number
+                    )));
+                }
+                (raw, hash, verified.state_root)
+            } else {
+                let sf_dir = datadir.join("static_files");
+                let sf_header = if sf_dir.exists() {
+                    let sf = StaticFileProvider::<EthPrimitives>::read_only(sf_dir)
+                        .map_err(|e| BootstrapError::Source(format!("open reth static_files: {e}")))?;
+                    sf.header_by_number(block_number).map_err(|e| {
+                        BootstrapError::Source(format!("read header {block_number}: {e}"))
+                    })?
+                } else {
+                    None
+                };
+                let header = sf_header
+                    .or_else(|| tx.get::<tables::Headers>(block_number).ok().flatten())
+                    .ok_or_else(|| {
+                        BootstrapError::Source(format!(
+                            "header {block_number} not found in reth (pass --header-rlp or --beacon/--beacon-slot/--expect-block-hash when exporting from db/mdbx.dat alone)"
+                        ))
+                    })?;
+                let raw = Bytes::from(alloy_rlp::encode(&header));
+                let hash = keccak256(&raw);
+                let root = header.state_root;
+                (raw, hash, root)
+            };
             drop(tx);
 
             Ok(Self { db: Arc::new(db), block_number, block_hash, state_root, raw_header })

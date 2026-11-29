@@ -102,12 +102,24 @@ enum Command {
         /// Optional path to an OriginConfig TOML file.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Path to the frozen `reth` datadir (`db/` + `static_files/`).
+        /// Path to the frozen `reth` datadir (`db/` + optional `static_files/`).
         #[arg(long)]
         reth_datadir: PathBuf,
         /// Optional explicit finalized block number (asserted against reth's `Finish` checkpoint).
         #[arg(long)]
         block: Option<u64>,
+        /// Optional raw RLP execution header file (allows exporting from `db/mdbx.dat` without `static_files/`).
+        #[arg(long)]
+        header_rlp: Option<PathBuf>,
+        /// Optional Gloas beacon REST API URL to fetch & verify the anchor execution header at `--beacon-slot`.
+        #[arg(long)]
+        beacon: Option<String>,
+        /// Beacon slot carrying the anchor block's Gloas execution payload envelope (used with `--beacon`).
+        #[arg(long)]
+        beacon_slot: Option<u64>,
+        /// Expected anchor execution block hash (required when fetching the header via `--beacon`).
+        #[arg(long)]
+        expect_block_hash: Option<String>,
         /// Use sparse account pointer table during export.
         #[arg(long)]
         sparse_accounts: bool,
@@ -378,9 +390,21 @@ fn run() -> Result<(), String> {
             Ok(())
         }
 
-        Command::Export { config, reth_datadir, block, sparse_accounts, skip_cas_probe, s3 } => {
+        Command::Export {
+            config,
+            reth_datadir,
+            block,
+            header_rlp,
+            beacon,
+            beacon_slot,
+            expect_block_hash,
+            sparse_accounts,
+            skip_cas_probe,
+            s3,
+        } => {
             #[cfg(feature = "reth-export")]
             {
+                use alloy_primitives::Bytes;
                 use ethlight_bal::bootstrap::StateSnapshotSource;
                 let origin_cfg = load_origin_config(config.as_ref(), false)?;
                 let s3_cfg = s3.build_client_config()?;
@@ -393,8 +417,49 @@ fn run() -> Result<(), String> {
                         )
                     })?;
                 }
-                let src = ethlight_bal::bootstrap::RethSnapshotSource::open(&reth_datadir, block)
-                    .map_err(|e| format!("open reth datadir: {e}"))?;
+                let supplied_header_rlp: Option<Bytes> = if let Some(ref path) = header_rlp {
+                    let raw = fs::read(path)
+                        .map_err(|e| format!("read --header-rlp {}: {e}", path.display()))?;
+                    Some(Bytes::from(raw))
+                } else if let Some(ref beacon_url) = beacon {
+                    let slot = beacon_slot.ok_or_else(|| {
+                        "--beacon-slot is required when using --beacon with export".to_owned()
+                    })?;
+                    let expected_hash = parse_b256_hex(expect_block_hash.as_deref().ok_or_else(
+                        || {
+                            "--expect-block-hash is required when using --beacon with export"
+                                .to_owned()
+                        },
+                    )?)?;
+                    let beacon_client =
+                        HttpBeaconSource::new(beacon_url.clone(), Duration::from_secs(30));
+                    let block_root = beacon_client
+                        .fetch_beacon_root_at_slot(slot)
+                        .map_err(|e| format!("fetch beacon root at slot {slot}: {e}"))?
+                        .ok_or_else(|| format!("no beacon block at slot {slot}"))?;
+                    let env_json = beacon_client
+                        .fetch_gloas_envelope(block_root)
+                        .map_err(|e| format!("fetch envelope for {block_root}: {e}"))?
+                        .ok_or_else(|| format!("no execution payload envelope at slot {slot}"))?;
+                    let verified = ethlight_head::verify_gloas_envelope(&env_json, expected_hash)
+                        .map_err(|e| format!("verify Gloas envelope at slot {slot}: {e}"))?;
+                    tracing::info!(
+                        slot,
+                        block = verified.header.number,
+                        hash = %verified.header.hash,
+                        state_root = %verified.header.state_root,
+                        "verified anchor execution header from Gloas beacon envelope"
+                    );
+                    Some(Bytes::from(verified.header.rlp))
+                } else {
+                    None
+                };
+                let src = ethlight_bal::bootstrap::RethSnapshotSource::open_with_header_rlp(
+                    &reth_datadir,
+                    block,
+                    supplied_header_rlp,
+                )
+                .map_err(|e| format!("open reth datadir: {e}"))?;
                 tracing::info!(
                     datadir = %reth_datadir.display(),
                     block = src.block_number(),
@@ -422,7 +487,18 @@ fn run() -> Result<(), String> {
             }
             #[cfg(not(feature = "reth-export"))]
             {
-                let _ = (config, reth_datadir, block, sparse_accounts, skip_cas_probe, s3);
+                let _ = (
+                    config,
+                    reth_datadir,
+                    block,
+                    header_rlp,
+                    beacon,
+                    beacon_slot,
+                    expect_block_hash,
+                    sparse_accounts,
+                    skip_cas_probe,
+                    s3,
+                );
                 Err(
                     "reth export requires building with `--features reth-export` (keeps production serve binary execution-free)"
                         .into(),
