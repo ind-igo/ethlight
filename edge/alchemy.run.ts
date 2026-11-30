@@ -19,7 +19,7 @@ export default Alchemy.Stack(
 
     const tiles = yield* Cloudflare.Worker("Tiles", {
       main: "./src/tiles.ts",
-      domain: `ethlight.${ZONE}`,
+      domain: `merkletile.${ZONE}`,
       assets: "./public",
       env: { ORIGIN: `https://${ORIGIN}` },
     });

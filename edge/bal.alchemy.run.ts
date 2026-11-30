@@ -1,9 +1,9 @@
-// Infrastructure for the live `ethlight-bal` Sepolia origin:
+// Infrastructure for the live `ethlight` Sepolia origin:
 //   Cloudflare:
 //     - Private R2 bucket (`ethlight-bal-sepolia`) for finalized pack files & checkpoints
-//     - Cloudflare Tunnel (`ethlight-bal-sepolia`) forwarding `bal-sepolia.indigo.foo` -> `http://127.0.0.1:8546`
+//     - Cloudflare Tunnel forwarding `ethlight-sepolia.indigo.foo` -> `http://127.0.0.1:8546`
 //       (keeps `fafo-0` UFW 100% closed / Tailscale-only, zero public ports exposed)
-//     - Proxied CNAME record (`bal-sepolia.indigo.foo` -> `<tunnelId>.cfargotunnel.com`)
+//     - Proxied CNAME record (`ethlight-sepolia.indigo.foo` -> `<tunnelId>.cfargotunnel.com`)
 //     - Cache Rules caching `/v1/*` and `/head/*` respecting origin `Cache-Control` ($0/req CDN)
 //   Kubernetes (fafo-0 k3s via $KUBECONFIG / ~/.kube/config):
 //     - Namespace `ethlight-bal`
@@ -23,7 +23,7 @@ import * as Layer from "effect/Layer";
 
 const ZONE = "indigo.foo";
 const ZONE_ID = "1e180675d82830609be196cf4504da2b";
-const BAL_HOST = `bal-sepolia.${ZONE}`;
+const ETHLIGHT_HOST = `ethlight-sepolia.${ZONE}`;
 
 const K8S_NAMESPACE = "ethlight-bal";
 const BAL_APP = "ethlight-bal-sepolia";
@@ -48,31 +48,31 @@ export default Alchemy.Stack(
     const tunnel = yield* Cloudflare.Tunnel.Tunnel("BalSepoliaTunnel", {
       name: "ethlight-bal-sepolia",
       ingress: [
-        { hostname: BAL_HOST, service: "http://127.0.0.1:8546" },
+        { hostname: ETHLIGHT_HOST, service: "http://127.0.0.1:8546" },
         { service: "http_status:404" },
       ],
     });
 
-    // Proxied CNAME routing `bal-sepolia.indigo.foo` through the tunnel.
+    // Proxied CNAME routing `ethlight-sepolia.indigo.foo` through the tunnel.
     yield* Cloudflare.DNS.Record("BalSepoliaCname", {
       zoneId: ZONE_ID,
-      name: BAL_HOST,
+      name: ETHLIGHT_HOST,
       type: "CNAME",
       content: Output.map(tunnel.tunnelId, (id) => `${id}.cfargotunnel.com`),
       proxied: true,
     });
 
-    // Cloudflare Cache Rules: cache extensionless `/v1/*` immutable tiles/headers/code/BALs
+    // Cloudflare Cache Rules: cache extensionless `/v1/*` immutable tiles/headers/code
     // and `/head/*` light-client responses respecting origin `Cache-Control` ($0/req plain CDN).
     const zone = Cloudflare.Zone.Zone.lookup({ zoneId: ZONE_ID });
     yield* Cloudflare.Ruleset.Ruleset("BalSepoliaCacheRules", {
       zone,
       phase: "http_request_cache_settings",
-      description: "Cache immutable ethlight-bal /v1/* tiles and /head/* responses",
+      description: "Cache immutable ethlight /v1/* tiles and /head/* responses",
       rules: [
         {
-          description: "Cache immutable /v1/* tiles, headers, bytecodes, and BALs",
-          expression: `(http.host eq "${BAL_HOST}" and starts_with(http.request.uri.path, "/v1/"))`,
+          description: "Cache immutable /v1/* tiles, headers, and bytecodes",
+          expression: `(http.host eq "${ETHLIGHT_HOST}" and starts_with(http.request.uri.path, "/v1/"))`,
           action: "set_cache_settings",
           actionParameters: {
             cache: true,
@@ -82,7 +82,7 @@ export default Alchemy.Stack(
         },
         {
           description: "Cache /head/* light-client responses respecting origin Cache-Control",
-          expression: `(http.host eq "${BAL_HOST}" and starts_with(http.request.uri.path, "/head/"))`,
+          expression: `(http.host eq "${ETHLIGHT_HOST}" and starts_with(http.request.uri.path, "/head/"))`,
           action: "set_cache_settings",
           actionParameters: {
             cache: true,
@@ -249,7 +249,7 @@ export default Alchemy.Stack(
     );
 
     return {
-      host: `https://${BAL_HOST}`,
+      host: `https://${ETHLIGHT_HOST}`,
       bucketName: bucket.bucketName,
       endpoint,
       region: "auto",

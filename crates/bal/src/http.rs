@@ -292,7 +292,7 @@ fn handle_index<B: FinalizedBackend>(state: &BalState<B>) -> Response {
 <head>\n\
 <meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
-<title>ethlight-bal — Live BAL State Origin</title>\n\
+<title>ethlight — Sepolia Node</title>\n\
 <style>\n\
 :root{{color-scheme:light dark;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}\n\
 body{{max-width:780px;margin:2rem auto;padding:0 1rem;line-height:1.5}}\n\
@@ -307,8 +307,8 @@ a{{color:#2563eb;text-decoration:none}}a:hover{{text-decoration:underline}}\n\
 </style>\n\
 </head>\n\
 <body>\n\
-<h1>ethlight-bal <span class=\"badge\">{st}</span></h1>\n\
-<p class=\"sub\">Execution-free EIP-7928 Block-Level Access List (BAL) Merkle tile origin</p>\n\
+<h1>ethlight <span class=\"badge\">{st}</span></h1>\n\
+<p class=\"sub\">Stripped-down Ethereum RPC &amp; verifiable state origin</p>\n\
 <table>\n\
 <tr><th>Tip Block</th><td>#{tip_block} (slot {tip_slot}, lag {lag_blocks})</td></tr>\n\
 <tr><th>Tip Hash</th><td>0x{tip_hash_hex}</td></tr>\n\
@@ -1111,7 +1111,8 @@ mod tests {
         assert_eq!(root.header("Cache-Control"), Some(CACHE_NO_STORE));
         assert_eq!(root.header("Access-Control-Allow-Origin"), Some("*"));
         let html = String::from_utf8(root.body).unwrap();
-        assert!(html.contains("ethlight-bal"));
+        assert!(html.contains("<h1>ethlight "));
+        assert!(!html.contains("ethlight-bal"));
         assert!(html.contains("/healthz"));
         assert!(html.contains(&format!("/v1/a/-/{}", hex(acct_root))));
 
