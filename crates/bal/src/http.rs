@@ -23,6 +23,7 @@ pub const CACHE_NO_STORE: &str = "no-store";
 
 pub const CONTENT_TYPE_OCTET_STREAM: &str = "application/octet-stream";
 pub const CONTENT_TYPE_JSON: &str = "application/json";
+pub const CONTENT_TYPE_HTML: &str = "text/html; charset=utf-8";
 
 pub const CORS_ALLOW_ORIGIN: &str = "*";
 pub const CORS_EXPOSE_HEADERS: &str = "Cache-Control";
@@ -57,6 +58,20 @@ impl Response {
             headers: vec![
                 ("Cache-Control", cache_control),
                 ("Content-Type", CONTENT_TYPE_JSON),
+                ("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN),
+                ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
+            ],
+            body,
+        }
+    }
+
+    /// HTML response (`200`) with explicit `Cache-Control`.
+    pub fn ok_html(body: Vec<u8>, cache_control: &'static str) -> Self {
+        Self {
+            status: 200,
+            headers: vec![
+                ("Cache-Control", cache_control),
+                ("Content-Type", CONTENT_TYPE_HTML),
                 ("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN),
                 ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
             ],
@@ -102,6 +117,9 @@ pub fn handle_request<B: FinalizedBackend>(
     path: &str,
     query: &str,
 ) -> Response {
+    if path == "/" {
+        return handle_index(state);
+    }
     if let Some(rest) = path.strip_prefix("/v1/") {
         return handle_v1(state, rest);
     }
@@ -200,7 +218,7 @@ fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str, query: &str
                 None => Response::error(404),
             }
         }
-        ["updates"] => match state.head_files.read().updates.clone() {
+        ["updates"] | ["updates.json"] => match state.head_files.read().updates.clone() {
             Some(b) => Response::ok_json(b.to_vec(), CACHE_UPDATES_HEAD),
             None => Response::error(404),
         },
@@ -211,11 +229,11 @@ fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str, query: &str
             },
             Err(_) => Response::error(400),
         },
-        ["finality"] => match state.head_files.read().finality.clone() {
+        ["finality"] | ["finality.json"] => match state.head_files.read().finality.clone() {
             Some(b) => Response::ok_json(b.to_vec(), CACHE_FINALITY),
             None => Response::error(404),
         },
-        ["optimistic"] => match state.head_files.read().optimistic.clone() {
+        ["optimistic"] | ["optimistic.json"] => match state.head_files.read().optimistic.clone() {
             Some(b) => Response::ok_json(b.to_vec(), CACHE_OPTIMISTIC),
             None => Response::error(404),
         },
@@ -255,6 +273,77 @@ fn handle_healthz<B: FinalizedBackend>(state: &BalState<B>) -> Response {
         Ok(body) => Response::ok_json(body, CACHE_NO_STORE),
         Err(_) => Response::error(500),
     }
+}
+
+fn handle_index<B: FinalizedBackend>(state: &BalState<B>) -> Response {
+    let status = state.health_status();
+    let view = state.snapshot();
+    let tip_hash_hex = format!("{:x}", status.tip_hash);
+    let fin_hash_hex = format!("{:x}", status.finalized_hash);
+    let fin_root_hex = format!("{:x}", view.finalized.finalized_state_root);
+    let badge_color = match status.status.as_str() {
+        "ok" => "#16a34a",
+        "degraded" => "#d97706",
+        _ => "#dc2626",
+    };
+    let html = format!(
+        "<!doctype html>\n\
+<html lang=\"en\">\n\
+<head>\n\
+<meta charset=\"utf-8\">\n\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
+<title>ethlight-bal — Live BAL State Origin</title>\n\
+<style>\n\
+:root{{color-scheme:light dark;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}\n\
+body{{max-width:780px;margin:2rem auto;padding:0 1rem;line-height:1.5}}\n\
+h1{{margin:0 0 .25rem;font-size:1.35rem}}\n\
+.badge{{display:inline-block;padding:.1rem .55rem;border-radius:999px;color:#fff;font-weight:700;font-size:.8rem;background:{badge_color};vertical-align:middle;margin-left:.5rem}}\n\
+.sub{{opacity:.7;margin:0 0 1.25rem;font-size:.9rem}}\n\
+table{{width:100%;border-collapse:collapse;margin:1rem 0 1.5rem}}\n\
+th,td{{text-align:left;padding:.4rem .6rem;border-bottom:1px solid rgba(128,128,128,.25);font-size:.88rem;word-break:break-all}}\n\
+th{{width:180px;opacity:.75;font-weight:600}}\n\
+ul{{padding-left:1.2rem}}li{{margin:.3rem 0}}\n\
+a{{color:#2563eb;text-decoration:none}}a:hover{{text-decoration:underline}}\n\
+</style>\n\
+</head>\n\
+<body>\n\
+<h1>ethlight-bal <span class=\"badge\">{st}</span></h1>\n\
+<p class=\"sub\">Execution-free EIP-7928 Block-Level Access List (BAL) Merkle tile origin</p>\n\
+<table>\n\
+<tr><th>Tip Block</th><td>#{tip_block} (slot {tip_slot}, lag {lag_blocks})</td></tr>\n\
+<tr><th>Tip Hash</th><td>0x{tip_hash_hex}</td></tr>\n\
+<tr><th>Finalized Block</th><td>#{fin_block} (slot {fin_slot}, unfinalized depth {unfin})</td></tr>\n\
+<tr><th>Finalized Hash</th><td>0x{fin_hash_hex}</td></tr>\n\
+<tr><th>Finalized State Root</th><td>0x{fin_root_hex}</td></tr>\n\
+<tr><th>Cache / Storage</th><td>pinned contracts: {pinned} &middot; retention nodes: {ret} &middot; S3 GETs: {gets} &middot; PUTs: {puts} &middot; errors: {errs}</td></tr>\n\
+</table>\n\
+<h2>Endpoints</h2>\n\
+<ul>\n\
+<li><a href=\"/healthz\">GET /healthz</a> — live health &amp; metrics JSON</li>\n\
+<li><a href=\"/head/bootstrap.json\">GET /head/bootstrap.json</a> — active verified beacon light-client bootstrap</li>\n\
+<li><a href=\"/head/finality.json\">GET /head/finality.json</a> — latest verified finality update</li>\n\
+<li><a href=\"/head/optimistic.json\">GET /head/optimistic.json</a> — latest verified optimistic update</li>\n\
+<li><a href=\"/v1/h/{tip_hash_hex}\">GET /v1/h/0x{tip_hash_short}...</a> — live tip execution header (RLP, immutable)</li>\n\
+<li><a href=\"/v1/a/-/{fin_root_hex}\">GET /v1/a/-/0x{fin_root_short}...</a> — finalized root account Merkle tile (RLP, immutable)</li>\n\
+</ul>\n\
+</body>\n\
+</html>\n",
+        st = status.status,
+        tip_block = status.tip_block,
+        tip_slot = status.tip_slot,
+        lag_blocks = status.lag_blocks,
+        fin_block = status.finalized_block,
+        fin_slot = status.finalized_slot,
+        unfin = status.unfinalized_depth,
+        pinned = status.pinned_contracts,
+        ret = status.retention_nodes,
+        gets = status.s3_gets,
+        puts = status.s3_puts,
+        errs = status.s3_errors,
+        tip_hash_short = &tip_hash_hex[..12],
+        fin_root_short = &fin_root_hex[..12],
+    );
+    Response::ok_html(html.into_bytes(), CACHE_NO_STORE)
 }
 
 /// 64 lowercase hex characters, no `0x` prefix.
@@ -1007,6 +1096,37 @@ mod tests {
         assert_eq!(r503.status, 503);
         assert_eq!(r503.header("Access-Control-Allow-Origin"), Some("*"));
         assert_eq!(r503.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+    }
+
+    #[test]
+    fn root_status_page_and_head_json_aliases_work() {
+        let (state, acct_root, _, _, _, _, _) = make_fixture();
+        state.set_finality_update(Bytes::from_static(br#"{"finalized":1}"#));
+        state.set_optimistic_update(Bytes::from_static(br#"{"optimistic":1}"#));
+        state.set_updates(Bytes::from_static(br#"{"update":1}"#));
+
+        let root = handle_request(&state, "/", "");
+        assert_eq!(root.status, 200);
+        assert_eq!(root.header("Content-Type"), Some(CONTENT_TYPE_HTML));
+        assert_eq!(root.header("Cache-Control"), Some(CACHE_NO_STORE));
+        assert_eq!(root.header("Access-Control-Allow-Origin"), Some("*"));
+        let html = String::from_utf8(root.body).unwrap();
+        assert!(html.contains("ethlight-bal"));
+        assert!(html.contains("/healthz"));
+        assert!(html.contains(&format!("/v1/a/-/{}", hex(acct_root))));
+
+        let fin = handle_request(&state, "/head/finality.json", "");
+        assert_eq!(fin.status, 200);
+        assert_eq!(fin.header("Content-Type"), Some(CONTENT_TYPE_JSON));
+        assert_eq!(fin.body, br#"{"finalized":1}"#);
+
+        let opt = handle_request(&state, "/head/optimistic.json", "");
+        assert_eq!(opt.status, 200);
+        assert_eq!(opt.body, br#"{"optimistic":1}"#);
+
+        let upd = handle_request(&state, "/head/updates.json", "period=1&count=1");
+        assert_eq!(upd.status, 200);
+        assert_eq!(upd.body, br#"{"update":1}"#);
     }
 
     #[test]
