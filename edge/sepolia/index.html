@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ethlight</title>
+<meta name="description" content="A live Ethereum node for Sepolia that you don't have to trust: it answers through a CDN, and your browser checks every byte.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fragment+Mono&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&display=swap" rel="stylesheet">
+<style>
+  /* Tokens shared with merkletile (edge/public/index.html); --alarm is ours. */
+  :root {
+    --ground: #eef0ea;
+    --surface: #e5e8e0;
+    --ink: #14305c;
+    --muted: #4c6186;
+    --rule: rgba(20, 48, 92, 0.16);
+    --edge: #2c67ad;
+    --origin: #b06a12;
+    --local: #227a5e;
+    --alarm: #a3312a;
+    --serif: "Newsreader", Georgia, serif;
+    --mono: "Fragment Mono", ui-monospace, monospace;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ground: #122c55;
+      --surface: #0e2447;
+      --ink: #eaf0f6;
+      --muted: #a3b6d0;
+      --rule: rgba(234, 240, 246, 0.14);
+      --edge: #4aa3ee;
+      --origin: #db9327;
+      --local: #47c49a;
+      --alarm: #f39a8c;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--ground); }
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--ink);
+    font: 400 1.125rem/1.55 var(--serif);
+    font-optical-sizing: auto;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: inherit; text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
+  code { font-family: var(--mono); font-size: 0.82em; }
+  :focus-visible { outline: 2px solid var(--edge); outline-offset: 3px; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 0 20px; }
+
+  header.top { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 28px 0 0; }
+  .mark { font-size: 2.6rem; font-style: italic; letter-spacing: -0.02em; line-height: 1; margin: 0; font-weight: 400; }
+  header.top nav { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 20px; }
+  header.top a { color: var(--muted); font-size: 1rem; }
+  .lede { font-size: 1.42rem; line-height: 1.35; max-width: 44ch; margin: 16px 0 44px; }
+
+  /* The live head: the number starts a sentence; the checks sit beside it. */
+  .live { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 48px; align-items: end; }
+  #number {
+    font-size: clamp(3.4rem, 9vw, 6.4rem); line-height: 0.92; letter-spacing: -0.035em;
+    font-variant-numeric: tabular-nums; margin: 0 0 12px;
+  }
+  #number.flash { animation: flash 900ms ease-out; }
+  @keyframes flash { 0% { color: var(--edge); } 100% { color: var(--ink); } }
+  .said { margin: 0; max-width: 40ch; font-size: 1.22rem; line-height: 1.4; }
+  .said + .said { color: var(--muted); font-size: 1.05rem; margin-top: 6px; }
+  .said code { color: var(--muted); }
+
+  .checks { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--rule); }
+  .checks li {
+    display: grid; grid-template-columns: 1.3em 1fr; gap: 8px; align-items: baseline;
+    padding: 9px 0; border-bottom: 1px solid var(--rule); font-size: 1.02rem; line-height: 1.4;
+  }
+  .checks li::before { content: "·"; font-family: var(--mono); color: var(--muted); text-align: center; }
+  .checks li.ok::before { content: "✓"; color: var(--ink); }
+  .checks li.fail::before { content: "✕"; color: var(--alarm); }
+  .checks li.fail { color: var(--alarm); }
+  .checks li.wait, .checks li.off { color: var(--muted); }
+  .checked h2 { font-size: 1.02rem; font-weight: 500; margin: 0 0 9px; }
+
+  /* The strip: one mark per 12-second slot, newest at the right. */
+  .exposure { margin: 34px 0 0; }
+  #strip {
+    display: flex; justify-content: flex-end; align-items: flex-end; gap: 2px;
+    height: 104px; padding-bottom: 24px; overflow: hidden; cursor: crosshair;
+  }
+  .m { flex: 1 0 5px; height: 80px; position: relative; border-radius: 1.5px; }
+  .m.fin { background: var(--ink); }
+  .m.new { border: 1.5px solid var(--ink); background: color-mix(in srgb, var(--ink) 16%, transparent); }
+  .m.head { border: 1.5px solid var(--edge); background: color-mix(in srgb, var(--edge) 24%, transparent); }
+  .m.empty { height: 3px; background: var(--muted); opacity: 0.55; }
+  .m.wait, .m.due { background: color-mix(in srgb, var(--ink) 7%, transparent); }
+  .m.due { height: 3px; }
+  .m.cur {
+    border: 1px dashed var(--edge);
+    background: linear-gradient(to top, var(--edge) var(--fill, 0%), transparent 0);
+  }
+  .m.at { outline: 2px solid var(--edge); outline-offset: 1px; }
+  .m.epoch { margin-left: 9px; }
+  .m.epoch::after {
+    content: attr(data-epoch); position: absolute; left: 0; bottom: -20px;
+    font: 0.66rem/1 var(--mono); color: var(--muted); white-space: nowrap;
+  }
+  .m.empty.epoch::after, .m.due.epoch::after { bottom: -20px; }
+  figure { margin: 0; }
+  figcaption { color: var(--muted); font-size: 0.94rem; line-height: 1.5; margin-top: 10px; }
+  #strip-read { color: var(--ink); min-height: 1.5em; margin: 0 0 6px; font-variant-numeric: tabular-nums; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 0.88rem; }
+  .legend span { display: inline-flex; align-items: center; gap: 7px; }
+  .legend i { display: inline-block; width: 6px; height: 14px; border-radius: 1.5px; flex: none; }
+  .legend i.fin { background: var(--ink); }
+  .legend i.new { border: 1.5px solid var(--ink); background: color-mix(in srgb, var(--ink) 16%, transparent); }
+  .legend i.head { border: 1.5px solid var(--edge); background: color-mix(in srgb, var(--edge) 24%, transparent); }
+  .legend i.empty { height: 3px; background: var(--muted); opacity: 0.55; }
+  .legend i.cur { border: 1px dashed var(--edge); background: linear-gradient(to top, var(--edge) 55%, transparent 0); }
+
+  section { max-width: 880px; margin: 88px 0 0; }
+  section h2 { font-size: 2rem; font-weight: 400; letter-spacing: -0.01em; line-height: 1.15; margin: 0 0 14px; }
+  section p { max-width: 66ch; }
+
+  /* Read box */
+  button {
+    font: inherit; font-size: 0.92rem; color: var(--ink); background: transparent;
+    border: 1px solid var(--rule); border-radius: 999px; padding: 3px 12px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--ink); }
+  button:disabled { opacity: 0.45; cursor: default; }
+  #read-form { display: flex; gap: 8px; margin: 20px 0 10px; }
+  #key {
+    flex: 1; min-width: 0; font: 0.9rem var(--mono); color: var(--ink); background: var(--surface);
+    border: 1px solid var(--rule); border-radius: 6px; padding: 9px 12px;
+  }
+  #key::placeholder { color: var(--muted); opacity: 0.8; }
+  #read-form button { background: var(--ink); color: var(--ground); border-color: var(--ink); padding: 3px 20px; font-size: 1rem; }
+  #presets { display: flex; flex-wrap: wrap; gap: 5px; }
+  #presets button { font-size: 0.86rem; color: var(--muted); }
+  #presets button:hover { color: var(--ink); }
+  .readout { margin-top: 22px; padding: 18px 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+  #read-context { font-size: 0.94rem; color: var(--muted); margin: 0 0 6px; overflow-wrap: anywhere; }
+  #read-value { font-size: 2.35rem; line-height: 1.1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; margin: 0; overflow-wrap: anywhere; }
+  #read-value.flash { animation: flash 900ms ease-out; }
+  #read-explain { margin: 10px 0 0; font-size: 0.98rem; color: var(--muted); line-height: 1.45; }
+  #read-explain.fail { color: var(--alarm); }
+
+  /* The path a read took, tile by tile (same chips as merkletile). */
+  #walk { margin-top: 16px; }
+  .walk-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+  .walk-row + .walk-row { margin-top: 7px; padding-left: 8px; }
+  .hop-arrow { color: var(--muted); opacity: 0.55; font-size: 0.72rem; }
+  .hop {
+    display: inline-flex; flex-direction: column; align-items: flex-start;
+    padding: 5px 8px; border-radius: 5px; font-family: var(--mono); line-height: 1.15;
+    border: 1px solid var(--rule); background: var(--ground); color: var(--ink);
+  }
+  .hop-top { font-size: 0.76rem; font-weight: 500; }
+  .hop-sub { font-size: 0.67rem; opacity: 0.85; margin-top: 2px; }
+  .hop.anchor { border-style: dotted; color: var(--muted); background: transparent; }
+  .hop.result { background: transparent; border-color: var(--ink); }
+  .hop.local {
+    color: var(--local); background: color-mix(in srgb, var(--local) 12%, var(--ground));
+    border-color: color-mix(in srgb, var(--local) 62%, transparent);
+  }
+  .hop.edge { color: var(--ground); background: var(--edge); border-color: var(--edge); }
+  .hop.origin { color: var(--ground); background: var(--origin); border-color: var(--origin); }
+  .sources { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.88rem; color: var(--muted); margin-top: 12px; }
+  .sources span { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { display: inline-block; width: 0.72em; height: 0.72em; border-radius: 50%; flex: none; }
+  .swatch.local { background: color-mix(in srgb, var(--local) 28%, transparent); border: 1.5px solid var(--local); }
+  .swatch.edge { background: var(--edge); }
+  .swatch.origin { background: var(--origin); }
+
+  /* Node figures: a ledger, not tiles. */
+  #vitals { display: grid; grid-template-columns: 1fr 1fr; column-gap: 48px; margin: 22px 0 0; border-top: 1px solid var(--rule); }
+  #vitals div { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 9px 0; border-bottom: 1px solid var(--rule); }
+  #vitals dt { color: var(--muted); font-size: 1rem; }
+  #vitals dd { margin: 0; font-size: 1.3rem; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+  #vitals dd.fail { color: var(--alarm); }
+  #vitals dd small { font-size: 0.9rem; color: var(--muted); }
+  #session { color: var(--muted); font-size: 0.98rem; margin-top: 14px; }
+
+  .how dl { display: grid; grid-template-columns: 11em 1fr; gap: 10px 24px; margin: 20px 0 0; }
+  .how dt { font-style: italic; }
+  .how dd { margin: 0; }
+
+  .api ul { list-style: none; margin: 18px 0 0; padding: 0; border-top: 1px solid var(--rule); }
+  .api li { display: grid; grid-template-columns: minmax(0, 23em) 1fr; gap: 4px 24px; padding: 8px 0; border-bottom: 1px solid var(--rule); font-size: 1rem; }
+  .api li code { overflow-wrap: anywhere; }
+  .api li span { color: var(--muted); }
+
+  footer { color: var(--muted); font-size: 0.95rem; padding: 72px 0 40px; max-width: 66ch; }
+
+  @media (max-width: 860px) {
+    .live { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+    .lede { font-size: 1.25rem; margin-bottom: 32px; }
+    #strip { height: 88px; }
+    .m { height: 64px; }
+    #vitals { grid-template-columns: 1fr; }
+    .how dl { grid-template-columns: 1fr; gap: 2px; }
+    .how dd { margin-bottom: 12px; }
+    .api li { grid-template-columns: 1fr; }
+    #read-value { font-size: 1.9rem; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #number.flash, #read-value.flash { animation: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <h1 class="mark">ethlight</h1>
+    <nav>
+      <a href="https://merkletile.indigo.foo">How the tiles work</a>
+      <a href="https://github.com/ind-igo/ethlight">Source on GitHub</a>
+    </nav>
+  </header>
+  <p class="lede">A live Ethereum node for Sepolia that you don't have to trust. It follows the chain without running a single transaction, answers through a CDN, and your browser checks every byte.</p>
+
+  <div class="live">
+    <div>
+      <p id="number" aria-live="off">…</p>
+      <p class="said" id="tip-line" role="status">Asking the node for its newest block.</p>
+      <p class="said" id="fin-line"></p>
+    </div>
+    <div class="checked">
+      <h2>Checked in this browser</h2>
+      <ul class="checks" id="checks"></ul>
+    </div>
+  </div>
+
+  <figure class="exposure">
+    <div id="strip" role="img" aria-label="The last 128 slots of the chain, newest at the right."></div>
+    <figcaption>
+      <p id="strip-read"></p>
+      <div class="legend">
+        <span><i class="fin"></i>Finalized block</span>
+        <span><i class="new"></i>Signed by sync committee</span>
+        <span><i class="head"></i>Newest block (awaiting committee)</span>
+        <span><i class="empty"></i>Slot with no block</span>
+        <span><i class="cur"></i>The slot in progress</span>
+      </div>
+    </figcaption>
+  </figure>
+
+  <section class="read">
+    <h2>Read the chain yourself</h2>
+    <p>Give an address, or an address and a storage slot. The answer comes back as a handful of small files, and each one is hashed here and matched to the block above before you see a value.</p>
+    <form id="read-form">
+      <input id="key" name="key" autocomplete="off" spellcheck="false" aria-label="Address, or address:slot" placeholder="0x address, or 0x address : slot">
+      <button type="submit">Read</button>
+    </form>
+    <div id="presets" role="group" aria-label="Examples"></div>
+    <div class="readout" id="readout" hidden>
+      <p id="read-context"></p>
+      <p id="read-value"></p>
+      <p id="read-explain" role="status"></p>
+      <div id="walk"></div>
+      <div class="sources">
+        <span><i class="swatch local"></i>Already in this browser</span>
+        <span><i class="swatch edge"></i>CDN cache</span>
+        <span><i class="swatch origin"></i>The node itself</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="node">
+    <h2>The node behind this page</h2>
+    <p>One small process holds Sepolia's live state in a few gigabytes of memory, with a bucket of object storage behind it and a small disk cache in front. Everything it serves is named by its hash, so the CDN can keep answers forever and repeat readers never reach it.</p>
+    <dl id="vitals"></dl>
+    <p id="session"></p>
+  </section>
+
+  <section class="how">
+    <h2>What the page trusts</h2>
+    <dl>
+      <dt>One beacon checkpoint</dt>
+      <dd id="trust-checkpoint">A single finalized Sepolia block root, fixed in this page's source. From it the browser follows the sync committee's BLS signatures to the newest block.</dd>
+      <dt>Nothing else</dt>
+      <dd>A block header counts only if it hashes to a signed block hash, or to the parent hash of one that does. A piece of state counts only under its own keccak hash, walked down from that header's state root.</dd>
+      <dt>Not the node</dt>
+      <dd>The node and the CDN only hand over bytes. A wrong byte fails its hash here, and the page says so instead of showing a value.</dd>
+    </dl>
+  </section>
+
+  <section class="api">
+    <h2>Use it from your own code</h2>
+    <p>Every path answers cross-origin requests. Anything under <code>/v1/</code> never changes, so cache it for as long as you like.</p>
+    <ul>
+      <li><a href="/healthz"><code>/healthz</code></a><span>The node's own figures, as JSON.</span></li>
+      <li><a href="/head/latest.json"><code>/head/latest.json</code></a><span>The newest ingested execution block, ahead of the sync committee.</span></li>
+      <li><a href="/head/optimistic.json"><code>/head/optimistic.json</code></a><span>The newest head the sync committee has signed.</span></li>
+      <li><a href="/head/finality.json"><code>/head/finality.json</code></a><span>The newest finalized head, with its proof.</span></li>
+      <li><a href="/head/bootstrap.json"><code>/head/bootstrap.json</code></a><span>The checkpoint a light client starts from. Committee hand-overs since then are at <a href="/head/updates.json"><code>/head/updates.json</code></a>.</span></li>
+      <li><a id="api-header"><code>/v1/h/&lt;block hash&gt;</code></a><span>A block header.</span></li>
+      <li><a id="api-tile"><code>/v1/a/&lt;path&gt;/&lt;node hash&gt;</code></a><span>A tile of the account trie: one node and the nodes just under it.</span></li>
+      <li><code>/v1/s/&lt;keccak(address)&gt;/&lt;path&gt;/&lt;node hash&gt;</code><span>A tile of one contract's storage.</span></li>
+      <li><code>/v1/c/&lt;code hash&gt;</code><span>A contract's bytecode.</span></li>
+    </ul>
+  </section>
+
+  <footer>ethlight is an experiment running on Sepolia. For a recorded mainnet walk-through of the tile format, see <a href="https://merkletile.indigo.foo">merkletile</a>.</footer>
+</div>
+<script type="module" src="/app.js?v=2"></script>
+</body>
+</html>

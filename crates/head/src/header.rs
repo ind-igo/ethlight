@@ -122,7 +122,17 @@ pub fn verify_gloas_envelope(
     envelope_json: &[u8],
     expected_el_hash: B256,
 ) -> Result<VerifiedEnvelope, String> {
-    verify_gloas_envelope_classified(envelope_json, expected_el_hash).map_err(|(_, e)| e)
+    verify_gloas_envelope_classified(envelope_json, Some(expected_el_hash)).map_err(|(_, e)| e)
+}
+
+/// Reconstruct and self-verify a Gloas `ExecutionPayloadEnvelope` JSON response
+/// (such as `/eth/v1/beacon/execution_payload_envelopes/head`) against its own
+/// `payload.block_hash` (`keccak256(rlp) == payload.block_hash` and
+/// `keccak256(raw_bal) == header.block_access_list_hash`).
+pub fn verify_unanchored_gloas_envelope(
+    envelope_json: &[u8],
+) -> Result<VerifiedEnvelope, String> {
+    verify_gloas_envelope_classified(envelope_json, None).map_err(|(_, e)| e)
 }
 
 /// Internal variant returning `(claims_expected_hash, error_message)` on failure
@@ -130,12 +140,13 @@ pub fn verify_gloas_envelope(
 /// unrelated-block mismatches.
 fn verify_gloas_envelope_classified(
     envelope_json: &[u8],
-    expected_el_hash: B256,
+    expected_el_hash: Option<B256>,
 ) -> Result<VerifiedEnvelope, (bool, String)> {
     let env: EnvelopeResponse = match serde_json::from_slice(envelope_json) {
         Ok(e) => e,
         Err(e) => {
-            let claims = claims_block_hash_light(envelope_json, expected_el_hash);
+            let claims = expected_el_hash
+                .is_none_or(|exp| claims_block_hash_light(envelope_json, exp));
             return Err((claims, format!("envelope json: {e}")));
         }
     };
@@ -143,13 +154,15 @@ fn verify_gloas_envelope_classified(
     let p = msg.payload;
 
     let claimed_block_hash = parse_b256(&p.block_hash, "block_hash").map_err(|e| (false, e))?;
-    if claimed_block_hash != expected_el_hash {
-        return Err((
-            false,
-            format!(
-                "envelope: claimed block_hash {claimed_block_hash} != expected {expected_el_hash}"
-            ),
-        ));
+    if let Some(expected) = expected_el_hash {
+        if claimed_block_hash != expected {
+            return Err((
+                false,
+                format!(
+                    "envelope: claimed block_hash {claimed_block_hash} != expected {expected}"
+                ),
+            ));
+        }
     }
 
     let verify_rest = || -> Result<VerifiedEnvelope, String> {
@@ -226,7 +239,7 @@ fn verify_gloas_envelope_classified(
             slot_number,
         });
 
-        let header = verify_rlp_header(&rlp, expected_el_hash)?;
+        let header = verify_rlp_header(&rlp, claimed_block_hash)?;
         debug_assert_eq!(header.block_access_list_hash, Some(block_access_list_hash));
         Ok(VerifiedEnvelope { header, raw_bal, beacon_block_root, parent_beacon_block_root })
     };
@@ -441,7 +454,7 @@ pub fn resolve_gloas_envelope_with(
     let mut root = start_beacon_root;
     for step in 0..=max_walk {
         if let Some(bytes) = fetch_envelope(root)? {
-            match verify_gloas_envelope_classified(&bytes, expected_el_hash) {
+            match verify_gloas_envelope_classified(&bytes, Some(expected_el_hash)) {
                 Ok(verified) => {
                     if verified.beacon_block_root != root {
                         return Err(format!(

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { verifyHead } from "./head.ts";
+import { MAINNET, SEPOLIA, verifyCommittees, verifyHead, verifySigned } from "./head.ts";
 
 const checkpoint = "1d68d87a9d6cb312fd980bfc7c61491b4750145f0b2b69b051808269a2d4f7e5";
 const fixture = (p: string) => new Uint8Array(readFileSync(new URL(`../../crates/head/tests/data/${p.split("/").at(-1)}`, import.meta.url)));
@@ -75,4 +75,56 @@ test("rejects tampered beacon proofs, signatures, and quorums", async () => {
       ),
     ),
   ).rejects.toThrow(/finality:.*signature/);
+});
+
+// ---- Sepolia under Gloas: the signed header carries only a block hash -------
+
+const gloas = (f: string) => new Uint8Array(readFileSync(new URL(`../../crates/head/tests/sepolia_gloas/${f}`, import.meta.url)));
+const gloasCheckpoint = new TextDecoder().decode(gloas("checkpoint.txt")).trim().slice(2);
+const edit = (bytes: Uint8Array, find: string, replace: string) => {
+  const text = new TextDecoder().decode(bytes);
+  if (!text.includes(find)) throw new Error(`tamper pattern ${find} not found`);
+  return new TextEncoder().encode(text.replace(find, replace));
+};
+
+test("verifies recorded Sepolia Gloas finality and optimistic updates", () => {
+  const committees = verifyCommittees(SEPOLIA, gloasCheckpoint, gloas("bootstrap.json"), gloas("updates.json"));
+  expect(committees.checkpointSlot).toBe(11676960);
+
+  const fin = verifySigned(committees, gloas("finality.json"), "finality");
+  // The same hash crates/head derives from these files (block 12,229,182).
+  expect(fin.hash).toBe("ab69c0558650b131d4739624f96ed4b7f60b5c71f3ee32e3e44404cf6a11f134");
+  expect(fin.slot).toBe(11677024);
+  expect(fin.block).toBeUndefined();
+  expect(fin.participants).toBeGreaterThanOrEqual(342);
+
+  const opt = verifySigned(committees, gloas("optimistic.json"), "optimistic");
+  expect(opt.slot).toBe(11677109);
+  expect(opt.hash).toBe(JSON.parse(new TextDecoder().decode(gloas("optimistic.json"))).data.attested_header.execution_block_hash.slice(2));
+  expect(opt.participants).toBeGreaterThanOrEqual(342);
+});
+
+test("rejects tampered Sepolia Gloas hashes, signatures, and the wrong network", () => {
+  const boot = gloas("bootstrap.json");
+  const committees = verifyCommittees(SEPOLIA, gloasCheckpoint, boot, gloas("updates.json"));
+  const opt = gloas("optimistic.json");
+  const d = JSON.parse(new TextDecoder().decode(opt)).data;
+
+  // 1. A different execution block hash under the same signed beacon header
+  const hash: string = d.attested_header.execution_block_hash;
+  expect(() => verifySigned(committees, edit(opt, hash, "0x" + "11".repeat(32)), "optimistic")).toThrow(/optimistic:.*execution block hash/);
+
+  // 2. A different beacon header under the same signature
+  const root: string = d.attested_header.beacon.state_root;
+  expect(() => verifySigned(committees, edit(opt, root, "0x" + "22".repeat(32)), "optimistic")).toThrow(/optimistic:/);
+
+  // 3. A tampered signature
+  const sig: string = d.sync_aggregate.sync_committee_signature;
+  expect(() => verifySigned(committees, edit(opt, sig.slice(0, 12), sig.slice(0, 11) + (sig[11] === "0" ? "1" : "0")), "optimistic")).toThrow(/optimistic:.*signature/);
+
+  // 4. Mainnet's rules do not accept Sepolia's files
+  expect(() => verifyCommittees(MAINNET, gloasCheckpoint, boot, gloas("updates.json"))).toThrow(/bootstrap:/);
+
+  // 5. A checkpoint other than the trusted one
+  expect(() => verifyCommittees(SEPOLIA, "33".repeat(32), boot, gloas("updates.json"))).toThrow(/bootstrap:/);
 });

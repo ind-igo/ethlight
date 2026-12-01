@@ -19,6 +19,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Errors returned by [`BalState`] mutation operations.
@@ -243,6 +244,33 @@ impl ReadView {
     }
 }
 
+/// Result of attempting to resolve a `/head/bootstrap/<cp>` miss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapResolve {
+    Found(Bytes),
+    NotFound,
+    Busy,
+}
+
+/// Optional non-blocking fallback resolver invoked when `/head/bootstrap/<cp>`
+/// misses in RAM and on disk (e.g. when a browser uses a custom `?checkpoint=0x...`).
+pub trait HeadMissResolver: Send + Sync {
+    fn resolve_bootstrap(&self, checkpoint: B256) -> BootstrapResolve;
+}
+
+/// JSON payload returned by `GET /head/latest.json` (`GET /head/latest`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatestHead {
+    pub slot: u64,
+    pub number: u64,
+    pub hash: B256,
+    pub parent_hash: B256,
+    pub state_root: B256,
+    pub timestamp: u64,
+    pub committee_slot: u64,
+    pub committee_hash: B256,
+}
+
 /// Cached `/head/*` beacon light-client JSON payloads served by [`crate::http`].
 #[derive(Debug, Default, Clone)]
 pub struct HeadCache {
@@ -258,6 +286,10 @@ pub struct HeadCache {
     pub finality: Option<Bytes>,
     /// Latest verified optimistic update JSON.
     pub optimistic: Option<Bytes>,
+    /// Latest ingested execution head JSON (`/head/latest.json`, short TTL).
+    pub latest: Option<Bytes>,
+    /// Optional NVMe persistence directory (`<nvme_dir>/head`) for immutable bootstraps & period updates.
+    pub head_dir: Option<PathBuf>,
 }
 
 /// Mutable runtime metrics folded into [`HealthStatus`] on `/healthz`.
@@ -265,11 +297,19 @@ pub struct HeadCache {
 pub struct HealthMetrics {
     pub tip_slot: u64,
     pub finalized_slot: u64,
+    pub committee_slot: u64,
+    pub committee_hash: B256,
     pub lag_blocks: u64,
     pub pinned_contracts: usize,
     pub s3_gets: u64,
     pub s3_puts: u64,
     pub s3_errors: u64,
+    #[serde(default)]
+    pub rss_bytes: u64,
+    #[serde(default)]
+    pub nvme_bytes: u64,
+    #[serde(default)]
+    pub r2_bytes: u64,
     #[serde(default)]
     pub degraded: bool,
     #[serde(default)]
@@ -282,6 +322,10 @@ pub struct HealthStatus {
     pub status: String,
     pub tip_slot: u64,
     pub finalized_slot: u64,
+    #[serde(default)]
+    pub committee_slot: u64,
+    #[serde(default)]
+    pub committee_hash: B256,
     pub tip_block: u64,
     pub tip_hash: B256,
     pub finalized_block: u64,
@@ -294,6 +338,12 @@ pub struct HealthStatus {
     pub s3_gets: u64,
     pub s3_puts: u64,
     pub s3_errors: u64,
+    #[serde(default)]
+    pub rss_bytes: u64,
+    #[serde(default)]
+    pub nvme_bytes: u64,
+    #[serde(default)]
+    pub r2_bytes: u64,
 }
 
 /// Shared live state manager coordinating finalized snapshots, unfinalized
@@ -308,6 +358,8 @@ pub struct BalState<B: FinalizedBackend> {
     write_lock: Mutex<()>,
     /// Cached `/head/*` JSON files.
     pub head_files: RwLock<HeadCache>,
+    /// Optional resolver for `/head/bootstrap/<cp>` and `/head/updates/<period>` cache misses.
+    head_resolver: RwLock<Option<Arc<dyn HeadMissResolver>>>,
     /// Live health metrics updated by ingest/storage components.
     health_metrics: RwLock<HealthMetrics>,
 }
@@ -320,6 +372,7 @@ impl<B: FinalizedBackend> BalState<B> {
             view: RwLock::new(Arc::new(initial_view)),
             write_lock: Mutex::new(()),
             head_files: RwLock::new(HeadCache::default()),
+            head_resolver: RwLock::new(None),
             health_metrics: RwLock::new(HealthMetrics::default()),
         }
     }
@@ -772,16 +825,136 @@ impl<B: FinalizedBackend> BalState<B> {
         self.get_immutable(ImmutableKind::Bal, bal_hash)
     }
 
-    /// Update `/head/bootstrap/<cp>` and active `/head/bootstrap.json` payload.
-    pub fn set_bootstrap(&self, checkpoint: B256, body: Bytes) {
+    /// Enable disk persistence under `head_dir` (`bootstrap/<cp>.json` and
+    /// `updates/<period>.json`), loading up to 64 validated files into RAM.
+    pub fn enable_head_persistence(&self, head_dir: &Path) -> std::io::Result<()> {
+        let boot_dir = head_dir.join("bootstrap");
+        let upd_dir = head_dir.join("updates");
+        std::fs::create_dir_all(&boot_dir)?;
+        std::fs::create_dir_all(&upd_dir)?;
+
+        let mut loaded_boot = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&boot_dir) {
+            for entry in entries.flatten() {
+                if loaded_boot.len() >= 64 {
+                    break;
+                }
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if stem.len() == 64 && stem.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    if let (Ok(cp), Ok(bytes)) = (stem.parse::<B256>(), std::fs::read(&path)) {
+                        if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() {
+                            loaded_boot.push((cp, Bytes::from(bytes)));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut loaded_upd = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&upd_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if let (Ok(period), Ok(bytes)) = (stem.parse::<u64>(), std::fs::read(&path)) {
+                    if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok() {
+                        loaded_upd.push((period, Bytes::from(bytes)));
+                    }
+                }
+            }
+        }
+
         let mut h = self.head_files.write();
-        h.bootstrap.insert(checkpoint, body);
-        h.active_bootstrap = Some(checkpoint);
+        h.head_dir = Some(head_dir.to_path_buf());
+        for (cp, body) in loaded_boot {
+            h.bootstrap.entry(cp).or_insert(body);
+        }
+        for (period, body) in loaded_upd {
+            h.updates_by_period.entry(period).or_insert(body);
+        }
+        Ok(())
     }
 
-    /// Update immutable `/head/updates/<period>` payload.
+    /// Install an optional non-blocking resolver for `/head/bootstrap/<cp>` misses.
+    pub fn set_head_resolver(&self, resolver: Arc<dyn HeadMissResolver>) {
+        *self.head_resolver.write() = Some(resolver);
+    }
+
+    /// Update `/head/bootstrap/<cp>` and active `/head/bootstrap.json` payload.
+    pub fn set_bootstrap(&self, checkpoint: B256, body: Bytes) {
+        let dir = {
+            let mut h = self.head_files.write();
+            h.bootstrap.insert(checkpoint, body.clone());
+            h.active_bootstrap = Some(checkpoint);
+            h.head_dir.clone()
+        };
+        if let Some(d) = dir {
+            persist_capped_bootstrap(&d.join("bootstrap"), checkpoint, &body);
+        }
+    }
+
+    /// Lookup `/head/bootstrap/<cp>` in RAM, then disk, then `head_resolver`.
+    pub fn get_or_resolve_bootstrap(&self, checkpoint: B256) -> BootstrapResolve {
+        let head_dir = {
+            let h = self.head_files.read();
+            if let Some(b) = h.bootstrap.get(&checkpoint).cloned() {
+                return BootstrapResolve::Found(b);
+            }
+            h.head_dir.clone()
+        };
+        if let Some(ref d) = head_dir {
+            let disk_path = d.join("bootstrap").join(format!("{checkpoint:x}.json"));
+            if let Ok(raw) = std::fs::read(&disk_path) {
+                if serde_json::from_slice::<serde_json::Value>(&raw).is_ok() {
+                    let body = Bytes::from(raw);
+                    let mut h = self.head_files.write();
+                    if h.bootstrap.len() < 64 {
+                        h.bootstrap.insert(checkpoint, body.clone());
+                    }
+                    return BootstrapResolve::Found(body);
+                }
+            }
+        }
+        let Some(resolver) = self.head_resolver.read().clone() else {
+            return BootstrapResolve::NotFound;
+        };
+        match resolver.resolve_bootstrap(checkpoint) {
+            BootstrapResolve::Found(body) => {
+                {
+                    let mut h = self.head_files.write();
+                    if h.bootstrap.len() < 64 {
+                        h.bootstrap.insert(checkpoint, body.clone());
+                    }
+                }
+                if let Some(d) = head_dir {
+                    persist_capped_bootstrap(&d.join("bootstrap"), checkpoint, &body);
+                }
+                BootstrapResolve::Found(body)
+            }
+            other => other,
+        }
+    }
+
+    /// Update verified `/head/updates/<period>` payload.
     pub fn set_period_updates(&self, period: u64, body: Bytes) {
-        self.head_files.write().updates_by_period.insert(period, body);
+        let dir = {
+            let mut h = self.head_files.write();
+            h.updates_by_period.insert(period, body.clone());
+            h.head_dir.clone()
+        };
+        if let Some(d) = dir {
+            persist_atomic_file(&d.join("updates").join(format!("{period}.json")), &body);
+        }
     }
 
     /// Update `/head/updates` payload.
@@ -797,6 +970,13 @@ impl<B: FinalizedBackend> BalState<B> {
     /// Update `/head/optimistic` payload.
     pub fn set_optimistic_update(&self, body: Bytes) {
         self.head_files.write().optimistic = Some(body);
+    }
+
+    /// Update `/head/latest` payload.
+    pub fn set_latest_head(&self, head: &LatestHead) {
+        if let Ok(vec) = serde_json::to_vec(head) {
+            self.head_files.write().latest = Some(Bytes::from(vec));
+        }
     }
 
     /// Mutate runtime health metrics (slot, lag, pinned count, S3 stats).
@@ -821,10 +1001,13 @@ impl<B: FinalizedBackend> BalState<B> {
             Some((g, p, e)) => (g.max(m.s3_gets), p.max(m.s3_puts), e.max(m.s3_errors)),
             None => (m.s3_gets, m.s3_puts, m.s3_errors),
         };
+        let rss_bytes = current_rss_bytes().max(m.rss_bytes);
         HealthStatus {
             status: status.to_owned(),
             tip_slot: m.tip_slot,
             finalized_slot: m.finalized_slot,
+            committee_slot: m.committee_slot,
+            committee_hash: m.committee_hash,
             tip_block: view.tip_number,
             tip_hash: view.tip_hash,
             finalized_block: view.finalized_number,
@@ -837,7 +1020,65 @@ impl<B: FinalizedBackend> BalState<B> {
             s3_gets,
             s3_puts,
             s3_errors,
+            rss_bytes,
+            nvme_bytes: m.nvme_bytes,
+            r2_bytes: m.r2_bytes,
         }
+    }
+}
+
+fn persist_capped_bootstrap(boot_dir: &Path, checkpoint: B256, body: &[u8]) {
+    let target = boot_dir.join(format!("{checkpoint:x}.json"));
+    if target.exists() {
+        return;
+    }
+    let count = std::fs::read_dir(boot_dir)
+        .map(|it| {
+            it.flatten()
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+                .count()
+        })
+        .unwrap_or(0);
+    if count >= 64 {
+        return;
+    }
+    persist_atomic_file(&target, body);
+}
+
+fn persist_atomic_file(path: &Path, body: &[u8]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = path.with_extension(format!("{pid}.{seq}.tmp"));
+    if std::fs::write(&tmp, body).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn current_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        return kb.saturating_mul(1024);
+                    }
+                }
+            }
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
     }
 }
 

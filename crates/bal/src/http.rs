@@ -19,14 +19,21 @@ pub const CACHE_IMMUTABLE: &str = "public, max-age=31536000, immutable";
 pub const CACHE_UPDATES_HEAD: &str = "public, max-age=60, stale-while-revalidate=300";
 pub const CACHE_FINALITY: &str = "public, max-age=12, stale-while-revalidate=60";
 pub const CACHE_OPTIMISTIC: &str = "public, max-age=4, stale-while-revalidate=12";
+pub const CACHE_LATEST: &str = "public, max-age=2, stale-while-revalidate=6";
+pub const CACHE_APP_ASSET: &str = "public, max-age=60, stale-while-revalidate=300";
+pub const CACHE_NEGATIVE: &str = "public, max-age=60";
 pub const CACHE_NO_STORE: &str = "no-store";
 
 pub const CONTENT_TYPE_OCTET_STREAM: &str = "application/octet-stream";
 pub const CONTENT_TYPE_JSON: &str = "application/json";
 pub const CONTENT_TYPE_HTML: &str = "text/html; charset=utf-8";
+pub const CONTENT_TYPE_JS: &str = "text/javascript; charset=utf-8";
 
 pub const CORS_ALLOW_ORIGIN: &str = "*";
-pub const CORS_EXPOSE_HEADERS: &str = "Cache-Control";
+pub const CORS_EXPOSE_HEADERS: &str = "Cache-Control, CF-Cache-Status";
+
+const SEPOLIA_INDEX_HTML: &[u8] = include_bytes!("../../../edge/sepolia/index.html");
+const SEPOLIA_APP_JS: &[u8] = include_bytes!("../../../edge/sepolia/app.js");
 
 /// Pure HTTP response returned by [`handle_request`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,12 +86,31 @@ impl Response {
         }
     }
 
+    /// JavaScript response (`200`) with explicit `Cache-Control`.
+    pub fn ok_js(body: Vec<u8>, cache_control: &'static str) -> Self {
+        Self {
+            status: 200,
+            headers: vec![
+                ("Cache-Control", cache_control),
+                ("Content-Type", CONTENT_TYPE_JS),
+                ("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN),
+                ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
+            ],
+            body,
+        }
+    }
+
     /// Non-cacheable error response (`Cache-Control: no-store`).
     pub fn error(status: u16) -> Self {
+        Self::error_with_cache(status, CACHE_NO_STORE)
+    }
+
+    /// Error response with explicit `Cache-Control` (e.g. short negative caching on 404s).
+    pub fn error_with_cache(status: u16, cache_control: &'static str) -> Self {
         Self {
             status,
             headers: vec![
-                ("Cache-Control", CACHE_NO_STORE),
+                ("Cache-Control", cache_control),
                 ("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN),
                 ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
             ],
@@ -118,7 +144,10 @@ pub fn handle_request<B: FinalizedBackend>(
     query: &str,
 ) -> Response {
     if path == "/" {
-        return handle_index(state);
+        return handle_index();
+    }
+    if path == "/app.js" {
+        return Response::ok_js(SEPOLIA_APP_JS.to_vec(), CACHE_APP_ASSET);
     }
     if let Some(rest) = path.strip_prefix("/v1/") {
         return handle_v1(state, rest);
@@ -182,6 +211,7 @@ fn serve_immutable(
 }
 
 fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str, query: &str) -> Response {
+    use crate::state::BootstrapResolve;
     let parts: Vec<&str> = rest.split('/').collect();
     match parts.as_slice() {
         ["bootstrap.json"] => {
@@ -190,10 +220,10 @@ fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str, query: &str
                     Ok(h) => h,
                     Err(status) => return Response::error(status),
                 };
-                let body = state.head_files.read().bootstrap.get(&cp_hash).cloned();
-                match body {
-                    Some(b) => Response::ok_json(b.to_vec(), CACHE_IMMUTABLE),
-                    None => Response::error(404),
+                match state.get_or_resolve_bootstrap(cp_hash) {
+                    BootstrapResolve::Found(b) => Response::ok_json(b.to_vec(), CACHE_IMMUTABLE),
+                    BootstrapResolve::NotFound => Response::error_with_cache(404, CACHE_NEGATIVE),
+                    BootstrapResolve::Busy => Response::error(503),
                 }
             } else {
                 let head_files = state.head_files.read();
@@ -212,10 +242,10 @@ fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str, query: &str
                 Ok(h) => h,
                 Err(status) => return Response::error(status),
             };
-            let body = state.head_files.read().bootstrap.get(&cp_hash).cloned();
-            match body {
-                Some(b) => Response::ok_json(b.to_vec(), CACHE_IMMUTABLE),
-                None => Response::error(404),
+            match state.get_or_resolve_bootstrap(cp_hash) {
+                BootstrapResolve::Found(b) => Response::ok_json(b.to_vec(), CACHE_IMMUTABLE),
+                BootstrapResolve::NotFound => Response::error_with_cache(404, CACHE_NEGATIVE),
+                BootstrapResolve::Busy => Response::error(503),
             }
         }
         ["updates"] | ["updates.json"] => match state.head_files.read().updates.clone() {
@@ -224,8 +254,17 @@ fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str, query: &str
         },
         ["updates", period_str] => match period_str.parse::<u64>() {
             Ok(period) => match state.head_files.read().updates_by_period.get(&period).cloned() {
-                Some(b) => Response::ok_json(b.to_vec(), CACHE_IMMUTABLE),
-                None => Response::error(404),
+                Some(b) => {
+                    let finalized_slot = state.health_status().finalized_slot;
+                    let period_end_slot = period.saturating_add(1).saturating_mul(8_192);
+                    let cc = if finalized_slot >= period_end_slot {
+                        CACHE_IMMUTABLE
+                    } else {
+                        CACHE_UPDATES_HEAD
+                    };
+                    Response::ok_json(b.to_vec(), cc)
+                }
+                None => Response::error_with_cache(404, CACHE_NEGATIVE),
             },
             Err(_) => Response::error(400),
         },
@@ -235,6 +274,10 @@ fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str, query: &str
         },
         ["optimistic"] | ["optimistic.json"] => match state.head_files.read().optimistic.clone() {
             Some(b) => Response::ok_json(b.to_vec(), CACHE_OPTIMISTIC),
+            None => Response::error(404),
+        },
+        ["latest"] | ["latest.json"] => match state.head_files.read().latest.clone() {
+            Some(b) => Response::ok_json(b.to_vec(), CACHE_LATEST),
             None => Response::error(404),
         },
         _ => Response::error(400),
@@ -275,75 +318,8 @@ fn handle_healthz<B: FinalizedBackend>(state: &BalState<B>) -> Response {
     }
 }
 
-fn handle_index<B: FinalizedBackend>(state: &BalState<B>) -> Response {
-    let status = state.health_status();
-    let view = state.snapshot();
-    let tip_hash_hex = format!("{:x}", status.tip_hash);
-    let fin_hash_hex = format!("{:x}", status.finalized_hash);
-    let fin_root_hex = format!("{:x}", view.finalized.finalized_state_root);
-    let badge_color = match status.status.as_str() {
-        "ok" => "#16a34a",
-        "degraded" => "#d97706",
-        _ => "#dc2626",
-    };
-    let html = format!(
-        "<!doctype html>\n\
-<html lang=\"en\">\n\
-<head>\n\
-<meta charset=\"utf-8\">\n\
-<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
-<title>ethlight — Sepolia Node</title>\n\
-<style>\n\
-:root{{color-scheme:light dark;font-family:ui-monospace,SFMono-Regular,Menlo,monospace}}\n\
-body{{max-width:780px;margin:2rem auto;padding:0 1rem;line-height:1.5}}\n\
-h1{{margin:0 0 .25rem;font-size:1.35rem}}\n\
-.badge{{display:inline-block;padding:.1rem .55rem;border-radius:999px;color:#fff;font-weight:700;font-size:.8rem;background:{badge_color};vertical-align:middle;margin-left:.5rem}}\n\
-.sub{{opacity:.7;margin:0 0 1.25rem;font-size:.9rem}}\n\
-table{{width:100%;border-collapse:collapse;margin:1rem 0 1.5rem}}\n\
-th,td{{text-align:left;padding:.4rem .6rem;border-bottom:1px solid rgba(128,128,128,.25);font-size:.88rem;word-break:break-all}}\n\
-th{{width:180px;opacity:.75;font-weight:600}}\n\
-ul{{padding-left:1.2rem}}li{{margin:.3rem 0}}\n\
-a{{color:#2563eb;text-decoration:none}}a:hover{{text-decoration:underline}}\n\
-</style>\n\
-</head>\n\
-<body>\n\
-<h1>ethlight <span class=\"badge\">{st}</span></h1>\n\
-<p class=\"sub\">Stripped-down Ethereum RPC &amp; verifiable state origin</p>\n\
-<table>\n\
-<tr><th>Tip Block</th><td>#{tip_block} (slot {tip_slot}, lag {lag_blocks})</td></tr>\n\
-<tr><th>Tip Hash</th><td>0x{tip_hash_hex}</td></tr>\n\
-<tr><th>Finalized Block</th><td>#{fin_block} (slot {fin_slot}, unfinalized depth {unfin})</td></tr>\n\
-<tr><th>Finalized Hash</th><td>0x{fin_hash_hex}</td></tr>\n\
-<tr><th>Finalized State Root</th><td>0x{fin_root_hex}</td></tr>\n\
-<tr><th>Cache / Storage</th><td>pinned contracts: {pinned} &middot; retention nodes: {ret} &middot; S3 GETs: {gets} &middot; PUTs: {puts} &middot; errors: {errs}</td></tr>\n\
-</table>\n\
-<h2>Endpoints</h2>\n\
-<ul>\n\
-<li><a href=\"/healthz\">GET /healthz</a> — live health &amp; metrics JSON</li>\n\
-<li><a href=\"/head/bootstrap.json\">GET /head/bootstrap.json</a> — active verified beacon light-client bootstrap</li>\n\
-<li><a href=\"/head/finality.json\">GET /head/finality.json</a> — latest verified finality update</li>\n\
-<li><a href=\"/head/optimistic.json\">GET /head/optimistic.json</a> — latest verified optimistic update</li>\n\
-<li><a href=\"/v1/h/{tip_hash_hex}\">GET /v1/h/0x{tip_hash_short}...</a> — live tip execution header (RLP, immutable)</li>\n\
-<li><a href=\"/v1/a/-/{fin_root_hex}\">GET /v1/a/-/0x{fin_root_short}...</a> — finalized root account Merkle tile (RLP, immutable)</li>\n\
-</ul>\n\
-</body>\n\
-</html>\n",
-        st = status.status,
-        tip_block = status.tip_block,
-        tip_slot = status.tip_slot,
-        lag_blocks = status.lag_blocks,
-        fin_block = status.finalized_block,
-        fin_slot = status.finalized_slot,
-        unfin = status.unfinalized_depth,
-        pinned = status.pinned_contracts,
-        ret = status.retention_nodes,
-        gets = status.s3_gets,
-        puts = status.s3_puts,
-        errs = status.s3_errors,
-        tip_hash_short = &tip_hash_hex[..12],
-        fin_root_short = &fin_root_hex[..12],
-    );
-    Response::ok_html(html.into_bytes(), CACHE_NO_STORE)
+fn handle_index() -> Response {
+    Response::ok_html(SEPOLIA_INDEX_HTML.to_vec(), CACHE_NO_STORE)
 }
 
 /// 64 lowercase hex characters, no `0x` prefix.
@@ -738,7 +714,6 @@ mod tests {
             format!("/v1/c/{missing}"),
             format!("/v1/h/{missing}"),
             format!("/v1/bal/{missing}"),
-            format!("/head/bootstrap/{missing}"),
             "/head/updates".to_owned(),
             "/head/finality".to_owned(),
             "/head/optimistic".to_owned(),
@@ -747,6 +722,11 @@ mod tests {
             let r = handle_request(&state, &p, "");
             assert_eq!(r.status, 404, "expected 404 for {p}");
             assert_eq!(r.header("Cache-Control"), Some(CACHE_NO_STORE));
+        }
+        for p in [format!("/head/bootstrap/{missing}"), "/head/updates/999".to_owned()] {
+            let r = handle_request(&state, &p, "");
+            assert_eq!(r.status, 404, "expected 404 for {p}");
+            assert_eq!(r.header("Cache-Control"), Some(CACHE_NEGATIVE));
         }
 
         // 5. 400 no-store for malformed hex, uppercase hex, 0x prefix, bad nibbles, bad route shape.
@@ -789,6 +769,13 @@ mod tests {
         assert_eq!(r_up.header("Content-Type"), Some(CONTENT_TYPE_JSON));
         assert_eq!(r_up.header("Cache-Control"), Some(CACHE_UPDATES_HEAD));
 
+        // Current/unfinalized period uses short TTL; finalized past period uses immutable.
+        let r_up_cur = handle_request(&state, "/head/updates/12", "");
+        assert_eq!(r_up_cur.status, 200);
+        assert_eq!(r_up_cur.header("Content-Type"), Some(CONTENT_TYPE_JSON));
+        assert_eq!(r_up_cur.header("Cache-Control"), Some(CACHE_UPDATES_HEAD));
+
+        state.update_health_metrics(|m| m.finalized_slot = 13 * 8_192);
         let r_up_period = handle_request(&state, "/head/updates/12", "");
         assert_eq!(r_up_period.status, 200);
         assert_eq!(r_up_period.header("Content-Type"), Some(CONTENT_TYPE_JSON));
@@ -1052,25 +1039,25 @@ mod tests {
         let ok_tile = handle_request(&state, &format!("/v1/a/-/{}", hex(acct_root)), "");
         assert_eq!(ok_tile.status, 200);
         assert_eq!(ok_tile.header("Access-Control-Allow-Origin"), Some("*"));
-        assert_eq!(ok_tile.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+        assert_eq!(ok_tile.header("Access-Control-Expose-Headers"), Some(CORS_EXPOSE_HEADERS));
 
         // 200 JSON (/healthz)
         let ok_json = handle_request(&state, "/healthz", "");
         assert_eq!(ok_json.status, 200);
         assert_eq!(ok_json.header("Access-Control-Allow-Origin"), Some("*"));
-        assert_eq!(ok_json.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+        assert_eq!(ok_json.header("Access-Control-Expose-Headers"), Some(CORS_EXPOSE_HEADERS));
 
         // 404 Not Found
         let r404 = handle_request(&state, "/does-not-exist", "");
         assert_eq!(r404.status, 404);
         assert_eq!(r404.header("Access-Control-Allow-Origin"), Some("*"));
-        assert_eq!(r404.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+        assert_eq!(r404.header("Access-Control-Expose-Headers"), Some(CORS_EXPOSE_HEADERS));
 
         // 400 Bad Request
         let r400 = handle_request(&state, "/v1/c/nothex", "");
         assert_eq!(r400.status, 400);
         assert_eq!(r400.header("Access-Control-Allow-Origin"), Some("*"));
-        assert_eq!(r400.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+        assert_eq!(r400.header("Access-Control-Expose-Headers"), Some(CORS_EXPOSE_HEADERS));
 
         // 403 Forbidden
         let r403 = dispatch_http_authorized(
@@ -1082,28 +1069,38 @@ mod tests {
         );
         assert_eq!(r403.status, 403);
         assert_eq!(r403.header("Access-Control-Allow-Origin"), Some("*"));
-        assert_eq!(r403.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+        assert_eq!(r403.header("Access-Control-Expose-Headers"), Some(CORS_EXPOSE_HEADERS));
 
         // 405 Method Not Allowed
         let r405 = dispatch_http(&state, &tiny_http::Method::Post, "/healthz");
         assert_eq!(r405.status, 405);
         assert_eq!(r405.header("Access-Control-Allow-Origin"), Some("*"));
-        assert_eq!(r405.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+        assert_eq!(r405.header("Access-Control-Expose-Headers"), Some(CORS_EXPOSE_HEADERS));
 
         // 503 Backend Error
         state.backend().fail.store(true, Ordering::Relaxed);
         let r503 = handle_request(&state, &format!("/v1/c/{}", hex(B256::repeat_byte(0x01))), "");
         assert_eq!(r503.status, 503);
         assert_eq!(r503.header("Access-Control-Allow-Origin"), Some("*"));
-        assert_eq!(r503.header("Access-Control-Expose-Headers"), Some("Cache-Control"));
+        assert_eq!(r503.header("Access-Control-Expose-Headers"), Some(CORS_EXPOSE_HEADERS));
     }
 
     #[test]
     fn root_status_page_and_head_json_aliases_work() {
-        let (state, acct_root, _, _, _, _, _) = make_fixture();
+        let (state, _, _, _, _, _, _) = make_fixture();
         state.set_finality_update(Bytes::from_static(br#"{"finalized":1}"#));
         state.set_optimistic_update(Bytes::from_static(br#"{"optimistic":1}"#));
         state.set_updates(Bytes::from_static(br#"{"update":1}"#));
+        state.set_latest_head(&crate::state::LatestHead {
+            slot: 105,
+            number: 42,
+            hash: B256::repeat_byte(0xab),
+            parent_hash: B256::repeat_byte(0xaa),
+            state_root: B256::repeat_byte(0xcc),
+            timestamp: 1_700_000_000,
+            committee_slot: 103,
+            committee_hash: B256::repeat_byte(0xa9),
+        });
 
         let root = handle_request(&state, "/", "");
         assert_eq!(root.status, 200);
@@ -1111,10 +1108,14 @@ mod tests {
         assert_eq!(root.header("Cache-Control"), Some(CACHE_NO_STORE));
         assert_eq!(root.header("Access-Control-Allow-Origin"), Some("*"));
         let html = String::from_utf8(root.body).unwrap();
-        assert!(html.contains("<h1>ethlight "));
+        assert!(html.contains("<h1 class=\"mark\">ethlight</h1>"));
         assert!(!html.contains("ethlight-bal"));
-        assert!(html.contains("/healthz"));
-        assert!(html.contains(&format!("/v1/a/-/{}", hex(acct_root))));
+        assert!(html.contains("/app.js"));
+
+        let app_js = handle_request(&state, "/app.js", "");
+        assert_eq!(app_js.status, 200);
+        assert_eq!(app_js.header("Content-Type"), Some(CONTENT_TYPE_JS));
+        assert!(!app_js.body.is_empty());
 
         let fin = handle_request(&state, "/head/finality.json", "");
         assert_eq!(fin.status, 200);
@@ -1124,6 +1125,13 @@ mod tests {
         let opt = handle_request(&state, "/head/optimistic.json", "");
         assert_eq!(opt.status, 200);
         assert_eq!(opt.body, br#"{"optimistic":1}"#);
+
+        let latest = handle_request(&state, "/head/latest.json", "");
+        assert_eq!(latest.status, 200);
+        assert_eq!(latest.header("Cache-Control"), Some(CACHE_LATEST));
+        let parsed: crate::state::LatestHead = serde_json::from_slice(&latest.body).unwrap();
+        assert_eq!(parsed.number, 42);
+        assert_eq!(parsed.slot, 105);
 
         let upd = handle_request(&state, "/head/updates.json", "period=1&count=1");
         assert_eq!(upd.status, 200);
@@ -1157,7 +1165,7 @@ mod tests {
         );
         assert_eq!(
             ok_resp.headers().get("access-control-expose-headers").and_then(|v| v.to_str().ok()),
-            Some("Cache-Control")
+            Some(CORS_EXPOSE_HEADERS)
         );
 
         let nf_url = format!("http://{bound}/no-such-route");
@@ -1169,7 +1177,7 @@ mod tests {
         );
         assert_eq!(
             nf_resp.headers().get("access-control-expose-headers").and_then(|v| v.to_str().ok()),
-            Some("Cache-Control")
+            Some(CORS_EXPOSE_HEADERS)
         );
 
         // Verify shutdown wakes and joins all 4 workers promptly without deadlocking.

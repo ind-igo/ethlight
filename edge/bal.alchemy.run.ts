@@ -180,7 +180,7 @@ export default Alchemy.Stack(
                     "--network",
                     "sepolia",
                     "--beacon",
-                    "https://lodestar-sepolia.chainsafe.io",
+                    "https://lodestar-sepolia.chainsafe.io,https://ethereum-sepolia-beacon-api.publicnode.com",
                     "--checkpoint",
                     "0x4d68d438925ee6d4ba003a8e6cfa9972800cbc5c52e1fdf8970296ebca9ddc44",
                     "--listen",

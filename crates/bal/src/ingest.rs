@@ -25,7 +25,7 @@
 use crate::codec::{ContractMeta, PackDepth, PackPtr, SubtreeBlob, SubtreeKey};
 use crate::config::OriginConfig;
 use crate::packs::{EpochBatch, EpochFlushReport};
-use crate::state::{BalState, BlockLayer, ReadView, StateError};
+use crate::state::{BalState, BlockLayer, LatestHead, ReadView, StateError};
 use crate::store::{FinalizedBackend, FinalizedSnapshot, ImmutableKind, ObjectStore, StoreError};
 use crate::tiered::{RebalanceReport, TieredBackend};
 use crate::trie_upd::{apply_parsed_bal, coalesce_bal, parse_bal, TrieDelta, TrieError};
@@ -38,11 +38,11 @@ use alloy_primitives::{keccak256, Bytes, B256};
 use alloy_rlp::Decodable;
 use alloy_trie::{nodes::TrieNode, Nibbles, EMPTY_ROOT_HASH};
 use ethlight_head::{
-    resolve_gloas_envelope_with, verify_gloas_envelope, verify_rlp_header, ExecutionRef,
-    FinalityAdvance as HeadFinalityAdvance, HeadState,
-    OptimisticAdvance as HeadOptimisticAdvance, VerifiedEnvelope,
+    resolve_gloas_envelope_with, verify_gloas_envelope, verify_rlp_header,
+    verify_unanchored_gloas_envelope, ExecutionRef, FinalityAdvance as HeadFinalityAdvance,
+    HeadState, OptimisticAdvance as HeadOptimisticAdvance, VerifiedEnvelope,
 };
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -65,6 +65,10 @@ pub const DEFAULT_MAX_CHAIN_WALK: usize = 256;
 
 /// Consecutive transient errors before `/healthz` reports `"degraded"`.
 const TRANSIENT_DEGRADED_THRESHOLD: u32 = 3;
+
+/// Maximum number of unsigned speculative head blocks ingested ahead of the
+/// sync-committee-verified `head.selected()` block.
+const MAX_SPECULATIVE_TIP_BLOCKS: usize = 8;
 
 /// Chunk size (in beacon slots) prefetched in parallel during two-phase catch-up.
 const FORWARD_CATCHUP_CHUNK_SLOTS: u64 = 16;
@@ -273,26 +277,49 @@ pub trait BeaconSource: Send + Sync {
 
     /// `GET /eth/v1/beacon/headers/{slot}` -> `data.root` (`404` -> `Ok(None)`).
     fn fetch_beacon_root_at_slot(&self, slot: u64) -> Result<Option<B256>, IngestError>;
+
+    /// `GET /eth/v1/beacon/execution_payload_envelopes/head` (`404` -> `Ok(None)`).
+    fn fetch_head_gloas_envelope(&self) -> Result<Option<Bytes>, IngestError> {
+        Ok(None)
+    }
 }
 
 /// Synchronous HTTP [`BeaconSource`] backed by `ureq = "3"`.
+///
+/// Supports comma-separated upstream URLs (`primary,fallback1,...`) for automatic
+/// failover on rate-limits/5xx and historical checkpoint lookups.
 #[derive(Debug, Clone)]
 pub struct HttpBeaconSource {
-    base_url: String,
+    base_urls: Vec<String>,
     timeout: Duration,
     agent: ureq::Agent,
+    fast_agent: ureq::Agent,
 }
 
 impl HttpBeaconSource {
-    /// Create a new HTTP beacon client with explicit `base_url` and request `timeout`.
+    /// Create a new HTTP beacon client with explicit `base_url` (or comma-separated URLs)
+    /// and request `timeout`.
     pub fn new(base_url: impl Into<String>, timeout: Duration) -> Self {
-        let base_url = base_url.into().trim_end_matches('/').to_owned();
+        let raw = base_url.into();
+        let mut base_urls: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if base_urls.is_empty() {
+            base_urls.push(String::new());
+        }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .timeout_global(Some(timeout))
             .build()
             .into();
-        Self { base_url, timeout, agent }
+        let fast_agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(3).min(timeout)))
+            .build()
+            .into();
+        Self { base_urls, timeout, agent, fast_agent }
     }
 
     /// Create a new HTTP beacon client with a sensible 15-second timeout.
@@ -301,22 +328,93 @@ impl HttpBeaconSource {
     }
 
     pub fn base_url(&self) -> &str {
-        &self.base_url
+        &self.base_urls[0]
     }
 
     pub fn timeout(&self) -> Duration {
         self.timeout
     }
 
-    /// Scrub `self.base_url` (which may embed path/query API keys) from any
+    /// Single-attempt, 3s-timeout bootstrap fetch for non-blocking HTTP miss resolution.
+    pub fn fetch_bootstrap_fast(&self, checkpoint: B256) -> Result<Option<Bytes>, IngestError> {
+        self.get_optional_bytes_fast(
+            &format!("/eth/v1/beacon/light_client/bootstrap/{checkpoint:#x}"),
+            true,
+        )
+    }
+
+    /// Spawn a background SSE listener against `/eth/v1/events` on the primary
+    /// beacon URL so new blocks and optimistic updates wake the ingest loop immediately.
+    pub fn spawn_sse_wakeup(
+        &self,
+        stop: Arc<AtomicBool>,
+        wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        let urls = self.base_urls.clone();
+        std::thread::Builder::new()
+            .name("ethlight-beacon-sse".into())
+            .spawn(move || {
+                use std::io::{BufRead, BufReader, Read};
+                let sse_agent: ureq::Agent = ureq::Agent::config_builder()
+                    .http_status_as_error(false)
+                    .timeout_connect(Some(Duration::from_secs(10)))
+                    .build()
+                    .into();
+                let mut url_idx = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let base = &urls[url_idx % urls.len()];
+                    if base.is_empty() {
+                        break;
+                    }
+                    let sse_url =
+                        format!("{base}/eth/v1/events?topics=head,light_client_optimistic_update");
+                    if let Ok(mut res) = sse_agent
+                        .get(&sse_url)
+                        .header("Accept", "text/event-stream")
+                        .call()
+                    {
+                        if (200..300).contains(&res.status().as_u16()) {
+                            let mut reader = BufReader::new(res.body_mut().as_reader());
+                            let mut line = String::new();
+                            while !stop.load(Ordering::Relaxed) {
+                                line.clear();
+                                match (&mut reader).take(65_536).read_line(&mut line) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {
+                                        if let Some(ev) = line.strip_prefix("event:") {
+                                            let is_head = ev.trim() == "head";
+                                            let mut g = wake.0.lock();
+                                            g.0 = true;
+                                            if is_head {
+                                                g.1 = true;
+                                            }
+                                            wake.1.notify_all();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    url_idx = url_idx.wrapping_add(1);
+                    for _ in 0..20 {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            })
+    }
+
+    /// Scrub `self.base_urls` (which may embed path/query API keys) from any
     /// transport error string before logging or returning it.
     fn redact_error(&self, verb: &str, path: &str, err: impl fmt::Display) -> IngestError {
-        let raw = err.to_string();
-        let scrubbed = if self.base_url.is_empty() {
-            raw
-        } else {
-            raw.replace(&self.base_url, "<beacon>")
-        };
+        let mut scrubbed = err.to_string();
+        for u in &self.base_urls {
+            if !u.is_empty() {
+                scrubbed = scrubbed.replace(u, "<beacon>");
+            }
+        }
         IngestError::Beacon(format!("{verb} {path}: {scrubbed}"))
     }
 
@@ -325,11 +423,17 @@ impl HttpBeaconSource {
             .ok_or_else(|| self.redact_error("GET", path, "http status: 404"))
     }
 
-    fn get_optional_bytes(&self, path: &str) -> Result<Option<Bytes>, IngestError> {
-        const MAX_ATTEMPTS: u32 = 6;
-        let url = format!("{}{path}", self.base_url);
-        for attempt in 0..MAX_ATTEMPTS {
-            match self.agent.get(&url).header("Accept", "application/json").call() {
+    /// Fast single-attempt GET (no retries or sleeps) for speculative head & HTTP miss resolvers.
+    fn get_optional_bytes_fast(
+        &self,
+        path: &str,
+        try_all_urls: bool,
+    ) -> Result<Option<Bytes>, IngestError> {
+        let count = if try_all_urls { self.base_urls.len() } else { 1 };
+        let mut last_err: Option<IngestError> = None;
+        for base in self.base_urls.iter().take(count) {
+            let url = format!("{base}{path}");
+            match self.fast_agent.get(&url).header("Accept", "application/json").call() {
                 Ok(mut res) => {
                     let status = res.status().as_u16();
                     if (200..300).contains(&status) {
@@ -341,33 +445,102 @@ impl HttpBeaconSource {
                             .map_err(|e| self.redact_error("read", path, e))?;
                         return Ok(Some(Bytes::from(vec)));
                     }
-                    if status == 404 {
+                    if status == 404 && !try_all_urls {
                         return Ok(None);
                     }
-                    let retryable = status == 429 || (500..600).contains(&status);
-                    if retryable && attempt + 1 < MAX_ATTEMPTS {
-                        let retry_after_secs = res
+                    if status != 404 {
+                        last_err = Some(self.redact_error("GET", path, format!("http status: {status}")));
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(self.redact_error("GET", path, e));
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            Err(e)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn get_optional_bytes(&self, path: &str) -> Result<Option<Bytes>, IngestError> {
+        const MAX_ATTEMPTS: u32 = 6;
+        let fallback_on_404 = path.contains("/light_client/bootstrap/")
+            || path.contains("/light_client/updates");
+        for attempt in 0..MAX_ATTEMPTS {
+            let mut last_status: Option<u16> = None;
+            let mut last_err: Option<String> = None;
+            let mut retry_after_secs: Option<u64> = None;
+            let mut saw_transient_failure = false;
+
+            for (idx, base) in self.base_urls.iter().enumerate() {
+                let url = format!("{base}{path}");
+                match self.agent.get(&url).header("Accept", "application/json").call() {
+                    Ok(mut res) => {
+                        let status = res.status().as_u16();
+                        if (200..300).contains(&status) {
+                            let vec = res
+                                .body_mut()
+                                .with_config()
+                                .limit(MAX_BEACON_BODY_BYTES)
+                                .read_to_vec()
+                                .map_err(|e| self.redact_error("read", path, e))?;
+                            return Ok(Some(Bytes::from(vec)));
+                        }
+                        if status == 404 {
+                            if (fallback_on_404 || saw_transient_failure)
+                                && idx + 1 < self.base_urls.len()
+                            {
+                                continue;
+                            }
+                            if !saw_transient_failure {
+                                return Ok(None);
+                            }
+                            continue;
+                        }
+                        last_status = Some(status);
+                        retry_after_secs = res
                             .headers()
                             .get("retry-after")
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| s.trim().parse::<u64>().ok())
                             .map(|s| s.min(10));
-                        let backoff_ms = retry_after_secs
-                            .map(|s| s.saturating_mul(1000).max(250))
-                            .unwrap_or_else(|| 250u64.saturating_mul(1u64 << attempt).min(8_000));
-                        std::thread::sleep(Duration::from_millis(backoff_ms));
-                        continue;
+                        let retryable = status == 429 || (500..600).contains(&status);
+                        if retryable {
+                            saw_transient_failure = true;
+                        } else if idx + 1 == self.base_urls.len() {
+                            return Err(self.redact_error("GET", path, format!("http status: {status}")));
+                        }
                     }
-                    return Err(self.redact_error("GET", path, format!("http status: {status}")));
-                }
-                Err(e) => {
-                    if attempt + 1 < MAX_ATTEMPTS {
-                        let backoff_ms = 250u64.saturating_mul(1u64 << attempt).min(8_000);
-                        std::thread::sleep(Duration::from_millis(backoff_ms));
-                        continue;
+                    Err(e) => {
+                        saw_transient_failure = true;
+                        last_err = Some(e.to_string());
                     }
-                    return Err(self.redact_error("GET", path, e));
                 }
+            }
+
+            if attempt + 1 < MAX_ATTEMPTS {
+                let retryable = last_status
+                    .is_none_or(|s| s == 429 || (500..600).contains(&s));
+                if !retryable {
+                    return Err(self.redact_error(
+                        "GET",
+                        path,
+                        format!("http status: {}", last_status.unwrap_or(0)),
+                    ));
+                }
+                let backoff_ms = retry_after_secs
+                    .map(|s| s.saturating_mul(1000).max(250))
+                    .unwrap_or_else(|| 250u64.saturating_mul(1u64 << attempt).min(8_000));
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                continue;
+            }
+            if let Some(s) = last_status {
+                return Err(self.redact_error("GET", path, format!("http status: {s}")));
+            }
+            if let Some(e) = last_err {
+                return Err(self.redact_error("GET", path, e));
             }
         }
         Err(self.redact_error("GET", path, "exhausted beacon retries"))
@@ -397,6 +570,10 @@ impl BeaconSource for HttpBeaconSource {
         self.get_optional_bytes(&format!(
             "/eth/v1/beacon/execution_payload_envelopes/{block_root:#x}"
         ))
+    }
+
+    fn fetch_head_gloas_envelope(&self) -> Result<Option<Bytes>, IngestError> {
+        self.get_optional_bytes_fast("/eth/v1/beacon/execution_payload_envelopes/head", false)
     }
 
     fn fetch_parent_beacon_root(&self, block_root: B256) -> Result<Option<B256>, IngestError> {
@@ -1541,6 +1718,11 @@ pub struct Ingestor<S: ObjectStore, C: BeaconSource, H: HeadTracker = HeadState>
     unpublished_finality: Option<Bytes>,
     /// Verified optimistic update awaiting publication to `/head/optimistic` once execution blocks are applied.
     unpublished_optimistic: Option<Bytes>,
+    /// Last speculative `envelopes/head` payload applied at `last_head_tip_hash`.
+    last_head_envelope_bytes: Option<Bytes>,
+    last_head_tip_hash: Option<B256>,
+    /// Bounded LRU of rejected speculative head hashes so invalid upstream tips are never re-applied.
+    rejected_speculative_hashes: VecDeque<B256>,
 }
 
 impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
@@ -1597,7 +1779,16 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             last_optimistic_bytes: None,
             unpublished_finality: None,
             unpublished_optimistic: None,
+            last_head_envelope_bytes: None,
+            last_head_tip_hash: None,
+            rejected_speculative_hashes: VecDeque::with_capacity(32),
         }
+    }
+
+    /// Override the earliest sync-committee period backfilled on startup.
+    pub fn with_initial_period(mut self, period: u64) -> Self {
+        self.initial_period = self.initial_period.min(period);
+        self
     }
 
     /// Customize beacon slot-walk and execution chain-walk limits.
@@ -1702,6 +1893,14 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         &mut self,
         env: &VerifiedEnvelope,
     ) -> Result<ApplyReport, IngestError> {
+        self.apply_envelope_with_mode(env, false)
+    }
+
+    fn apply_envelope_with_mode(
+        &mut self,
+        env: &VerifiedEnvelope,
+        speculative: bool,
+    ) -> Result<ApplyReport, IngestError> {
         let expected_bal_hash = verify_envelope_bal_hash(env)?;
 
         let view = self.state.snapshot();
@@ -1732,15 +1931,25 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
 
         // HARD INVARIANT: exact state_root match before touching BalState.
         if transition.new_state_root != env.header.state_root {
-            tracing::error!(
-                block_number = env.header.number,
-                block_hash = %env.header.hash,
-                bal_hash = %expected_bal_hash,
-                expected = %env.header.state_root,
-                computed = %transition.new_state_root,
-                touched_accounts = transition.touched_accounts.len(),
-                "HARD HALT: recomputed state_root mismatch"
-            );
+            if speculative {
+                tracing::warn!(
+                    block_number = env.header.number,
+                    block_hash = %env.header.hash,
+                    expected = %env.header.state_root,
+                    computed = %transition.new_state_root,
+                    "rejecting speculative envelope due to state_root mismatch"
+                );
+            } else {
+                tracing::error!(
+                    block_number = env.header.number,
+                    block_hash = %env.header.hash,
+                    bal_hash = %expected_bal_hash,
+                    expected = %env.header.state_root,
+                    computed = %transition.new_state_root,
+                    touched_accounts = transition.touched_accounts.len(),
+                    "HARD HALT: recomputed state_root mismatch"
+                );
+            }
             return Err(IngestError::StateRootMismatch {
                 block_number: env.header.number,
                 block_hash: env.header.hash,
@@ -1764,8 +1973,10 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         );
         self.state.push_unfinalized(layer)?;
         self.backend.set_current_block(env.header.number);
-        if let Some(slot) = env.header.slot_number {
-            self.last_applied_slot = self.last_applied_slot.max(slot);
+        if !speculative {
+            if let Some(slot) = env.header.slot_number {
+                self.last_applied_slot = self.last_applied_slot.max(slot);
+            }
         }
 
         Ok(ApplyReport {
@@ -1785,6 +1996,14 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
     pub fn apply_chain_to_tip(
         &mut self,
         envelopes: &[VerifiedEnvelope],
+    ) -> Result<ChainApplyReport, IngestError> {
+        self.apply_chain_to_tip_with_mode(envelopes, false)
+    }
+
+    fn apply_chain_to_tip_with_mode(
+        &mut self,
+        envelopes: &[VerifiedEnvelope],
+        speculative: bool,
     ) -> Result<ChainApplyReport, IngestError> {
         let view = self.state.snapshot();
         if envelopes.is_empty() {
@@ -1829,7 +2048,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         }
 
         for env in to_apply {
-            self.apply_verified_envelope(env)?;
+            self.apply_envelope_with_mode(env, speculative)?;
         }
 
         let after = self.state.snapshot();
@@ -1945,9 +2164,11 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         let view = self.state.snapshot();
         if selected.el_hash != view.tip_hash {
             if is_known_in_view(&view, selected.el_hash) {
-                self.ensure_not_behind_pending_finalized(&view, selected.el_hash)?;
-                let dropped = self.state.reorg_to(selected.el_hash)?;
-                report.reorged_blocks = dropped;
+                if !speculative_suffix_still_valid(&view, selected) {
+                    self.ensure_not_behind_pending_finalized(&view, selected.el_hash)?;
+                    let dropped = self.state.reorg_to(selected.el_hash)?;
+                    report.reorged_blocks = dropped;
+                }
             } else if self.last_applied_slot > 0
                 && selected.beacon_slot.saturating_sub(self.last_applied_slot)
                     > self.max_chain_walk as u64
@@ -2005,6 +2226,10 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 report.rebalance = rebal_report;
             }
         }
+
+        // 4b. Best-effort speculative tip extension (runs AFTER finality & S3 flush
+        //     so unsigned tip fetches can never delay finalized commits).
+        self.try_sync_speculative_head(now_unix, &mut report);
 
         // 5. Refresh `/healthz` metrics.
         self.refresh_health_metrics();
@@ -2483,13 +2708,26 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         shutdown: Arc<AtomicBool>,
         poll_interval: Duration,
     ) -> Result<(), IngestError> {
+        self.run_loop_with_wakeup(shutdown, poll_interval, None)
+    }
+
+    /// Continuous ingest loop with optional SSE `Condvar` wakeup `(woken, is_head_event)`.
+    pub fn run_loop_with_wakeup(
+        &mut self,
+        shutdown: Arc<AtomicBool>,
+        poll_interval: Duration,
+        wake: Option<Arc<(Mutex<(bool, bool)>, Condvar)>>,
+    ) -> Result<(), IngestError> {
+        let mut head_followup_pending = false;
         while !shutdown.load(Ordering::Relaxed) {
             let now_unix = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()
                 .map(|d| d.as_secs());
+            let mut applied_this_poll = 0usize;
             match self.poll_once(now_unix) {
                 Ok(report) => {
+                    applied_this_poll = report.applied_blocks;
                     if self.consecutive_transient_errors > 0 {
                         self.consecutive_transient_errors = 0;
                         self.state.update_health_metrics(|m| {
@@ -2531,11 +2769,42 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 }
             }
 
-            let mut remaining = poll_interval;
-            while !remaining.is_zero() && !shutdown.load(Ordering::Relaxed) {
-                let step = remaining.min(Duration::from_millis(50));
-                std::thread::sleep(step);
-                remaining = remaining.saturating_sub(step);
+            let wait_dur = if head_followup_pending && applied_this_poll == 0 {
+                head_followup_pending = false;
+                Duration::from_millis(900).min(poll_interval)
+            } else {
+                head_followup_pending = false;
+                poll_interval
+            };
+
+            if let Some(ref pair) = wake {
+                let mut remaining = wait_dur;
+                while !remaining.is_zero() && !shutdown.load(Ordering::Relaxed) {
+                    let step = remaining.min(Duration::from_millis(100));
+                    let mut g = pair.0.lock();
+                    if !g.0 {
+                        let _ = pair.1.wait_for(&mut g, step);
+                    }
+                    if g.0 {
+                        let is_head = g.1;
+                        *g = (false, false);
+                        drop(g);
+                        if is_head {
+                            head_followup_pending = true;
+                        }
+                        // Rate-floor SSE wakeups to at most ~4/sec even on bursty streams.
+                        std::thread::sleep(Duration::from_millis(250));
+                        break;
+                    }
+                    remaining = remaining.saturating_sub(step);
+                }
+            } else {
+                let mut remaining = wait_dur;
+                while !remaining.is_zero() && !shutdown.load(Ordering::Relaxed) {
+                    let step = remaining.min(Duration::from_millis(50));
+                    std::thread::sleep(step);
+                    remaining = remaining.saturating_sub(step);
+                }
             }
         }
 
@@ -2659,31 +2928,272 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         Ok(WalkOutcome::ExceededMaxWalk)
     }
 
+    /// Best-effort speculative tip sync from `/eth/v1/beacon/execution_payload_envelopes/head`.
+    ///
+    /// - Never rolls back `self.head.selected().el_hash` or any finalized block.
+    /// - Caps speculative extension strictly to `<= MAX_SPECULATIVE_TIP_BLOCKS` blocks
+    ///   above `selected.el_hash`, each carrying `slot_number >= selected.beacon_slot`.
+    /// - Never propagates errors to `poll_once`, so an invalid/corrupted unsigned
+    ///   upstream envelope cannot halt or degrade the origin.
+    fn try_sync_speculative_head(&mut self, now_unix: Option<u64>, report: &mut PollReport) {
+        let selected = self.head.selected();
+        if selected.embedded.is_some() {
+            return;
+        }
+        let view = self.state.snapshot();
+        if !is_known_in_view(&view, selected.el_hash) {
+            return;
+        }
+
+        let head_bytes = match self.beacon.fetch_head_gloas_envelope() {
+            Ok(Some(b)) => b,
+            Ok(None) | Err(_) => return,
+        };
+        if self.last_head_envelope_bytes.as_ref() == Some(&head_bytes)
+            && self.last_head_tip_hash == Some(view.tip_hash)
+        {
+            return;
+        }
+
+        let head_env = match verify_unanchored_gloas_envelope(&head_bytes) {
+            Ok(env) => env,
+            Err(e) => {
+                tracing::warn!(error = %e, "ignoring malformed speculative head envelope");
+                return;
+            }
+        };
+        let head_hash = head_env.header.hash;
+        if self.rejected_speculative_hashes.contains(&head_hash) {
+            return;
+        }
+        let Some(head_slot) = head_env.header.slot_number else {
+            return;
+        };
+        let max_slot = selected
+            .beacon_slot
+            .saturating_add(MAX_SPECULATIVE_TIP_BLOCKS as u64);
+        if head_slot < selected.beacon_slot || head_slot > max_slot {
+            return;
+        }
+        if let Some(now) = now_unix {
+            if head_env.header.timestamp > now.saturating_add(24) {
+                return;
+            }
+        }
+        if is_known_in_view(&view, head_hash) {
+            self.last_head_envelope_bytes = Some(head_bytes);
+            self.last_head_tip_hash = Some(view.tip_hash);
+            return;
+        }
+
+        let mut chain_desc = vec![head_env];
+        while !is_known_in_view(&view, chain_desc.last().unwrap().header.parent_hash) {
+            if chain_desc.len() >= MAX_SPECULATIVE_TIP_BLOCKS {
+                tracing::debug!(
+                    head_slot,
+                    selected_slot = selected.beacon_slot,
+                    "speculative head exceeds max_speculative_tip_blocks; waiting for optimistic_update"
+                );
+                return;
+            }
+            let tail = chain_desc.last().unwrap();
+            let cur_beacon_root = tail.parent_beacon_block_root;
+            let cur_el_hash = tail.header.parent_hash;
+            if self.rejected_speculative_hashes.contains(&cur_el_hash) {
+                return;
+            }
+            let parent_env = match resolve_gloas_envelope_with(
+                cur_beacon_root,
+                cur_el_hash,
+                self.max_slot_walk,
+                |root| {
+                    self.beacon
+                        .fetch_gloas_envelope(root)
+                        .map(|opt| opt.map(|b| b.to_vec()))
+                        .map_err(|e| e.to_string())
+                },
+                |root| {
+                    self.beacon
+                        .fetch_parent_beacon_root(root)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("missing beacon header for {root:#x}"))
+                },
+            ) {
+                Ok(env) => env,
+                Err(e) => {
+                    tracing::debug!(error = %e, "could not walk speculative head back to known view");
+                    return;
+                }
+            };
+            if !parent_env
+                .header
+                .slot_number
+                .is_some_and(|s| s >= selected.beacon_slot && s <= max_slot)
+            {
+                return;
+            }
+            chain_desc.push(parent_env);
+        }
+
+        let ancestor = chain_desc.last().unwrap().header.parent_hash;
+        let Some(existing_above) = depth_above_selected(&view, ancestor, selected.el_hash) else {
+            // `ancestor` would reorg away `selected.el_hash` — refuse!
+            return;
+        };
+        if existing_above + chain_desc.len() > MAX_SPECULATIVE_TIP_BLOCKS {
+            return;
+        }
+
+        chain_desc.reverse();
+        match self.apply_chain_to_tip_with_mode(&chain_desc, true) {
+            Ok(applied) => {
+                report.applied_blocks += applied.applied_blocks;
+                report.reorged_blocks += applied.reorged_blocks;
+                self.last_head_envelope_bytes = Some(head_bytes);
+                self.last_head_tip_hash = Some(applied.tip_hash);
+            }
+            Err(e) => {
+                if self.rejected_speculative_hashes.len() >= 32 {
+                    self.rejected_speculative_hashes.pop_front();
+                }
+                self.rejected_speculative_hashes.push_back(head_hash);
+                tracing::warn!(error = %e, %head_hash, "ignoring invalid speculative head chain");
+            }
+        }
+    }
+
     fn refresh_health_metrics(&self) {
         let nvme_stats = self.backend.nvme().stats();
         let pacer_stats = self.backend.packs().pacer_stats();
-        let tip_slot = self.head.beacon_slot();
+        let committee_slot = self.head.beacon_slot();
+        let committee_hash = self.head.selected().el_hash;
         let finalized_slot = self.head.finalized().beacon_slot;
         let view = self.state.snapshot();
-        let lag_blocks = if view.tip_hash == self.head.selected().el_hash {
+
+        let (tip_hdr_slot, tip_timestamp, tip_parent_hash) =
+            if let Some(top) = view.unfinalized.first() {
+                let parsed = verify_rlp_header(&top.raw_header, top.hash).ok();
+                (
+                    parsed.as_ref().and_then(|h| h.slot_number),
+                    parsed.as_ref().map_or(0, |h| h.timestamp),
+                    top.parent_hash,
+                )
+            } else {
+                let parsed = self
+                    .state
+                    .get_header(&view.tip_hash)
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| verify_rlp_header(&raw, view.tip_hash).ok());
+                (
+                    parsed.as_ref().and_then(|h| h.slot_number),
+                    parsed.as_ref().map_or(0, |h| h.timestamp),
+                    parsed.as_ref().map_or(B256::ZERO, |h| h.parent_hash),
+                )
+            };
+
+        let tip_slot = tip_hdr_slot.unwrap_or(0).max(committee_slot);
+        let lag_blocks = if is_known_in_view(&view, committee_hash) {
             0
         } else {
-            tip_slot.saturating_sub(self.last_applied_slot)
+            committee_slot.saturating_sub(self.last_applied_slot)
         };
         let (store_gets, store_puts, store_errors) = self.backend.s3_stats().unwrap_or((0, 0, 0));
         let s3_gets = store_gets.max(pacer_stats.total_requests);
         let s3_puts = store_puts.max(self.s3_puts);
         let s3_errors = store_errors.max(self.s3_errors);
+        let nvme_bytes = nvme_stats
+            .pinned_bytes
+            .saturating_add(nvme_stats.acct_lru_bytes)
+            .saturating_add(nvme_stats.cold_stor_lru_bytes);
+        let r2_bytes: u64 = self
+            .backend
+            .packs()
+            .manifest()
+            .active_packs
+            .iter()
+            .filter(|p| p.retired_at_epoch.is_none())
+            .map(|p| p.total_bytes)
+            .sum();
 
         self.state.update_health_metrics(|m| {
             m.tip_slot = tip_slot;
             m.finalized_slot = finalized_slot;
+            m.committee_slot = committee_slot;
+            m.committee_hash = committee_hash;
             m.lag_blocks = lag_blocks;
             m.pinned_contracts = nvme_stats.pinned_contracts;
             m.s3_gets = s3_gets;
             m.s3_puts = s3_puts;
             m.s3_errors = s3_errors;
+            m.nvme_bytes = nvme_bytes;
+            m.r2_bytes = r2_bytes;
         });
+
+        self.state.set_latest_head(&LatestHead {
+            slot: tip_hdr_slot.unwrap_or(committee_slot),
+            number: view.tip_number,
+            hash: view.tip_hash,
+            parent_hash: tip_parent_hash,
+            state_root: view.tip_state_root(),
+            timestamp: tip_timestamp,
+            committee_slot,
+            committee_hash,
+        });
+    }
+}
+
+/// Returns `true` if every layer in `view.unfinalized` strictly newer than
+/// `selected.el_hash` is a valid Gloas speculative block (`slot_number >= selected.beacon_slot`)
+/// within `MAX_SPECULATIVE_TIP_BLOCKS`.
+fn speculative_suffix_still_valid(view: &ReadView, selected: ExecutionRef) -> bool {
+    if selected.embedded.is_some() {
+        return false;
+    }
+    let above: &[Arc<BlockLayer>] = if selected.el_hash == view.finalized_hash {
+        &view.unfinalized[..]
+    } else if let Some(idx) = view.unfinalized.iter().position(|l| l.hash == selected.el_hash) {
+        &view.unfinalized[..idx]
+    } else {
+        return false;
+    };
+    if above.is_empty() {
+        return true;
+    }
+    if above.len() > MAX_SPECULATIVE_TIP_BLOCKS {
+        return false;
+    }
+    above.iter().all(|l| {
+        verify_rlp_header(&l.raw_header, l.hash)
+            .ok()
+            .and_then(|h| h.slot_number)
+            .is_some_and(|s| s >= selected.beacon_slot)
+    })
+}
+
+/// If `ancestor` is at or above `selected_hash` in `view`, returns `Some(depth)`
+/// where `depth` is the number of blocks between `selected_hash` and `ancestor`
+/// (`0` when `ancestor == selected_hash`). Returns `None` if reorging to
+/// `ancestor` would drop `selected_hash`.
+fn depth_above_selected(
+    view: &ReadView,
+    ancestor: B256,
+    selected_hash: B256,
+) -> Option<usize> {
+    if ancestor == selected_hash {
+        return Some(0);
+    }
+    if selected_hash == view.finalized_hash {
+        let anc_idx = view.unfinalized.iter().position(|l| l.hash == ancestor)?;
+        return Some(view.unfinalized.len() - anc_idx);
+    }
+    let sel_idx = view.unfinalized.iter().position(|l| l.hash == selected_hash)?;
+    let anc_idx = view.unfinalized.iter().position(|l| l.hash == ancestor)?;
+    // `view.unfinalized` is newest-first: `anc_idx < sel_idx` means `ancestor` is newer than `selected_hash`.
+    if anc_idx < sel_idx {
+        Some(sel_idx - anc_idx)
+    } else {
+        None
     }
 }
 
@@ -3158,6 +3668,7 @@ mod tests {
     struct MockBeaconInner {
         finality: Bytes,
         optimistic: Bytes,
+        head_envelope: Option<Bytes>,
         envelopes: HashMap<B256, Bytes>,
         parents: HashMap<B256, B256>,
         slot_roots: HashMap<u64, B256>,
@@ -3175,6 +3686,10 @@ mod tests {
             let mut g = self.inner.lock();
             g.finality = finality;
             g.optimistic = optimistic;
+        }
+
+        fn set_head_envelope(&self, env: Option<Bytes>) {
+            self.inner.lock().head_envelope = env;
         }
 
         fn insert_envelope(&self, beacon_root: B256, parent_beacon_root: B256, json: Bytes) {
@@ -3246,6 +3761,10 @@ mod tests {
 
         fn fetch_gloas_envelope(&self, block_root: B256) -> Result<Option<Bytes>, IngestError> {
             Ok(self.inner.lock().envelopes.get(&block_root).cloned())
+        }
+
+        fn fetch_head_gloas_envelope(&self) -> Result<Option<Bytes>, IngestError> {
+            Ok(self.inner.lock().head_envelope.clone())
         }
 
         fn fetch_parent_beacon_root(&self, block_root: B256) -> Result<Option<B256>, IngestError> {
@@ -5180,5 +5699,111 @@ mod tests {
         assert_eq!(opt_calls.load(Ordering::Relaxed), 1, "identical optimistic must skip re-verification");
         assert_eq!(state.head_files.read().finality.as_ref(), Some(&fin_json));
         assert_eq!(state.head_files.read().optimistic.as_ref(), Some(&opt_json));
+    }
+
+    #[test]
+    fn speculative_head_tracks_latest_slots_and_drops_withheld_orphans() {
+        let dir = tempdir().unwrap();
+        let cfg = test_config(8);
+        let mem = Arc::new(MemObjectStore::new());
+        let packs = Arc::new(PackStore::new_sparse(Arc::clone(&mem), cfg.clone()));
+        let nvme = Arc::new(
+            NvmeTier::open(dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap(),
+        );
+        let backend = Arc::new(TieredBackend::new(nvme, packs));
+
+        let genesis_hash = B256::repeat_byte(0x01);
+        let genesis_beacon = B256::repeat_byte(0x10);
+        let state = Arc::new(BalState::new(
+            Arc::clone(&backend),
+            cfg.clone(),
+            genesis_view(genesis_hash),
+        ));
+        let beacon = MockBeaconSource::default();
+        let head = MockHeadTracker::new(genesis_hash, 100, genesis_beacon);
+        let mut ingestor =
+            Ingestor::new(head, Arc::clone(&backend), Arc::clone(&state), beacon.clone(), cfg);
+
+        let alice = Address::repeat_byte(0xaa);
+        let mut ref_state = RefState::new();
+
+        // Block 1 (slot 101) is sync-committee signed via optimistic_update at slot 102.
+        let bal1 = vec![AccountChanges {
+            address: alice,
+            balance_changes: vec![BalanceChange::new(bai(1), U256::from(100))],
+            ..Default::default()
+        }];
+        let root1 = ref_state.apply(&bal1);
+        let b1 = B256::repeat_byte(0x21);
+        let (h1, j1, _) =
+            build_gloas_envelope_json(1, genesis_hash, root1, 101, &encode_bal(&bal1), b1, genesis_beacon);
+        beacon.insert_envelope(b1, genesis_beacon, j1);
+
+        // Speculative Block 2 (slot 102) and Block 3 (slot 103) are ahead of the sync committee!
+        let bal2 = vec![AccountChanges {
+            address: alice,
+            balance_changes: vec![BalanceChange::new(bai(1), U256::from(200))],
+            ..Default::default()
+        }];
+        let root2 = ref_state.apply(&bal2);
+        let b2 = B256::repeat_byte(0x22);
+        let (h2, j2, _) = build_gloas_envelope_json(2, h1, root2, 102, &encode_bal(&bal2), b2, b1);
+        beacon.insert_envelope(b2, b1, j2);
+
+        let bal3 = vec![AccountChanges {
+            address: alice,
+            balance_changes: vec![BalanceChange::new(bai(1), U256::from(300))],
+            ..Default::default()
+        }];
+        let root3 = ref_state.apply(&bal3);
+        let b3 = B256::repeat_byte(0x23);
+        let (h3, j3, _) = build_gloas_envelope_json(3, h2, root3, 103, &encode_bal(&bal3), b3, b2);
+        beacon.insert_envelope(b3, b2, j3.clone());
+        beacon.set_head_envelope(Some(j3));
+
+        // Poll 1: committee is at Block 1 (slot 102), while `envelopes/head` is at Block 3 (slot 103).
+        let fin_1 = MockHeadTracker::encode_finality(100, genesis_beacon, genesis_hash, 102, b1, h1);
+        let opt_1 = MockHeadTracker::encode_optimistic(102, b1, h1);
+        beacon.set_heads(fin_1.clone(), opt_1);
+
+        let poll1 = ingestor.poll_once(None).unwrap();
+        assert_eq!(poll1.tip_number, 3);
+        assert_eq!(poll1.tip_hash, h3);
+        assert_eq!(poll1.reorged_blocks, 0);
+        assert_eq!(
+            verify_account_via_tiles(&state, root3, alice).unwrap().balance,
+            U256::from(300)
+        );
+        let latest: LatestHead =
+            serde_json::from_slice(state.head_files.read().latest.as_ref().unwrap()).unwrap();
+        assert_eq!(latest.number, 3);
+        assert_eq!(latest.slot, 103);
+        assert_eq!(latest.committee_hash, h1);
+        assert_eq!(state.health_status().lag_blocks, 0);
+        assert_eq!(state.health_status().tip_slot, 103);
+
+        // Poll 2: committee advances to Block 2 (slot 103). Speculative Block 3 (slot 103 >= 103)
+        // must remain intact with ZERO reorg!
+        let opt_2 = MockHeadTracker::encode_optimistic(103, b2, h2);
+        beacon.set_heads(fin_1.clone(), opt_2);
+        let poll2 = ingestor.poll_once(None).unwrap();
+        assert_eq!(poll2.tip_number, 3);
+        assert_eq!(poll2.tip_hash, h3);
+        assert_eq!(poll2.reorged_blocks, 0);
+        assert_eq!(poll2.applied_blocks, 0);
+
+        // Poll 3: Suppose Block 3 (slot 103) was actually withheld/orphaned in slot 104,
+        // so committee at slot 105 signs slot 104 with `execution_block_hash == h2`!
+        // Because Block 3 has `slot_number = 103 < 104`, it must be dropped cleanly.
+        beacon.set_head_envelope(None);
+        let b4_empty = B256::repeat_byte(0x24);
+        beacon.insert_empty_slot(b4_empty, b2);
+        let opt_3 = MockHeadTracker::encode_optimistic(104, b4_empty, h2);
+        beacon.set_heads(fin_1, opt_3);
+
+        let poll3 = ingestor.poll_once(None).unwrap();
+        assert_eq!(poll3.tip_number, 2);
+        assert_eq!(poll3.tip_hash, h2);
+        assert_eq!(poll3.reorged_blocks, 1);
     }
 }

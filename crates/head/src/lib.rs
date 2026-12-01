@@ -23,8 +23,8 @@
 pub mod header;
 
 pub use header::{
-    resolve_gloas_envelope_with, verify_gloas_envelope, verify_rlp_header, VerifiedEnvelope,
-    VerifiedExecutionHeader,
+    resolve_gloas_envelope_with, verify_gloas_envelope, verify_rlp_header,
+    verify_unanchored_gloas_envelope, VerifiedEnvelope, VerifiedExecutionHeader,
 };
 
 use alloy_primitives::{fixed_bytes, B256};

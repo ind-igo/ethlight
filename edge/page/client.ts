@@ -166,7 +166,12 @@ export class Client {
   nodes = new Map<string, Uint8Array>();
   /** Metadata for every tile root fetched, so warm walks still report tile hops. */
   tileMeta = new Map<string, { bytes: number; nodes: number }>();
-  constructor(private get: (path: string) => Promise<{ body: Uint8Array; cache: string }>) {}
+  /** `blockQuery` adds `?block=<hash>` to tile URLs, which a recorded origin
+   *  needs to pick its answer; a live node is asked by hash alone. */
+  constructor(
+    private get: (path: string) => Promise<{ body: Uint8Array; cache: string }>,
+    private blockQuery = true,
+  ) {}
 
   private async read(
     root: string,
@@ -196,7 +201,12 @@ export class Client {
               at: hop.at,
               hash: hop.hash,
               path: hit.f.path,
-              source: hit.f.cache === "HIT" ? "edge" : "origin",
+              source:
+                hit.f.cache === "BROWSER"
+                  ? "local"
+                  : hit.f.cache === "HIT" || hit.f.cache === "STALE" || hit.f.cache === "REVALIDATED"
+                    ? "edge"
+                    : "origin",
               shared: hit.shared,
               bytes: hit.f.bytes,
               ms: hit.f.ms,
@@ -254,15 +264,16 @@ export class Client {
     const owner = keccak(unhex(addr));
     const seen: Fetched[] = [];
     const steps: Step[] = [];
-    const acct = await this.read(b.stateRoot, nibbles(unhex(owner)), "a", (at, h) => `/v1/a/${prefix(at)}/${h}?block=${b.hash}`, seen, steps);
+    const q = this.blockQuery ? `?block=${b.hash}` : "";
+    const acct = await this.read(b.stateRoot, nibbles(unhex(owner)), "a", (at, h) => `/v1/a/${prefix(at)}/${h}${q}`, seen, steps);
     if (acct.kind === "absent") return { value: "absent", raw: null as bigint | null, seen, steps, owner };
     if (acct.kind !== "present") throw new Error("unreachable");
-    const [nonce, balance, storageRoot] = items(acct.value).map((x) => x.body);
+    const [nonce, balance, storageRoot, codeHash] = items(acct.value).map((x) => x.body);
     const bal = int(balance);
     const sRoot = hex(storageRoot);
-    if (!slot) return { value: `${bal} wei, nonce ${int(nonce)}`, balance: bal, raw: bal, storageRoot: sRoot, seen, steps, owner };
+    if (!slot) return { value: `${bal} wei, nonce ${int(nonce)}`, balance: bal, nonce: int(nonce), codeHash: hex(codeHash), raw: bal, storageRoot: sRoot, seen, steps, owner };
     const k = nibbles(unhex(keccak(unhex(slot.replace(/^0x/, "").padStart(64, "0")))));
-    const s = await this.read(sRoot, k, "s", (at, h) => `/v1/s/${owner}/${prefix(at)}/${h}?block=${b.hash}`, seen, steps);
+    const s = await this.read(sRoot, k, "s", (at, h) => `/v1/s/${owner}/${prefix(at)}/${h}${q}`, seen, steps);
     // The leaf holds the slot's value RLP-encoded.
     const v = s.kind === "present" ? int(item(s.value, 0).body) : 0n;
     return { value: `0x${v.toString(16)}`, raw: v, storageRoot: sRoot, seen, steps, owner, slotKey: k };

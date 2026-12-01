@@ -9,7 +9,7 @@ use ethlight_bal::ingest::{BeaconSource, HttpBeaconSource, Ingestor};
 use ethlight_bal::nvme::NvmeTier;
 use ethlight_bal::packs::PackStore;
 use ethlight_bal::s3::{S3ClientConfig, S3ObjectStore};
-use ethlight_bal::state::{BalState, ReadView};
+use ethlight_bal::state::{BalState, BootstrapResolve, HeadMissResolver, ReadView};
 use ethlight_bal::store::FinalizedBackend;
 use ethlight_bal::tiered::TieredBackend;
 use ethlight_bal::OriginConfig;
@@ -68,7 +68,7 @@ enum Command {
         /// (prefer `ETHLIGHT_ORIGIN_SECRET` env var to avoid exposing secrets in `ps`).
         #[arg(long)]
         origin_secret: Option<String>,
-        /// Poll interval in seconds for the beacon sync loop.
+        /// Poll interval in seconds for the beacon sync loop (SSE events wake earlier).
         #[arg(long, default_value_t = 4)]
         poll_secs: u64,
         /// Use sparse account pointer table (recommended for Sepolia/testnets; false = dense 201 MiB table for mainnet).
@@ -376,6 +376,41 @@ fn try_persist_latest_checkpoint<B: FinalizedBackend>(
     }
 }
 
+struct BeaconHeadResolver {
+    net: Network,
+    beacon: HttpBeaconSource,
+    /// Single-flight + 500 ms cooldown so unauthenticated `/head/bootstrap/<cp>`
+    /// misses can never stall HTTP worker threads or burn upstream rate limits.
+    gate: parking_lot::Mutex<Option<std::time::Instant>>,
+}
+
+impl HeadMissResolver for BeaconHeadResolver {
+    fn resolve_bootstrap(&self, checkpoint: B256) -> BootstrapResolve {
+        let Some(mut last) = self.gate.try_lock() else {
+            return BootstrapResolve::Busy;
+        };
+        if let Some(prev) = *last {
+            if prev.elapsed() < Duration::from_millis(500) {
+                return BootstrapResolve::Busy;
+            }
+        }
+        *last = Some(std::time::Instant::now());
+        match self.beacon.fetch_bootstrap_fast(checkpoint) {
+            Ok(Some(json)) => {
+                if HeadState::from_bootstrap(self.net, checkpoint, &json, Some(now_unix_secs()))
+                    .is_ok()
+                {
+                    BootstrapResolve::Found(json)
+                } else {
+                    BootstrapResolve::NotFound
+                }
+            }
+            Ok(None) => BootstrapResolve::NotFound,
+            Err(_) => BootstrapResolve::Busy,
+        }
+    }
+}
+
 fn register_shutdown_signals(shutdown: &Arc<AtomicBool>) -> Result<(), String> {
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(shutdown))
         .map_err(|e| format!("register SIGINT handler: {e}"))?;
@@ -674,6 +709,14 @@ fn run() -> Result<(), String> {
                     tracing::warn!(error = %e, "failed persisting initial beacon checkpoint");
                 }
             }
+            if let Err(e) = state.enable_head_persistence(&nvme_dir.join("head")) {
+                tracing::warn!(error = %e, "failed enabling NVMe head cache persistence");
+            }
+            state.set_head_resolver(Arc::new(BeaconHeadResolver {
+                net,
+                beacon: beacon_client.clone(),
+                gate: parking_lot::Mutex::new(None),
+            }));
             state.set_bootstrap(active_cp, bootstrap_json);
 
             if origin_secret.as_deref().is_some_and(|s| !s.is_empty()) {
@@ -732,13 +775,31 @@ fn run() -> Result<(), String> {
                 })
                 .map_err(|e| format!("spawn checkpoint persister thread: {e}"))?;
 
+            let sse_stop = Arc::new(AtomicBool::new(false));
+            let sse_wake = Arc::new((parking_lot::Mutex::new((false, false)), parking_lot::Condvar::new()));
+            let sse_handle = match beacon_client.spawn_sse_wakeup(
+                Arc::clone(&sse_stop),
+                Arc::clone(&sse_wake),
+            ) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    tracing::warn!(error = %e, "failed spawning beacon SSE wakeup thread; falling back to polling");
+                    None
+                }
+            };
+
             let mut ingestor =
                 Ingestor::new(head, backend, Arc::clone(&state), beacon_client, origin_cfg);
-            let loop_res =
-                ingestor.run_loop(Arc::clone(&shutdown), Duration::from_secs(poll_secs.max(1)));
+            let loop_res = ingestor.run_loop_with_wakeup(
+                Arc::clone(&shutdown),
+                Duration::from_secs(poll_secs.max(1)),
+                Some(sse_wake),
+            );
 
+            sse_stop.store(true, Ordering::Relaxed);
             persister_stop.store(true, Ordering::Relaxed);
             let _ = persister_handle.join();
+            let _ = sse_handle;
 
             if let Err(ref e) = loop_res {
                 state.update_health_metrics(|m| {

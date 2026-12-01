@@ -1,10 +1,11 @@
 // Pure-TypeScript Ethereum beacon light-client verifier using @noble/curves
 // (BLS12-381) and @noble/hashes (SHA-256). Verifies bootstrap → period updates
-// → finality update from a single trusted beacon checkpoint root, with zero WASM.
+// → a finality or optimistic update from one trusted beacon checkpoint root,
+// with zero WASM. The rules mirror crates/head (and helios-consensus-core).
 
 import { bls12_381 } from "@noble/curves/bls12-381.js";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { hex, unhex } from "./client.ts";
+import { header, hex, unhex, type Block } from "./client.ts";
 
 export type VerifiedHead = {
   number: number;
@@ -20,32 +21,58 @@ export type VerifiedHead = {
   cache: { bootstrap: string; updates: string; finality: string };
 };
 
-const GENESIS_TIME = 1_606_824_023;
-const GENESIS_VALIDATORS_ROOT = unhex("4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95");
+export type Network = {
+  genesisTime: number;
+  genesisValidatorsRoot: Uint8Array;
+  /** Fork name, activation epoch and version, newest first. */
+  forks: [name: string, epoch: number, version: number[]][];
+};
+
+export const MAINNET: Network = {
+  genesisTime: 1_606_824_023,
+  genesisValidatorsRoot: unhex("4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95"),
+  forks: [
+    ["fulu", 411_392, [6, 0, 0, 0]],
+    ["electra", 364_032, [5, 0, 0, 0]],
+    ["deneb", 269_568, [4, 0, 0, 0]],
+    ["capella", 194_048, [3, 0, 0, 0]],
+    ["bellatrix", 144_896, [2, 0, 0, 0]],
+    ["altair", 74_240, [1, 0, 0, 0]],
+    ["genesis", 0, [0, 0, 0, 0]],
+  ],
+};
+
+export const SEPOLIA: Network = {
+  genesisTime: 1_655_733_600,
+  genesisValidatorsRoot: unhex("d8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078"),
+  forks: [
+    ["gloas", 353_024, [0x90, 0, 0, 0x76]],
+    ["fulu", 272_640, [0x90, 0, 0, 0x75]],
+    ["electra", 222_464, [0x90, 0, 0, 0x74]],
+    ["deneb", 132_608, [0x90, 0, 0, 0x73]],
+    ["capella", 56_832, [0x90, 0, 0, 0x72]],
+    ["bellatrix", 100, [0x90, 0, 0, 0x71]],
+    ["altair", 50, [0x90, 0, 0, 0x70]],
+    ["genesis", 0, [0x90, 0, 0, 0x69]],
+  ],
+};
+
 const DOMAIN_SYNC_COMMITTEE = new Uint8Array([7, 0, 0, 0]);
 const ETH_BLS_DST = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 const SYNC_COMMITTEE_SIZE = 512;
 const SLOTS_PER_EPOCH = 32;
 const SLOTS_PER_SYNC_PERIOD = 8192;
+const period = (slot: number) => Math.floor(slot / SLOTS_PER_SYNC_PERIOD);
 
-// Mainnet fork schedule (descending by activation epoch).
-const ELECTRA_EPOCH = 364_032;
-const DENEB_EPOCH = 269_568;
-const CAPELLA_EPOCH = 194_048;
-const FORKS: [number, Uint8Array][] = [
-  [411_392, new Uint8Array([6, 0, 0, 0])], // fulu
-  [364_032, new Uint8Array([5, 0, 0, 0])], // electra
-  [269_568, new Uint8Array([4, 0, 0, 0])], // deneb
-  [194_048, new Uint8Array([3, 0, 0, 0])], // capella
-  [144_896, new Uint8Array([2, 0, 0, 0])], // bellatrix
-  [74_240, new Uint8Array([1, 0, 0, 0])], // altair
-  [0, new Uint8Array([0, 0, 0, 0])], // genesis
-];
+/** Whether `fork` is active at `slot` (never, on a network that hasn't scheduled it). */
+function since(net: Network, slot: number, fork: string): boolean {
+  const f = net.forks.find(([name]) => name === fork);
+  return f !== undefined && Math.floor(slot / SLOTS_PER_EPOCH) >= f[1];
+}
 
-function forkVersionForSlot(slot: number): Uint8Array {
+function forkVersionForSlot(net: Network, slot: number): Uint8Array {
   const epoch = Math.floor(slot / SLOTS_PER_EPOCH);
-  for (const [e, v] of FORKS) if (epoch >= e) return v;
-  return FORKS.at(-1)![1];
+  return new Uint8Array((net.forks.find(([, e]) => epoch >= e) ?? net.forks.at(-1)!)[2]);
 }
 
 // ---- SSZ merkleization primitives ------------------------------------------
@@ -178,7 +205,10 @@ type ExecutionHeaderJson = {
 
 type LightClientHeaderJson = {
   beacon: BeaconHeaderJson;
+  /** Before Gloas: the execution payload header itself. */
   execution?: ExecutionHeaderJson;
+  /** From Gloas: only the settled execution block's hash. */
+  execution_block_hash?: string;
   execution_branch?: string[];
 };
 
@@ -232,7 +262,7 @@ function beaconHeaderRoot(h: BeaconHeaderJson): Uint8Array {
   ]);
 }
 
-function executionHeaderRoot(e: ExecutionHeaderJson, slot: number): Uint8Array {
+function executionHeaderRoot(net: Network, e: ExecutionHeaderJson, slot: number): Uint8Array {
   const bloom = unhex(e.logs_bloom);
   if (bloom.length !== 256) throw new Error("execution: logs_bloom must be 256 bytes");
   const fields: Uint8Array[] = [
@@ -251,12 +281,11 @@ function executionHeaderRoot(e: ExecutionHeaderJson, slot: number): Uint8Array {
     bytesFixedChunk(unhex(e.block_hash), 32),
     bytesFixedChunk(unhex(e.transactions_root), 32),
   ];
-  const epoch = Math.floor(slot / SLOTS_PER_EPOCH);
-  if (epoch >= CAPELLA_EPOCH) {
+  if (since(net, slot, "capella")) {
     if (e.withdrawals_root === undefined) throw new Error("execution: missing Capella withdrawals_root");
     fields.push(bytesFixedChunk(unhex(e.withdrawals_root), 32));
   }
-  if (epoch >= DENEB_EPOCH) {
+  if (since(net, slot, "deneb")) {
     if (e.blob_gas_used === undefined || e.excess_blob_gas === undefined) {
       throw new Error("execution: missing Deneb blob gas fields");
     }
@@ -280,20 +309,38 @@ function syncCommitteeRoot(sc: SyncCommitteeJson): Uint8Array {
   return merkleize([pubkeysRoot, aggRoot]);
 }
 
-function verifyExecutionBranch(h: LightClientHeaderJson, label: string): ExecutionHeaderJson {
-  if (!h.execution || !h.execution_branch) throw new Error(`${label}: missing execution payload header`);
+/** What a signed header says about execution: a block hash, and before Gloas
+ *  the block's fields too. */
+type Execution = { hash: string; block?: Block };
+
+function verifyExecutionBranch(net: Network, h: LightClientHeaderJson, label: string): Execution {
   const slot = Number(h.beacon.slot);
-  const leaf = executionHeaderRoot(h.execution, slot);
   const bodyRoot = bytesFixedChunk(unhex(h.beacon.body_root), 32);
+  if (since(net, slot, "gloas")) {
+    // The header proves only the settled execution block hash (the signed
+    // bid's parent_block_hash); the block itself is fetched and hashed after.
+    if (!h.execution_block_hash || !h.execution_branch) throw new Error(`${label}: missing execution block hash`);
+    const leaf = bytesFixedChunk(unhex(h.execution_block_hash), 32);
+    if (!isValidMerkleBranch(leaf, h.execution_branch, 11, 808, bodyRoot)) {
+      throw new Error(`${label}: invalid execution block hash proof`);
+    }
+    return { hash: hex(leaf) };
+  }
+  if (!h.execution || !h.execution_branch) throw new Error(`${label}: missing execution payload header`);
+  const e = h.execution;
   // Execution payload is field 9 of BeaconBlockBody -> gindex 25 (depth 4, index 9).
-  if (!isValidMerkleBranch(leaf, h.execution_branch, 4, 9, bodyRoot)) {
+  if (!isValidMerkleBranch(executionHeaderRoot(net, e, slot), h.execution_branch, 4, 9, bodyRoot)) {
     throw new Error(`${label}: invalid execution payload proof`);
   }
-  return h.execution;
+  const b32 = (x: string) => hex(bytesFixedChunk(unhex(x), 32));
+  const hash = b32(e.block_hash);
+  return { hash, block: { hash, parent: b32(e.parent_hash), stateRoot: b32(e.state_root), number: Number(e.block_number), timestamp: Number(e.timestamp) } };
 }
 
-function gindexFor(slot: number, kind: "current" | "next" | "finality"): [number, number] {
-  const electra = Math.floor(slot / SLOTS_PER_EPOCH) >= ELECTRA_EPOCH;
+/** [depth, index] of a proof into the beacon state, which grew in Electra and Gloas. */
+function gindexFor(net: Network, slot: number, kind: "current" | "next" | "finality"): [number, number] {
+  if (since(net, slot, "gloas")) return kind === "current" ? [11, 897] : kind === "next" ? [11, 898] : [9, 223];
+  const electra = since(net, slot, "electra");
   if (kind === "current") return electra ? [6, 22] : [5, 22]; // gindex 86 vs 54
   if (kind === "next") return electra ? [6, 23] : [5, 23]; // gindex 87 vs 55
   return electra ? [7, 41] : [6, 41]; // gindex 169 vs 105
@@ -302,6 +349,7 @@ function gindexFor(slot: number, kind: "current" | "next" | "finality"): [number
 // ---- BLS12-381 sync committee signature check ------------------------------
 
 function verifySyncAggregate(
+  net: Network,
   committee: SyncCommitteeJson,
   agg: SyncAggregateJson,
   attestedHeader: BeaconHeaderJson,
@@ -320,8 +368,8 @@ function verifySyncAggregate(
   }
 
   // Fork version is determined by max(signature_slot, 1) - 1 per Altair+ spec.
-  const forkVer = forkVersionForSlot(Math.max(signatureSlot, 1) - 1);
-  const forkDataRoot = merkleize([bytesFixedChunk(forkVer, 4), GENESIS_VALIDATORS_ROOT]);
+  const forkVer = forkVersionForSlot(net, Math.max(signatureSlot, 1) - 1);
+  const forkDataRoot = merkleize([bytesFixedChunk(forkVer, 4), net.genesisValidatorsRoot]);
   const domain = new Uint8Array(32);
   domain.set(DOMAIN_SYNC_COMMITTEE, 0);
   domain.set(forkDataRoot.subarray(0, 28), 4);
@@ -347,14 +395,17 @@ function verifySyncAggregate(
   return participants;
 }
 
-// ---- Public entrypoint -----------------------------------------------------
+// ---- Public entrypoints ----------------------------------------------------
 
-export function verifyHeadBytes(
-  checkpointHex: string,
-  bootstrapBytes: Uint8Array,
-  updatesBytes: Uint8Array,
-  finalityBytes: Uint8Array,
-): Omit<VerifiedHead, "ms" | "bytes" | "cache"> {
+/** The sync committees reachable from a checkpoint, one per period from `first`. */
+export type Committees = { net: Network; checkpointSlot: number; first: number; byPeriod: SyncCommitteeJson[] };
+
+/** What the sync committee signed: an execution block hash at a beacon slot. */
+export type Signed = Execution & { slot: number; participants: number; signedAt: number };
+
+/** Checks the bootstrap against the trusted checkpoint root, then each
+ *  period update in turn, handing the committee on to the next period. */
+export function verifyCommittees(net: Network, checkpointHex: string, bootstrapBytes: Uint8Array, updatesBytes: Uint8Array): Committees {
   const cp = unhex(checkpointHex);
   if (cp.length !== 32) throw new Error(`checkpoint must be 32 bytes, got ${cp.length}`);
   const dec = new TextDecoder();
@@ -366,102 +417,104 @@ export function verifyHeadBytes(
   if (!eq(bootRoot, cp)) {
     throw new Error(`bootstrap: invalid header hash found: 0x${hex(bootRoot)}, expected: 0x${hex(cp)}`);
   }
-  verifyExecutionBranch(bHeader, "bootstrap");
-  const [curDepth, curIdx] = gindexFor(bootSlot, "current");
+  verifyExecutionBranch(net, bHeader, "bootstrap");
+  const [curDepth, curIdx] = gindexFor(net, bootSlot, "current");
   const bootStateRoot = bytesFixedChunk(unhex(bHeader.beacon.state_root), 32);
   if (!isValidMerkleBranch(syncCommitteeRoot(bootstrap.data.current_sync_committee), bootstrap.data.current_sync_committee_branch, curDepth, curIdx, bootStateRoot)) {
     throw new Error("bootstrap: invalid current_sync_committee proof");
   }
 
-  let committee = bootstrap.data.current_sync_committee;
-  const firstPeriod = Math.floor(bootSlot / SLOTS_PER_SYNC_PERIOD);
-
-  const finality = JSON.parse(dec.decode(finalityBytes)) as FinalityJson;
-  const fData = finality.data;
-  const sigSlot = Number(fData.signature_slot);
-  const signedPeriod = Math.floor(sigSlot / SLOTS_PER_SYNC_PERIOD);
-  if (signedPeriod < firstPeriod) {
-    throw new Error(`finality: signature period ${signedPeriod} is before checkpoint period ${firstPeriod}`);
-  }
-
+  const first = period(bootSlot);
+  const byPeriod = [bootstrap.data.current_sync_committee];
   const updates = JSON.parse(dec.decode(updatesBytes)) as UpdateJson[];
   if (!Array.isArray(updates)) throw new Error("updates.json: not a list");
-  let ui = 0;
-  for (let period = firstPeriod; period < signedPeriod; period++) {
-    const item = updates[ui++];
-    if (!item) throw new Error(`updates.json: no update for period ${period}`);
+  updates.forEach((item, i) => {
+    const p = first + i;
     const u = item.data;
     const attSlot = Number(u.attested_header.beacon.slot);
     const finSlot = Number(u.finalized_header.beacon.slot);
     const uSigSlot = Number(u.signature_slot);
-    const attPeriod = Math.floor(attSlot / SLOTS_PER_SYNC_PERIOD);
-    const uSigPeriod = Math.floor(uSigSlot / SLOTS_PER_SYNC_PERIOD);
-    if (attPeriod !== period) throw new Error(`update ${period}: attests period ${attPeriod}`);
-    if (uSigPeriod !== period) throw new Error(`update ${period}: signed in period ${uSigPeriod}`);
+    if (period(attSlot) !== p) throw new Error(`update ${p}: attests period ${period(attSlot)}`);
+    if (period(uSigSlot) !== p) throw new Error(`update ${p}: signed in period ${period(uSigSlot)}`);
     if (!(uSigSlot > attSlot && attSlot >= finSlot && finSlot > 0)) {
-      throw new Error(`update ${period}: invalid slot ordering`);
+      throw new Error(`update ${p}: invalid slot ordering`);
     }
-    verifyExecutionBranch(u.attested_header, `update ${period}`);
-    verifyExecutionBranch(u.finalized_header, `update ${period}`);
+    verifyExecutionBranch(net, u.attested_header, `update ${p}`);
+    verifyExecutionBranch(net, u.finalized_header, `update ${p}`);
     const attStateRoot = bytesFixedChunk(unhex(u.attested_header.beacon.state_root), 32);
-    const [fDepth, fIdx] = gindexFor(attSlot, "finality");
+    const [fDepth, fIdx] = gindexFor(net, attSlot, "finality");
     if (!isValidMerkleBranch(beaconHeaderRoot(u.finalized_header.beacon), u.finality_branch, fDepth, fIdx, attStateRoot)) {
-      throw new Error(`update ${period}: invalid finality proof`);
+      throw new Error(`update ${p}: invalid finality proof`);
     }
-    const [nDepth, nIdx] = gindexFor(attSlot, "next");
+    const [nDepth, nIdx] = gindexFor(net, attSlot, "next");
     if (!isValidMerkleBranch(syncCommitteeRoot(u.next_sync_committee), u.next_sync_committee_branch, nDepth, nIdx, attStateRoot)) {
-      throw new Error(`update ${period}: invalid next_sync_committee proof`);
+      throw new Error(`update ${p}: invalid next_sync_committee proof`);
     }
-    verifySyncAggregate(committee, u.sync_aggregate, u.attested_header.beacon, uSigSlot, `update ${period}`);
-    committee = u.next_sync_committee;
-  }
+    verifySyncAggregate(net, byPeriod[i], u.sync_aggregate, u.attested_header.beacon, uSigSlot, `update ${p}`);
+    byPeriod.push(u.next_sync_committee);
+  });
+  return { net, checkpointSlot: bootSlot, first, byPeriod };
+}
 
-  // Finality update checks
-  const attSlot = Number(fData.attested_header.beacon.slot);
-  const finSlot = Number(fData.finalized_header.beacon.slot);
-  if (!(sigSlot > attSlot && attSlot >= finSlot)) {
-    throw new Error("finality: invalid slot ordering");
-  }
-  if (finSlot === 0 || finSlot < bootSlot) {
-    throw new Error(`finality: slot ${finSlot} is before the checkpoint`);
-  }
-  verifyExecutionBranch(fData.attested_header, "finality");
-  const exec = verifyExecutionBranch(fData.finalized_header, "finality");
-  const attStateRoot = bytesFixedChunk(unhex(fData.attested_header.beacon.state_root), 32);
-  const [fDepth, fIdx] = gindexFor(attSlot, "finality");
-  if (!isValidMerkleBranch(beaconHeaderRoot(fData.finalized_header.beacon), fData.finality_branch, fDepth, fIdx, attStateRoot)) {
-    throw new Error("finality: invalid finality proof");
-  }
-  const participants = verifySyncAggregate(committee, fData.sync_aggregate, fData.attested_header.beacon, sigSlot, "finality");
+/** Checks a finality or optimistic update's proofs and its sync-committee
+ *  signature (two thirds of 512, for both kinds). Returns the finalized block
+ *  hash for a finality update, the attested one for an optimistic update. */
+export function verifySigned(c: Committees, bytes: Uint8Array, kind: "finality" | "optimistic"): Signed {
+  const d = (JSON.parse(new TextDecoder().decode(bytes)) as FinalityJson).data;
+  const sigSlot = Number(d.signature_slot);
+  const attSlot = Number(d.attested_header.beacon.slot);
+  const committee = c.byPeriod[period(sigSlot) - c.first];
+  if (!committee) throw new Error(`${kind}: no sync committee for period ${period(sigSlot)} (checkpoint period ${c.first})`);
 
-  return {
-    number: Number(exec.block_number),
-    hash: hex(bytesFixedChunk(unhex(exec.block_hash), 32)),
-    stateRoot: hex(bytesFixedChunk(unhex(exec.state_root), 32)),
-    timestamp: Number(exec.timestamp),
-    participants,
-    signedAt: GENESIS_TIME + (sigSlot + 1) * 12,
-    slot: finSlot,
-    checkpointSlot: bootSlot,
-  };
+  let slot = attSlot;
+  let signed = verifyExecutionBranch(c.net, d.attested_header, kind);
+  if (kind === "finality") {
+    slot = Number(d.finalized_header.beacon.slot);
+    if (!(sigSlot > attSlot && attSlot >= slot)) throw new Error("finality: invalid slot ordering");
+    if (slot === 0 || slot < c.checkpointSlot) throw new Error(`finality: slot ${slot} is before the checkpoint`);
+    signed = verifyExecutionBranch(c.net, d.finalized_header, kind);
+    const attStateRoot = bytesFixedChunk(unhex(d.attested_header.beacon.state_root), 32);
+    const [fDepth, fIdx] = gindexFor(c.net, attSlot, "finality");
+    if (!isValidMerkleBranch(beaconHeaderRoot(d.finalized_header.beacon), d.finality_branch, fDepth, fIdx, attStateRoot)) {
+      throw new Error("finality: invalid finality proof");
+    }
+  } else if (!(sigSlot > attSlot && attSlot >= c.checkpointSlot)) {
+    throw new Error("optimistic: invalid slot ordering");
+  }
+  const participants = verifySyncAggregate(c.net, committee, d.sync_aggregate, d.attested_header.beacon, sigSlot, kind);
+  return { ...signed, slot, participants, signedAt: c.net.genesisTime + (sigSlot + 1) * 12 };
+}
+
+type Get = (path: string) => Promise<{ body: Uint8Array; cache: string }>;
+
+/** The block a signed hash names: carried in the signed header before Gloas,
+ *  fetched by hash and checked against it from Gloas on. */
+export async function resolve(s: Signed, get: Get): Promise<Block> {
+  return s.block ?? header((await get(`/v1/h/${s.hash}`)).body, s.hash);
 }
 
 /** Verify the finalized Ethereum execution head from a trusted beacon checkpoint
  *  and the three light-client JSON objects served at `/head/*`. */
-export async function verifyHead(
-  checkpoint: string,
-  get: (path: string) => Promise<{ body: Uint8Array; cache: string }>,
-): Promise<VerifiedHead> {
+export async function verifyHead(checkpoint: string, get: Get, net = MAINNET): Promise<VerifiedHead> {
   const [boot, upd, fin] = await Promise.all([
     get("/head/bootstrap.json"),
     get("/head/updates.json"),
     get("/head/finality.json"),
   ]);
   const t0 = performance.now();
-  const ok = verifyHeadBytes(checkpoint, boot.body, upd.body, fin.body);
+  const committees = verifyCommittees(net, checkpoint, boot.body, upd.body);
+  const signed = verifySigned(committees, fin.body, "finality");
   const ms = performance.now() - t0;
+  const b = await resolve(signed, get);
   return {
-    ...ok,
+    number: b.number,
+    hash: b.hash,
+    stateRoot: b.stateRoot,
+    timestamp: b.timestamp,
+    participants: signed.participants,
+    signedAt: signed.signedAt,
+    slot: signed.slot,
+    checkpointSlot: committees.checkpointSlot,
     ms,
     bytes: boot.body.length + upd.body.length + fin.body.length,
     cache: { bootstrap: boot.cache, updates: upd.cache, finality: fin.cache },
