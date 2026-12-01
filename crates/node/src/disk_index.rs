@@ -1,5 +1,5 @@
 //! Low-RAM NVMe disk-backed sorted pointer tables and external merge-sort
-//! for `ethlight-bal`.
+//! for `ethlight`.
 //!
 //! Uses pure-std `std::os::unix::fs::FileExt::read_exact_at` (`pread`) with
 //! zero `unsafe` code so the OS page cache handles hot/cold eviction cleanly

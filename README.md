@@ -15,12 +15,12 @@ the tile server in process), an RPC through `eth_getProof` (slow: many
 proofs per tile), or a recording of an origin's responses in a bucket.
 The client trusts none of them.
 
-Design: [docs/design.md](docs/design.md) and [docs/origin-spec.md](docs/origin-spec.md).
+Design: [docs/design.md](docs/design.md), [docs/origin.md](docs/origin.md), and [docs/origin-spec.md](docs/origin-spec.md).
 
 | Crate / Dir | What |
 |---|---|
 | `crates/tile` | Tile build, edge check, and reads through tiles |
 | `crates/head` | Verified execution heads from beacon light-client updates and Gloas envelopes |
-| `crates/bal` | `ethlight-bal`: execution-free EIP-7928 BAL origin and tiered NVMe + S3 storage engine |
+| `crates/node` | `ethlight`: execution-free state origin and tiered NVMe + S3 storage engine |
 | `crates/read` | `ethlight-read`: cold reads over HTTP, with what each one cost |
 | `edge/` | Browser light-client UIs (`ethlight-sepolia.indigo.foo` live origin, `merkletile.indigo.foo` explainer) + IaC |

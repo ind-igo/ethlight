@@ -1,7 +1,7 @@
 //! Unfinalized layers, finalized node retention, and pinned `ReadView`
 //! (`docs/origin-spec.md` §6).
 //!
-//! Readers pin a single immutable `Arc<ReadView>` via [`BalState::snapshot`]
+//! Readers pin a single immutable `Arc<ReadView>` via [`NodeState::snapshot`]
 //! for the duration of a tile build or BAL application. Every `ReadView` embeds
 //! an immutable `Arc<FinalizedSnapshot>` (pointer tables + `ContractMeta` +
 //! upper tries), eliminating TOCTOU races when finality advances or a contract
@@ -22,7 +22,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Errors returned by [`BalState`] mutation operations.
+/// Errors returned by [`NodeState`] mutation operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StateError {
     /// Incoming block's `parent_hash` does not match the current tip.
@@ -114,7 +114,7 @@ impl BlockLayer {
     }
 }
 
-/// Upper-trie updates applied atomically during [`BalState::advance_finality_with_upper`].
+/// Upper-trie updates applied atomically during [`NodeState::advance_finality_with_upper`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UpperTrieUpdates {
     /// `(path, Some(raw_rlp))` inserts/updates, `(path, None)` removes from `upper_account`.
@@ -123,7 +123,7 @@ pub struct UpperTrieUpdates {
     pub storage: Vec<((B256, Nibbles), Option<Bytes>)>,
 }
 
-/// Summary returned by [`BalState::advance_finality`] / [`BalState::advance_finality_with_snapshot`].
+/// Summary returned by [`NodeState::advance_finality`] / [`NodeState::advance_finality_with_snapshot`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinalityAdvance {
     pub finalized_number: u64,
@@ -347,7 +347,7 @@ pub struct HealthStatus {
 
 /// Shared live state manager coordinating finalized snapshots, unfinalized
 /// layers, 256-block retention, `/head/*` cache, and `/healthz` metrics.
-pub struct BalState<B: FinalizedBackend> {
+pub struct NodeState<B: FinalizedBackend> {
     backend: B,
     config: OriginConfig,
     /// Readers briefly read-lock and clone `Arc<ReadView>` so each tile build
@@ -363,7 +363,7 @@ pub struct BalState<B: FinalizedBackend> {
     health_metrics: RwLock<HealthMetrics>,
 }
 
-impl<B: FinalizedBackend> BalState<B> {
+impl<B: FinalizedBackend> NodeState<B> {
     pub fn new(backend: B, config: OriginConfig, initial_view: ReadView) -> Self {
         Self {
             backend,
@@ -1510,7 +1510,7 @@ mod tests {
         }
 
         let f_hash = B256::repeat_byte(0x10);
-        let state = BalState::new(
+        let state = NodeState::new(
             backend,
             cfg,
             ReadView::new(10, f_hash, root_f, upper_f.clone(), HashMap::new()),
@@ -1619,7 +1619,7 @@ mod tests {
     fn transition_retention_skips_surviving_nodes_and_preserves_shared_hashes() {
         use crate::trie_upd::TrieDelta;
 
-        let state = BalState::new(
+        let state = NodeState::new(
             MockBackend::default(),
             OriginConfig::default(),
             ReadView::new(0, B256::repeat_byte(0x01), B256::repeat_byte(0xaa), HashMap::new(), HashMap::new()),
@@ -1742,7 +1742,7 @@ mod tests {
             .collect();
         let (root0, nodes0) = build_trie(&leaves);
         let h0 = B256::repeat_byte(0x01);
-        let state = BalState::new(
+        let state = NodeState::new(
             MockBackend::default(),
             OriginConfig::default(),
             ReadView::new(0, h0, root0, nodes0.clone(), HashMap::new()),
@@ -1832,7 +1832,7 @@ mod tests {
         let (root0, nodes0) = build_trie(&leaves);
         let h0 = B256::repeat_byte(0xaa);
 
-        let state = BalState::new(
+        let state = NodeState::new(
             MockBackend::default(),
             cfg,
             ReadView::new(0, h0, root0, nodes0, HashMap::new()),
@@ -1913,7 +1913,7 @@ mod tests {
         );
         snap1.set_immutable_ptr(ImmutableKind::Bytecode, code_hash_v1, code_ptr_v1);
 
-        let state = BalState::new(
+        let state = NodeState::new(
             backend,
             OriginConfig::default(),
             ReadView::from_snapshot(Arc::new(snap1)),
@@ -1997,7 +1997,7 @@ mod tests {
             backend.put_subtree(*k, blob);
         }
 
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             backend,
             cfg,
             ReadView::new(0, h0, root0, upper0, HashMap::new()),
@@ -2102,7 +2102,7 @@ mod tests {
 
     #[test]
     fn pinned_state_reader_runs_apply_bal_directly() {
-        let state = BalState::new(
+        let state = NodeState::new(
             MockBackend::default(),
             OriginConfig::default(),
             ReadView::new(0, B256::ZERO, EMPTY_ROOT_HASH, HashMap::new(), HashMap::new()),
@@ -2187,7 +2187,7 @@ mod tests {
     fn backend_error_maps_to_source_error_backend_not_missing() {
         let backend = MockBackend::default();
         backend.fail_reads.store(true, Ordering::Relaxed);
-        let state = BalState::new(
+        let state = NodeState::new(
             backend,
             OriginConfig::default(),
             ReadView::new(0, B256::ZERO, EMPTY_ROOT_HASH, HashMap::new(), HashMap::new()),
@@ -2279,7 +2279,7 @@ mod tests {
             backend.inner.put_subtree(*k, blob);
         }
 
-        let state = BalState::new(
+        let state = NodeState::new(
             backend,
             OriginConfig::default(),
             ReadView::new(10, B256::repeat_byte(0x01), root, upper, HashMap::new()),

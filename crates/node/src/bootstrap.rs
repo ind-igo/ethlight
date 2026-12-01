@@ -2298,7 +2298,7 @@ mod tests {
         checkpoint_key, decode_checkpoint_snapshot_bytes, encode_checkpoint_snapshot_bytes,
         pack_key,
     };
-    use crate::state::{BalState, ReadView};
+    use crate::state::{NodeState, ReadView};
     use crate::store::MemObjectStore;
     use alloy_trie::proof::ProofRetainer;
     use ethlight_tile::{build as build_tile, read as read_tile, Cache, Outcome, MAX_TILE};
@@ -2698,7 +2698,7 @@ mod tests {
     }
 
     #[test]
-    fn exported_state_serves_verifiable_tiles_via_bal_state() {
+    fn exported_state_serves_verifiable_tiles_via_node_state() {
         let (src, all_accounts, d0_owner, d0_slots, d1_owner, d1_slots) = rich_snapshot();
         let store = Arc::new(MemObjectStore::new());
         let cfg = test_config();
@@ -2707,7 +2707,7 @@ mod tests {
 
         let pack_store = PackStore::recover_sparse(Arc::clone(&store), cfg.clone()).unwrap();
         let view = ReadView::from_snapshot(pack_store.snapshot());
-        let state = BalState::new(pack_store, cfg, view);
+        let state = NodeState::new(pack_store, cfg, view);
 
         assert_eq!(state.get_header(&exp.block_hash).unwrap(), Some(src.raw_header()));
         for (ch, code) in &src.bytecodes {

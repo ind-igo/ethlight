@@ -46,7 +46,7 @@ The origin trusts the exact same thing a light client trusts: a weak-subjectivit
                                      │
                                      ▼
   ┌─────────────────────────────────────────────────────────────────┐
-  │                 ethlight-bal (single Rust binary)               │
+  │                 ethlight (single Rust binary)               │
   │  • No EVM, no mempool, no Reth, no Postgres                     │
   │  • Finalized state on disk (SlateDB on R2 OR local 1 TB NVMe)   │
   │  • Unfinalized blocks + ~256-block recent window in RAM by hash │
@@ -198,7 +198,7 @@ The core economic goal is avoiding expensive cloud SSD volumes ($20–$70/mo for
 2. **Mainnet-scale SlateDB vs. NVMe benchmark (the key falsifier — runnable *now*):**
    - Synthesize BALs from 7 days of real mainnet Reth changesets (for realistic mainnet write/read volume, plus 3× gas-limit stress) and replay them into **SlateDB on R2** (with packed bottom subtrees, finalized-epoch batching, **cold caches, active compaction, and concurrent simulated tile fills**) on `CAX21` (8 GB / 80 GB NVMe) and `CAX31` (16 GB / 160 GB NVMe).
    - Measure **physical R2 Class A & B requests/block**, p99 verified-head-to-servable lag, compaction backlog, and Hetzner egress against the $40/mo Class B ceiling. Go/no-go on SlateDB vs. local 1 TB NVMe based on physical measurements.
-3. **Live Sepolia origin (`ethlight-bal`):** Run continuously on live Sepolia ingesting BALs from Beacon API envelopes + `eth/71` + peer origins, verifying every `state_root` and live reorgs.
+3. **Live Sepolia origin (`ethlight`):** Run continuously on live Sepolia ingesting BALs from Beacon API envelopes + `eth/71` + peer origins, verifying every `state_root` and live reorgs.
 4. **CDN shield + browser Gloas parity & `eth_call` client:** Deploy the verifying shield on the **miss path** behind BunnyCDN/Cloudflare, bring the browser verifier up to Gloas parity with `crates/head`, measure cold/warm WAN tile latency and batched `revm` `eth_call` UX, and decide whether [design.md](design.md) §8's `/v1/proof/` endpoint is needed.
 
 ---

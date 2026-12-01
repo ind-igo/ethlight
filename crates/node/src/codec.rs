@@ -1,4 +1,4 @@
-//! Shared storage/wire types for `ethlight-bal` (`docs/origin-spec.md` §4–§5).
+//! Shared storage/wire types for `ethlight` (`docs/origin-spec.md` §4–§5).
 
 use alloy_primitives::{keccak256, Bytes, B256};
 use serde::{Deserialize, Serialize};

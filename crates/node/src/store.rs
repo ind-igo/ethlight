@@ -1,4 +1,4 @@
-//! Shared storage traits and versioned [`FinalizedSnapshot`] for `ethlight-bal`.
+//! Shared storage traits and versioned [`FinalizedSnapshot`] for `ethlight`.
 
 use crate::codec::{ContractMeta, PackDepth, PackPtr, SubtreeKey, ACCOUNT_SUBTREE_COUNT};
 use crate::disk_index::{

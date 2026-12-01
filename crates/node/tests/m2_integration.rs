@@ -1,5 +1,5 @@
 //! End-to-end M2/M3 integration tests wiring `PackStore<MemObjectStore>` (Tier 2),
-//! `NvmeTier` (Tier 1, `PackPtr`-keyed), `TieredBackend`, `BalState` (with atomic
+//! `NvmeTier` (Tier 1, `PackPtr`-keyed), `TieredBackend`, `NodeState` (with atomic
 //! `FinalizedSnapshot`), and `http::handle_request` + `http::spawn_http`.
 
 use alloy_eip7928::{
@@ -8,14 +8,14 @@ use alloy_eip7928::{
 };
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_trie::{Nibbles, EMPTY_ROOT_HASH};
-use ethlight_bal::http::{handle_request, spawn_http, CACHE_IMMUTABLE, CACHE_NO_STORE};
-use ethlight_bal::nvme::NvmeTier;
-use ethlight_bal::packs::{pack_key, EpochBatch, PackStore};
-use ethlight_bal::state::{BalState, BlockLayer, ReadView};
-use ethlight_bal::tiered::TieredBackend;
-use ethlight_bal::trie_upd::apply_parsed_bal;
-use ethlight_bal::trie_util::nibbles_prefix_u32;
-use ethlight_bal::{
+use ethlight::http::{handle_request, spawn_http, CACHE_IMMUTABLE, CACHE_NO_STORE};
+use ethlight::nvme::NvmeTier;
+use ethlight::packs::{pack_key, EpochBatch, PackStore};
+use ethlight::state::{NodeState, BlockLayer, ReadView};
+use ethlight::tiered::TieredBackend;
+use ethlight::trie_upd::apply_parsed_bal;
+use ethlight::trie_util::nibbles_prefix_u32;
+use ethlight::{
     ContractMeta, FinalizedBackend, ImmutableKind, MemObjectStore, ObjectStore, OriginConfig,
     PackDepth, SubtreeBlob, SubtreeKey,
 };
@@ -86,7 +86,7 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
     let backend = Arc::new(TieredBackend::new(Arc::clone(&nvme), Arc::clone(&packs)));
 
     let genesis_hash = B256::repeat_byte(0x01);
-    let state = Arc::new(BalState::new(
+    let state = Arc::new(NodeState::new(
         Arc::clone(&backend),
         cfg.clone(),
         ReadView::new(0, genesis_hash, EMPTY_ROOT_HASH, HashMap::new(), HashMap::new()),
@@ -297,7 +297,7 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
     assert!(flush.immutable_pack_id.is_some());
     assert_eq!(flush.checkpoint_seq, Some(1));
 
-    // 2. Atomic finality advance in BalState (publishes snapshot + retains block 1 nodes).
+    // 2. Atomic finality advance in NodeState (publishes snapshot + retains block 1 nodes).
     let fin = state
         .advance_finality_with_snapshot(hash2, Arc::clone(&flush.snapshot), Vec::new())
         .unwrap();
@@ -339,7 +339,7 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
         Arc::new(NvmeTier::open(cold_nvme_dir.path(), cfg.nvme.clone(), dep_id).unwrap());
     let recovered_backend =
         Arc::new(TieredBackend::new(Arc::clone(&cold_nvme), Arc::clone(&recovered_packs)));
-    let recovered_state = Arc::new(BalState::new(
+    let recovered_state = Arc::new(NodeState::new(
         Arc::clone(&recovered_backend),
         cfg.clone(),
         ReadView::from_snapshot(recovered_packs.snapshot()),
@@ -397,7 +397,7 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
     assert!(persisted_nvme.is_pinned(contract_owner));
     let persisted_backend =
         Arc::new(TieredBackend::new(Arc::clone(&persisted_nvme), Arc::clone(&recovered_packs)));
-    let persisted_state = Arc::new(BalState::new(
+    let persisted_state = Arc::new(NodeState::new(
         Arc::clone(&persisted_backend),
         cfg.clone(),
         ReadView::from_snapshot(recovered_packs.snapshot()),
@@ -442,7 +442,7 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
         Arc::new(NvmeTier::open(fault_nvme_dir.path(), cfg.nvme.clone(), dep_id).unwrap());
     let fault_backend =
         Arc::new(TieredBackend::new(Arc::clone(&fault_nvme), Arc::clone(&recovered_packs)));
-    let fault_state = Arc::new(BalState::new(
+    let fault_state = Arc::new(NodeState::new(
         fault_backend,
         cfg,
         ReadView::from_snapshot(recovered_packs.snapshot()),
@@ -587,7 +587,7 @@ fn m2_tcp_http_server_smoke() {
     let nvme =
         Arc::new(NvmeTier::open(nvme_dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap());
     let backend = Arc::new(TieredBackend::new(nvme, packs));
-    let state = Arc::new(BalState::new(
+    let state = Arc::new(NodeState::new(
         backend,
         cfg,
         ReadView::new(0, B256::repeat_byte(0x01), EMPTY_ROOT_HASH, HashMap::new(), HashMap::new()),

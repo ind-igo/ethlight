@@ -1,4 +1,4 @@
-//! M4 Real Mainnet Replay & Benchmark tool for `ethlight-bal`.
+//! M4 Real Mainnet Replay & Benchmark tool for `ethlight`.
 //!
 //! Exercises the full execution-free EIP-7928 BAL origin stack against a real
 //! frozen/minimal `reth` mainnet datadir:
@@ -14,9 +14,9 @@
 //!    backward to synthesize exact pre-state (`MemSnapshotSource`) and `N`
 //!    canonical EIP-7928 BALs, and builds verified Amsterdam/Gloas envelopes
 //!    cross-checked against an independent `BTreeMap` + `HashBuilder` oracle.
-//! 3. **Phase 3 — Full `ethlight-bal` Stack Bootstrap, Verify, Replay, & Metrics:**
+//! 3. **Phase 3 — Full `ethlight` Stack Bootstrap, Verify, Replay, & Metrics:**
 //!    Bootstraps into `MemObjectStore` via `export_snapshot` + `verify_snapshot`,
-//!    wires `PackStore` + on-disk `NvmeTier` + `TieredBackend` + `BalState` +
+//!    wires `PackStore` + on-disk `NvmeTier` + `TieredBackend` + `NodeState` +
 //!    `Ingestor`, replays all `N` blocks, flushes finalized epochs with Pareto
 //!    NVMe rebalancing and generational GC, cryptographically verifies live
 //!    `/v1/a` and `/v1/s` HTTP tiles via `ethlight_tile::check`/`read`, tests
@@ -30,7 +30,7 @@ use alloy_primitives::{fixed_bytes, keccak256, Address, Bytes, B256, B64, KECCAK
 use alloy_rlp::{Decodable, Encodable, Header as RlpHeader};
 use alloy_trie::{Nibbles, TrieAccount, EMPTY_ROOT_HASH};
 use clap::Parser;
-use ethlight_bal::{
+use ethlight::{
     bootstrap::{
         export_snapshot, verify_snapshot, MemSnapshotSource, RethSnapshotSource, SnapshotAccount,
         StateSnapshotSource,
@@ -39,7 +39,7 @@ use ethlight_bal::{
     ingest::{BeaconSource, HeadTracker, IngestError, Ingestor},
     nvme::NvmeTier,
     packs::{pack_key, EpochFlushReport, PackStore},
-    state::{BalState, ReadView},
+    state::{NodeState, ReadView},
     store::{MemObjectStore, ObjectStore},
     tiered::TieredBackend,
     trie_upd::{apply_parsed_bal, coalesce_bal, StateReader},
@@ -86,7 +86,7 @@ const HOT_CONTRACTS_TO_EXPAND: usize = 2;
 #[derive(Parser, Debug)]
 #[command(
     name = "mainnet_replay",
-    about = "M4 Real Mainnet Replay & Benchmark for ethlight-bal over a frozen reth datadir"
+    about = "M4 Real Mainnet Replay & Benchmark for ethlight over a frozen reth datadir"
 )]
 struct Args {
     /// Path to frozen/minimal reth datadir (containing db/ and static_files/).
@@ -132,7 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     println!("========================================================================");
-    println!("  ethlight-bal M4 Real Mainnet Replay & Benchmark");
+    println!("  ethlight M4 Real Mainnet Replay & Benchmark");
     println!("========================================================================");
     println!(
         "Config: datadir={} | blocks={} | epoch={} | pin={:.1} MiB | acct_lru={:.1} MiB | stor_lru={:.1} MiB | verify_every={}",
@@ -151,7 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Phase 2: Backward unwind & exact mainnet sub-state + EIP-7928 BAL synthesis.
     let synth = run_phase2_synthesize_window(&args.datadir, args.blocks, args.epoch_blocks)?;
 
-    // Phase 3: Full ethlight-bal stack bootstrap, verify, replay, restart, & post-verify.
+    // Phase 3: Full ethlight stack bootstrap, verify, replay, restart, & post-verify.
     run_phase3_replay_and_benchmark(&args, synth)?;
 
     Ok(())
@@ -1152,7 +1152,7 @@ fn build_verify_sample(
 }
 
 // ============================================================================
-// Phase 3: Full ethlight-bal Stack Bootstrap, Verify, Replay, & Metrics
+// Phase 3: Full ethlight Stack Bootstrap, Verify, Replay, & Metrics
 // ============================================================================
 
 struct NoopBeaconSource;
@@ -1248,8 +1248,8 @@ fn format_nibbles(n: &Nibbles) -> String {
     s
 }
 
-fn verify_http_tiles<B: ethlight_bal::FinalizedBackend>(
-    state: &BalState<B>,
+fn verify_http_tiles<B: ethlight::FinalizedBackend>(
+    state: &NodeState<B>,
     block_hash: B256,
     bal_hash: B256,
     state_root: B256,
@@ -1457,7 +1457,7 @@ fn run_phase3_replay_and_benchmark(
     args: &Args,
     synth: SynthesizedWindow,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    println!("\n--- Phase 3: Full ethlight-bal Stack Bootstrap, Verify, Replay, & Metrics ---");
+    println!("\n--- Phase 3: Full ethlight Stack Bootstrap, Verify, Replay, & Metrics ---");
 
     let mut cfg = OriginConfig::default();
     cfg.nvme.pin_budget_gib = args.pin_mib / 1024.0;
@@ -1504,7 +1504,7 @@ fn run_phase3_replay_and_benchmark(
         ver0_report.bytecodes_verified,
     );
 
-    // 2. Recover PackStore, open real on-disk NvmeTier, wire TieredBackend + BalState + Ingestor.
+    // 2. Recover PackStore, open real on-disk NvmeTier, wire TieredBackend + NodeState + Ingestor.
     let _temp_nvme_guard;
     let nvme_path: PathBuf = match &args.nvme_dir {
         Some(p) => {
@@ -1552,12 +1552,12 @@ fn run_phase3_replay_and_benchmark(
         let nvme = Arc::new(NvmeTier::open(&nvme_path, cfg.nvme.clone(), deployment_id)?);
         let backend = Arc::new(TieredBackend::new(Arc::clone(&nvme), Arc::clone(&packs)));
         let initial_view = ReadView::from_snapshot(packs.snapshot());
-        let bal_state = Arc::new(BalState::new(Arc::clone(&backend), cfg.clone(), initial_view));
+        let node_state = Arc::new(NodeState::new(Arc::clone(&backend), cfg.clone(), initial_view));
         let head = ReplayHeadTracker::new(synth.pre_state.block_hash, synth.pre_state.block_number);
         let mut ingestor = Ingestor::new(
             head,
             Arc::clone(&backend),
-            Arc::clone(&bal_state),
+            Arc::clone(&node_state),
             NoopBeaconSource,
             cfg.clone(),
         );
@@ -1631,7 +1631,7 @@ fn run_phase3_replay_and_benchmark(
                 || (i + 1 == total_n);
             if should_verify {
                 let (at, st) = verify_http_tiles(
-                    &bal_state,
+                    &node_state,
                     block_hash,
                     bal_hash,
                     state_root,
@@ -1702,7 +1702,7 @@ fn run_phase3_replay_and_benchmark(
     }
     let restarted_backend =
         Arc::new(TieredBackend::new(Arc::clone(&restarted_nvme), Arc::clone(&restarted_packs)));
-    let restarted_state = BalState::new(
+    let restarted_state = NodeState::new(
         Arc::clone(&restarted_backend),
         cfg.clone(),
         ReadView::from_snapshot(restarted_packs.snapshot()),
@@ -1824,7 +1824,7 @@ fn run_phase3_replay_and_benchmark(
     Ok(())
 }
 
-fn nvme_hit_rate_pct(s: &ethlight_bal::nvme::NvmeStats) -> f64 {
+fn nvme_hit_rate_pct(s: &ethlight::nvme::NvmeStats) -> f64 {
     let hits = s.pinned_hits + s.acct_lru_hits + s.cold_stor_lru_hits;
     let total = hits + s.misses;
     if total == 0 {

@@ -1,8 +1,8 @@
-# ethlight-bal: Implementation Spec
+# ethlight: Implementation Spec
 
-Status: implementation specification for Part I of [bal-origin.md](bal-origin.md) (execution-free live-state origin backed by a small cloud VPS + S3-compatible bucket).
+Status: implementation specification for Part I of [origin.md](origin.md) (execution-free live-state origin backed by a small cloud VPS + S3-compatible bucket).
 
-Target deployment: one Rust binary (`ethlight-bal`) running on a small cloud VPS (4–8 GiB RAM, **~30 GiB local NVMe** default, configurable down to **~12 GiB**), backed by any S3-compatible bucket (Cloudflare R2, Hetzner Object Storage, or GCS for testing), serving tiles over HTTPS behind a $0/req CDN (Cloudflare plain CDN or BunnyCDN).
+Target deployment: one Rust binary (`ethlight`) running on a small cloud VPS (4–8 GiB RAM, **~30 GiB local NVMe** default, configurable down to **~12 GiB**), backed by any S3-compatible bucket (Cloudflare R2, Hetzner Object Storage, or GCS for testing), serving tiles over HTTPS behind a $0/req CDN (Cloudflare plain CDN or BunnyCDN).
 
 ---
 
@@ -50,7 +50,7 @@ crates/
               ingest.rs     head follower + multi-source BAL intake + parallel prefetch
               http.rs       HTTP/HTTPS tile, head, BAL, and health server
               bootstrap.rs  reth snapshot exporter -> S3 packs + full-rehash verifier
-  bal-bin/  NEW (or bin inside crates/bal) — `ethlight-bal` CLI (`run`, `export`, `verify`)
+  bal-bin/  NEW (or bin inside crates/node) — `ethlight` CLI (`run`, `export`, `verify`)
 ```
 
 ### Required Breaking Change in `crates/tile`
@@ -233,7 +233,7 @@ Every pack file is **self-describing** via its footer and **immutable once uploa
 
 ### 5.2 Tier 1: Local NVMe (`nvme.rs`)
 
-Local NVMe is **strictly a rebuildable accelerator**—if the VPS disk is wiped, `ethlight-bal` recovers 100% of state from S3.
+Local NVMe is **strictly a rebuildable accelerator**—if the VPS disk is wiped, `ethlight` recovers 100% of state from S3.
 
 Two cleanly separated local stores (total configurable via `--nvme-budget-gib`, default **`30 GiB`**):
 
@@ -383,13 +383,13 @@ Because S3 holds the authoritative finalized state and local NVMe is strictly a 
 
 ## 10. Bootstrap Pipeline (`bootstrap.rs`)
 
-1. **Export (`ethlight-bal export --reth-datadir <path> --block <F0> --s3 <bucket>`):**
+1. **Export (`ethlight export --reth-datadir <path> --block <F0> --s3 <bucket>`):**
    - Opens a frozen `reth --minimal` datadir read-only at finalized block $F_0$.
    - Streams `HashedAccounts` + `AccountsTrie` → packs all 16.8M depth-6 account subtrees + upper depth 0/2/4 trie into ~1 GiB S3 packs.
    - Streams `HashedStorages` + `StoragesTrie` → determines each contract's `pack_depth ∈ {0, 2, 4, 6}` and packs storage subtrees into S3 packs.
    - Streams `Bytecodes` → packs into immutable S3 packs.
    - Writes initial pointer-index checkpoint (`checkpoints/00000000.ckpt`) and `manifest.json`.
-2. **Full verification (`ethlight-bal verify --s3 <bucket>`):**
+2. **Full verification (`ethlight verify --s3 <bucket>`):**
    - Streams every packed subtree back from S3, recomputes every storage root and the full account `state_root`, and asserts `recomputed_root == header(F0).state_root`.
    - Mandatory before serving live traffic (per-block BALs only touch mutated paths and cannot detect corrupt dormant subtrees).
 
@@ -403,4 +403,4 @@ Because S3 holds the authoritative finalized state and local NVMe is strictly a 
 | **M1 — `trie_upd` & `Source::nodes` `Result`** | Update `crates/tile` `Source` trait; implement `trie_upd.rs` (EIP-161, 6780, 7702, system indices, sibling checks) | Passes Amsterdam execution-spec BAL fixtures, fuzzes clean against `alloy_trie::HashBuilder`, and replays real Sepolia BALs with exact `state_root` match |
 | **M2 — S3 Pack Store + NVMe Tiering + `ReadView`** | `packs.rs` (write/read/manifest/checkpoint/GC), `nvme.rs` (Pareto pinner + split account/storage LRU), `state.rs` (`ArcSwap<ReadView>` + 256-block retention) | Kill-test at every commit boundary recovers cleanly from S3; concurrent finality flushes + tile reads produce zero false 404s; tiles byte-identical to `ethlight-node` |
 | **M3 — Live Sepolia on `fafo-0`** | `bootstrap.rs` export/verify for Sepolia + `ingest.rs` + `http.rs`; deploy on `fafo-0` backed by R2 (`WNAM`) or GCS | Runs 72 h continuously on live Sepolia with 0 root mismatches, auto-reorg recovery, and live CDN tile reads |
-| **M4 — Mainnet Replay & Cost Verification** | Synthesize 10,851 mainnet blocks from `/Users/indigo/reth/data` into `ethlight-bal` on `fafo-0` + R2 (`WNAM`) at `12 GiB` and `30 GiB` NVMe budgets | Confirms real physical R2 GETs/block match trace (`~102/blk` at 30 GiB), p99 block apply lag < 2 s, and GC egress within budget |
+| **M4 — Mainnet Replay & Cost Verification** | Synthesize 10,851 mainnet blocks from `/Users/indigo/reth/data` into `ethlight` on `fafo-0` + R2 (`WNAM`) at `12 GiB` and `30 GiB` NVMe budgets | Confirms real physical R2 GETs/block match trace (`~102/blk` at 30 GiB), p99 block apply lag < 2 s, and GC egress within budget |

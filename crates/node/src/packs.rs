@@ -752,7 +752,7 @@ pub fn generate_deployment_id() -> B256 {
         .is_ok();
 
     let mut h = blake3::Hasher::new();
-    h.update(b"ethlight-bal-deployment-id-v2");
+    h.update(b"ethlight-deployment-id-v2");
     if got_urandom {
         h.update(&os_bytes);
     }

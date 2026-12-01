@@ -1,7 +1,7 @@
-//! Seeded Deterministic Simulation Testing (DST) harness for `ethlight-bal`.
+//! Seeded Deterministic Simulation Testing (DST) harness for `ethlight`.
 //!
 //! FoundationDB / TigerBeetle-style deterministic simulation that hammers the
-//! entire `ethlight-bal` stack (`bootstrap`, `packs`, `nvme`, `tiered`, `state`,
+//! entire `ethlight` stack (`bootstrap`, `packs`, `nvme`, `tiered`, `state`,
 //! `ingest`, `http`, `ethlight-head`, `ethlight-tile`) under seeded PRNG faults:
 //! - Multi-fork Ethereum execution world (`WorldOracle`) with EOAs, contracts,
 //!   bytecode deploys/rotations, storage inserts/updates/deletes, `D0 -> D1`
@@ -20,7 +20,7 @@
 //!
 //! Reproducing any failure:
 //! ```text
-//! DST_SEED=<seed> cargo test --offline -p ethlight-bal --test dst -- --nocapture
+//! DST_SEED=<seed> cargo test --offline -p ethlight --test dst -- --nocapture
 //! ```
 
 use alloy_eip7928::{
@@ -30,20 +30,20 @@ use alloy_eip7928::{
 use alloy_primitives::{fixed_bytes, keccak256, Address, Bytes, B256, B64, KECCAK256_EMPTY, U256};
 use alloy_rlp::{Decodable, Encodable, Header as RlpHeader};
 use alloy_trie::{HashBuilder, Nibbles, TrieAccount, EMPTY_ROOT_HASH};
-use ethlight_bal::bootstrap::{export_snapshot, verify_snapshot, MemSnapshotSource, SnapshotAccount};
-use ethlight_bal::http::{
+use ethlight::bootstrap::{export_snapshot, verify_snapshot, MemSnapshotSource, SnapshotAccount};
+use ethlight::http::{
     handle_request, CACHE_IMMUTABLE, CACHE_NO_STORE, CONTENT_TYPE_JSON, CONTENT_TYPE_OCTET_STREAM,
 };
-use ethlight_bal::ingest::{BeaconSource, HeadTracker, IngestError, Ingestor};
-use ethlight_bal::nvme::NvmeTier;
-use ethlight_bal::packs::{Manifest, PackStore, MANIFEST_KEY};
-use ethlight_bal::state::{BalState, HealthStatus, ReadView};
-use ethlight_bal::store::{
+use ethlight::ingest::{BeaconSource, HeadTracker, IngestError, Ingestor};
+use ethlight::nvme::NvmeTier;
+use ethlight::packs::{Manifest, PackStore, MANIFEST_KEY};
+use ethlight::state::{NodeState, HealthStatus, ReadView};
+use ethlight::store::{
     FinalizedBackend, MemObjectStore, ObjectBytes, ObjectStore, StoreError,
 };
-use ethlight_bal::tiered::TieredBackend;
-use ethlight_bal::trie_util::TARGET_STORAGE_LEAVES_PER_BUCKET;
-use ethlight_bal::{OriginConfig, PackDepth};
+use ethlight::tiered::TieredBackend;
+use ethlight::trie_util::TARGET_STORAGE_LEAVES_PER_BUCKET;
+use ethlight::{OriginConfig, PackDepth};
 use ethlight_head::{
     verify_gloas_envelope, ExecutionRef, FinalityAdvance as HeadFinalityAdvance,
     OptimisticAdvance as HeadOptimisticAdvance,
@@ -1631,7 +1631,7 @@ impl HeadTracker for SimHeadTracker {
 // ============================================================================
 
 fn verify_block_via_http<B: FinalizedBackend>(
-    state: &BalState<B>,
+    state: &NodeState<B>,
     block: &OracleBlock,
     oracle: &WorldOracle,
     rng: &mut Rng,
@@ -1831,7 +1831,7 @@ fn pinned_view_has_deleted_pack(view: &ReadView, deleted_packs: &HashSet<u32>) -
 /// - Even if a pack was physically deleted after `gc_delete_delay_epochs`, `build` MUST
 ///   NEVER return a false `BuildError::Missing` (HTTP 404) — only `Ok` or `BuildError::Backend` (503)!
 fn verify_pinned_view<B: FinalizedBackend>(
-    state: &BalState<B>,
+    state: &NodeState<B>,
     pinned_view: &Arc<ReadView>,
     pinned_block: &OracleBlock,
     deleted_packs: &HashSet<u32>,
@@ -2089,7 +2089,7 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
         .unwrap_or_else(|e| panic!("[seed={seed:#x} step=0] bootstrap verify failed: {e}"));
     assert_eq!(ver.accounts_verified, oracle.tip_block().state.accounts.len() as u64);
 
-    // 2. Start PackStore + NvmeTier + TieredBackend + BalState + Ingestor.
+    // 2. Start PackStore + NvmeTier + TieredBackend + NodeState + Ingestor.
     let mut packs = Arc::new(
         PackStore::recover_sparse(Arc::clone(&sim_s3), cfg.clone())
             .unwrap_or_else(|e| panic!("[seed={seed:#x} step=0] initial recover failed: {e}")),
@@ -2099,7 +2099,7 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
             .unwrap_or_else(|e| panic!("[seed={seed:#x} step=0] initial NvmeTier open failed: {e}")),
     );
     let mut backend = Arc::new(TieredBackend::new(Arc::clone(&nvme), Arc::clone(&packs)));
-    let mut state = Arc::new(BalState::new(
+    let mut state = Arc::new(NodeState::new(
         Arc::clone(&backend),
         cfg.clone(),
         ReadView::from_snapshot(packs.snapshot()),
@@ -2217,7 +2217,7 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
         sim_s3.pause_faults();
         beacon.set_faults(false, 0);
 
-        // Assert BalState tip matches WorldOracle exactly.
+        // Assert NodeState tip matches WorldOracle exactly.
         let view = state.snapshot();
         let tip = oracle.tip_block().clone();
         assert_eq!(view.tip_hash, tip.hash, "{ctx}: tip_hash mismatch");
@@ -2248,7 +2248,7 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
                     if health.finalized_slot >= (p + 1) * SLOTS_PER_SYNC_COMMITTEE_PERIOD {
                         CACHE_IMMUTABLE
                     } else {
-                        ethlight_bal::http::CACHE_UPDATES_HEAD
+                        ethlight::http::CACHE_UPDATES_HEAD
                     };
                 assert_eq!(p_res.header("Cache-Control"), Some(expected_cc));
                 assert_eq!(p_res.header("Content-Type"), Some(CONTENT_TYPE_JSON));
@@ -2345,7 +2345,7 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
                     .unwrap_or_else(|e| panic!("{ctx}: crash NvmeTier::open failed (mode={crash_mode}): {e}")),
             );
             backend = Arc::new(TieredBackend::new(Arc::clone(&nvme), Arc::clone(&packs)));
-            state = Arc::new(BalState::new(
+            state = Arc::new(NodeState::new(
                 Arc::clone(&backend),
                 cfg.clone(),
                 ReadView::from_snapshot(packs.snapshot()),
@@ -2572,7 +2572,7 @@ fn dst_long_downtime_forward_catchup_and_contract_resplit() {
     let nvme1 =
         Arc::new(NvmeTier::open(&nvme_path, cfg.nvme.clone(), packs1.deployment_id()).unwrap());
     let backend1 = Arc::new(TieredBackend::new(Arc::clone(&nvme1), Arc::clone(&packs1)));
-    let state1 = Arc::new(BalState::new(
+    let state1 = Arc::new(NodeState::new(
         Arc::clone(&backend1),
         cfg.clone(),
         ReadView::from_snapshot(packs1.snapshot()),
@@ -2651,7 +2651,7 @@ fn dst_long_downtime_forward_catchup_and_contract_resplit() {
     let nvme2 =
         Arc::new(NvmeTier::open(&nvme_path, cfg.nvme.clone(), packs2.deployment_id()).unwrap());
     let backend2 = Arc::new(TieredBackend::new(Arc::clone(&nvme2), Arc::clone(&packs2)));
-    let state2 = Arc::new(BalState::new(
+    let state2 = Arc::new(NodeState::new(
         Arc::clone(&backend2),
         cfg.clone(),
         ReadView::from_snapshot(packs2.snapshot()),
@@ -2749,7 +2749,7 @@ fn dst_long_downtime_forward_catchup_and_contract_resplit() {
     let nvme3 =
         Arc::new(NvmeTier::open(&nvme_path, cfg.nvme.clone(), packs3.deployment_id()).unwrap());
     let backend3 = Arc::new(TieredBackend::new(Arc::clone(&nvme3), Arc::clone(&packs3)));
-    let state3 = Arc::new(BalState::new(
+    let state3 = Arc::new(NodeState::new(
         Arc::clone(&backend3),
         cfg.clone(),
         ReadView::from_snapshot(packs3.snapshot()),
@@ -2796,7 +2796,7 @@ fn dst_zombie_writer_split_brain_fence_halts_safely() {
     let nvme =
         Arc::new(NvmeTier::open(nvme_tmp.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap());
     let backend = Arc::new(TieredBackend::new(Arc::clone(&nvme), Arc::clone(&packs)));
-    let state = Arc::new(BalState::new(
+    let state = Arc::new(NodeState::new(
         Arc::clone(&backend),
         cfg.clone(),
         ReadView::from_snapshot(packs.snapshot()),
@@ -2878,7 +2878,7 @@ fn dst_zombie_writer_split_brain_fence_halts_safely() {
     let health: HealthStatus = serde_json::from_slice(&hz.body).unwrap();
     assert_eq!(health.status, "halted", "fenced node must report halted health");
 
-    // 2. Local BalState finalized head & PackStore manifest did NOT advance past epoch 3.
+    // 2. Local NodeState finalized head & PackStore manifest did NOT advance past epoch 3.
     assert_eq!(state.snapshot().finalized_hash, pre_fence_fin_hash);
     assert_eq!(packs.manifest().seq, 3);
     assert_eq!(packs.manifest().finalized_hash, pre_fence_fin_hash);

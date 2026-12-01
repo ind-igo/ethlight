@@ -1,17 +1,17 @@
-//! `ethlight-bal` — execution-free EIP-7928 BAL live-state origin binary
+//! `ethlight` — execution-free EIP-7928 BAL live-state origin binary
 //! (`docs/origin-spec.md`).
 
 use alloy_primitives::B256;
 use clap::{Parser, Subcommand};
-use ethlight_bal::bootstrap::verify_snapshot;
-use ethlight_bal::http::{spawn_http_with_config, HttpServerConfig};
-use ethlight_bal::ingest::{BeaconSource, HttpBeaconSource, Ingestor};
-use ethlight_bal::nvme::NvmeTier;
-use ethlight_bal::packs::PackStore;
-use ethlight_bal::s3::{S3ClientConfig, S3ObjectStore};
-use ethlight_bal::state::{BalState, BootstrapResolve, HeadMissResolver, ReadView};
-use ethlight_bal::tiered::TieredBackend;
-use ethlight_bal::OriginConfig;
+use ethlight::bootstrap::verify_snapshot;
+use ethlight::http::{spawn_http_with_config, HttpServerConfig};
+use ethlight::ingest::{BeaconSource, HttpBeaconSource, Ingestor};
+use ethlight::nvme::NvmeTier;
+use ethlight::packs::PackStore;
+use ethlight::s3::{S3ClientConfig, S3ObjectStore};
+use ethlight::state::{NodeState, BootstrapResolve, HeadMissResolver, ReadView};
+use ethlight::tiered::TieredBackend;
+use ethlight::OriginConfig;
 use ethlight_head::{HeadState, Network};
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -26,7 +26,7 @@ const CHECKPOINT_FILENAME: &str = "beacon_checkpoint.txt";
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "ethlight-bal",
+    name = "ethlight",
     version,
     about = "Execution-free EIP-7928 BAL origin and storage engine for ethlight"
 )]
@@ -312,7 +312,7 @@ fn beacon_block_header_ssz_root(
 }
 
 /// Extract `(finalized_beacon_slot, finalized_beacon_block_root)` from a
-/// sync-committee-verified `/head/finality` JSON payload stored in `BalState`.
+/// sync-committee-verified `/head/finality` JSON payload stored in `NodeState`.
 fn extract_finalized_beacon_checkpoint(finality_json: &[u8]) -> Option<(u64, B256)> {
     let v: serde_json::Value = serde_json::from_slice(finality_json).ok()?;
     let b = &v["data"]["finalized_header"]["beacon"];
@@ -464,7 +464,7 @@ fn run() -> Result<(), String> {
             #[cfg(feature = "reth-export")]
             {
                 use alloy_primitives::Bytes;
-                use ethlight_bal::bootstrap::StateSnapshotSource;
+                use ethlight::bootstrap::StateSnapshotSource;
                 let origin_cfg = load_origin_config(config.as_ref(), false)?;
                 let s3_cfg = s3.build_client_config()?;
                 let store = Arc::new(S3ObjectStore::new(s3_cfg).map_err(|e| e.to_string())?);
@@ -511,7 +511,7 @@ fn run() -> Result<(), String> {
                 } else {
                     None
                 };
-                let src = ethlight_bal::bootstrap::RethSnapshotSource::open_with_header_rlp(
+                let src = ethlight::bootstrap::RethSnapshotSource::open_with_header_rlp(
                     &reth_datadir,
                     block,
                     supplied_header_rlp,
@@ -532,7 +532,7 @@ fn run() -> Result<(), String> {
                     state_root = %src.state_root(),
                     "exporting frozen reth snapshot to S3..."
                 );
-                let report = ethlight_bal::bootstrap::export_snapshot(store, origin_cfg, &src)
+                let report = ethlight::bootstrap::export_snapshot(store, origin_cfg, &src)
                     .map_err(|e| format!("export failed: {e}"))?;
                 tracing::info!(
                     block = report.block_number,
@@ -620,7 +620,7 @@ fn run() -> Result<(), String> {
             let backend = Arc::new(TieredBackend::new(nvme, Arc::clone(&packs)));
 
             let initial_view = ReadView::from_snapshot(packs.snapshot());
-            let state = Arc::new(BalState::new(Arc::clone(&backend), origin_cfg.clone(), initial_view));
+            let state = Arc::new(NodeState::new(Arc::clone(&backend), origin_cfg.clone(), initial_view));
 
             // Bootstrap beacon light client: try persisted checkpoint first so restarts
             // >14 days after initial deploy succeed, falling back to `--checkpoint`.
@@ -771,7 +771,7 @@ fn run() -> Result<(), String> {
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("ethlight-bal error: {e}");
+        eprintln!("ethlight error: {e}");
         std::process::exit(1);
     }
 }

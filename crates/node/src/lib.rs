@@ -1,4 +1,4 @@
-//! `ethlight-bal`: execution-free EIP-7928 BAL origin and storage engine
+//! `ethlight`: execution-free EIP-7928 BAL origin and storage engine
 //! (`docs/origin-spec.md`).
 
 pub mod bootstrap;

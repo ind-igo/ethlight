@@ -3,7 +3,7 @@
 //! Pure request router [`handle_request`] plus multi-threaded `tiny_http`
 //! server [`spawn_http`] / [`spawn_http_with_config`] with panic isolation (`catch_unwind`).
 
-use crate::state::BalState;
+use crate::state::NodeState;
 use crate::store::{FinalizedBackend, StoreError};
 use alloy_primitives::B256;
 use alloy_trie::Nibbles;
@@ -127,7 +127,7 @@ impl Response {
     }
 }
 
-/// Route and handle a single `GET` request against [`BalState`] (`docs/origin-spec.md` §8).
+/// Route and handle a single `GET` request against [`NodeState`] (`docs/origin-spec.md` §8).
 ///
 /// - `GET /v1/a/<prefix>/<hash>` and `GET /v1/s/<owner>/<prefix>/<hash>`:
 ///   `?block=` is accepted & ignored; returns `200 immutable`, `404 no-store` on
@@ -139,7 +139,7 @@ impl Response {
 ///   beacon light-client JSON with spec `Cache-Control` headers.
 /// - `GET /healthz`: JSON [`crate::state::HealthStatus`] with `no-store`.
 pub fn handle_request<B: FinalizedBackend>(
-    state: &BalState<B>,
+    state: &NodeState<B>,
     path: &str,
     query: &str,
 ) -> Response {
@@ -161,7 +161,7 @@ pub fn handle_request<B: FinalizedBackend>(
     Response::error(404)
 }
 
-fn handle_v1<B: FinalizedBackend>(state: &BalState<B>, rest: &str) -> Response {
+fn handle_v1<B: FinalizedBackend>(state: &NodeState<B>, rest: &str) -> Response {
     let parts: Vec<&str> = rest.split('/').collect();
     match parts.as_slice() {
         ["a", prefix, h] => serve_tile(state, None, prefix, h),
@@ -177,7 +177,7 @@ fn handle_v1<B: FinalizedBackend>(state: &BalState<B>, rest: &str) -> Response {
 }
 
 fn serve_tile<B: FinalizedBackend>(
-    state: &BalState<B>,
+    state: &NodeState<B>,
     owner: Option<B256>,
     prefix: &str,
     h: &str,
@@ -210,7 +210,7 @@ fn serve_immutable(
     }
 }
 
-fn handle_head<B: FinalizedBackend>(state: &BalState<B>, rest: &str, query: &str) -> Response {
+fn handle_head<B: FinalizedBackend>(state: &NodeState<B>, rest: &str, query: &str) -> Response {
     use crate::state::BootstrapResolve;
     let parts: Vec<&str> = rest.split('/').collect();
     match parts.as_slice() {
@@ -310,7 +310,7 @@ fn parse_query_hash(s: &str) -> Result<B256, u16> {
     stripped.parse().map_err(|_| 400)
 }
 
-fn handle_healthz<B: FinalizedBackend>(state: &BalState<B>) -> Response {
+fn handle_healthz<B: FinalizedBackend>(state: &NodeState<B>) -> Response {
     let status = state.health_status();
     match serde_json::to_vec(&status) {
         Ok(body) => Response::ok_json(body, CACHE_NO_STORE),
@@ -395,10 +395,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Dispatch one `tiny_http` method + raw URL (with optional `?query`) against
-/// [`BalState`] with `catch_unwind` panic isolation and optional `X-Origin-Secret`
+/// [`NodeState`] with `catch_unwind` panic isolation and optional `X-Origin-Secret`
 /// enforcement (leaving `/healthz` accessible for health probes).
 fn dispatch_http_authorized<'a, B: FinalizedBackend>(
-    state: &BalState<B>,
+    state: &NodeState<B>,
     method: &tiny_http::Method,
     url: &str,
     origin_secret_header: impl IntoIterator<Item = &'a str>,
@@ -420,9 +420,9 @@ fn dispatch_http_authorized<'a, B: FinalizedBackend>(
 }
 
 /// Dispatch one `tiny_http` method + raw URL (with optional `?query`) against
-/// [`BalState`] with `catch_unwind` panic isolation.
+/// [`NodeState`] with `catch_unwind` panic isolation.
 fn dispatch_http<B: FinalizedBackend>(
-    state: &BalState<B>,
+    state: &NodeState<B>,
     method: &tiny_http::Method,
     url: &str,
 ) -> Response {
@@ -448,12 +448,12 @@ fn dispatch_http<B: FinalizedBackend>(
         .unwrap_or_else(|_| Response::error(500))
 }
 
-/// Spawn a multi-threaded `tiny_http` server serving [`BalState`] and return a
+/// Spawn a multi-threaded `tiny_http` server serving [`NodeState`] and return a
 /// handle for inspection / graceful shutdown.
 pub fn spawn_http<B: FinalizedBackend + 'static>(
     addr: SocketAddr,
     threads: usize,
-    state: Arc<BalState<B>>,
+    state: Arc<NodeState<B>>,
 ) -> io::Result<HttpServerHandle> {
     spawn_http_with_config(addr, threads, state, HttpServerConfig::default())
 }
@@ -462,7 +462,7 @@ pub fn spawn_http<B: FinalizedBackend + 'static>(
 pub fn spawn_http_with_config<B: FinalizedBackend + 'static>(
     addr: SocketAddr,
     threads: usize,
-    state: Arc<BalState<B>>,
+    state: Arc<NodeState<B>>,
     http_cfg: HttpServerConfig,
 ) -> io::Result<HttpServerHandle> {
     let server = Arc::new(tiny_http::Server::http(addr).map_err(io::Error::other)?);
@@ -592,7 +592,7 @@ mod tests {
         (root, nodes)
     }
 
-    fn make_fixture() -> (Arc<BalState<TestBackend>>, B256, B256, B256, B256, B256, B256) {
+    fn make_fixture() -> (Arc<NodeState<TestBackend>>, B256, B256, B256, B256, B256, B256) {
         let (acct_root, acct_nodes) = sample_trie(1, 20);
         let (stor_root, stor_nodes) = sample_trie(2, 10);
         let owner = keccak256(b"contract-owner");
@@ -628,7 +628,7 @@ mod tests {
         let bal_hash = keccak256(&raw_bal);
 
         let fin_hash = B256::repeat_byte(0x01);
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             backend,
             OriginConfig::default(),
             ReadView::new(0, fin_hash, acct_root, acct_nodes, HashMap::new()),
@@ -879,7 +879,7 @@ mod tests {
                 None
             }
         }
-        let panicking_state = BalState::new(
+        let panicking_state = NodeState::new(
             PanickingBackend,
             OriginConfig::default(),
             ReadView::new(0, B256::ZERO, B256::ZERO, HashMap::new(), HashMap::new()),
@@ -1017,7 +1017,7 @@ mod tests {
             .unwrap();
         let _ = mem.get_object("manifest.json").unwrap();
 
-        let state = BalState::new(
+        let state = NodeState::new(
             Arc::clone(&packs),
             OriginConfig::default(),
             ReadView::from_snapshot(packs.snapshot()),
@@ -1109,7 +1109,6 @@ mod tests {
         assert_eq!(root.header("Access-Control-Allow-Origin"), Some("*"));
         let html = String::from_utf8(root.body).unwrap();
         assert!(html.contains("<h1 class=\"mark\">ethlight</h1>"));
-        assert!(!html.contains("ethlight-bal"));
         assert!(html.contains("/app.js"));
 
         let app_js = handle_request(&state, "/app.js", "");

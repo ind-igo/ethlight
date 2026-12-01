@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tile", "crates/read", "crates/head", "crates/bal"]
+members = ["crates/tile", "crates/read", "crates/head", "crates/node"]
 
 [workspace.package]
 edition = "2024"
@@ -11,7 +11,7 @@ alloy-primitives = { version = "1.7", default-features = false, features = ["std
 alloy-rlp = { version = "0.3.17", default-features = false, features = ["std"] }
 alloy-trie = { version = "0.9.9", default-features = false, features = ["std", "ethereum"] }
 
-# Optional `ethlight-bal --features reth-export` patches (from reth v2.11.0):
+# Optional `ethlight --features reth-export` patches (from reth v2.11.0):
 [patch."https://github.com/alloy-rs/evm2"]
 evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
 [patch.crates-io]

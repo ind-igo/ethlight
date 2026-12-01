@@ -10,7 +10,7 @@
 //!   resolving `PackPtr`s strictly from `ReadView::finalized` and bounded by
 //!   `S3Config::max_in_flight`.
 //! - [`materialize_epoch_layers`]: Path-keyed epoch materializer that reads
-//!   finalized `BlockLayer`s directly from `BalState`, updates upper tries and
+//!   finalized `BlockLayer`s directly from `NodeState`, updates upper tries and
 //!   bottom `SubtreeBlob`s cleanly (supporting generic `old_depth -> new_depth`
 //!   storage resplits across `D0..=D5`, owner-keyed `upper_storage`, sparse
 //!   tries crossing pack depth, and shared node hashes), collects overwritten
@@ -25,7 +25,7 @@
 use crate::codec::{ContractMeta, PackDepth, PackPtr, SubtreeBlob, SubtreeKey};
 use crate::config::OriginConfig;
 use crate::packs::{EpochBatch, EpochFlushReport};
-use crate::state::{BalState, BlockLayer, LatestHead, ReadView, StateError};
+use crate::state::{NodeState, BlockLayer, LatestHead, ReadView, StateError};
 use crate::store::{FinalizedBackend, FinalizedSnapshot, ImmutableKind, ObjectStore, StoreError};
 use crate::tiered::{RebalanceReport, TieredBackend};
 use crate::trie_upd::{apply_parsed_bal, coalesce_bal, parse_bal, TrieDelta, TrieError};
@@ -115,13 +115,13 @@ pub enum IngestError {
     /// HARD HALT: chain attempted to reorg or walked behind a finalized block.
     BehindFinalized(String),
     /// HARD HALT: S3 epoch commit succeeded, but publishing the new snapshot into
-    /// `BalState` failed (in-memory state diverged from durable S3 state).
+    /// `NodeState` failed (in-memory state diverged from durable S3 state).
     PostCommitState(String),
     /// Broken parent chain or walk limit hit (retryable / recoverable via catch-up).
     ParentLinkage(String),
     /// Underlying S3/NVMe store error (`PreconditionFailed` is a fatal fence).
     Store(StoreError),
-    /// `BalState` mutation error.
+    /// `NodeState` mutation error.
     State(StateError),
     /// MPT / BAL decode or update error.
     Trie(TrieError),
@@ -838,7 +838,7 @@ pub fn prefetch_bal_subtrees<S: ObjectStore>(
 }
 
 // ============================================================================
-// 5. Finalized Epoch Materializer (reads directly from `BalState` BlockLayers)
+// 5. Finalized Epoch Materializer (reads directly from `NodeState` BlockLayers)
 // ============================================================================
 
 /// Output of materializing finalized `BlockLayer`s (`F+1..=F+k`) into an S3
@@ -891,7 +891,7 @@ impl FoldedTrieDelta {
 }
 
 /// Pure epoch materializer over finalized `BlockLayer`s `(F+1..=F+k)` read
-/// directly from [`BalState::unfinalized_chain_up_to`].
+/// directly from [`NodeState::unfinalized_chain_up_to`].
 pub fn materialize_epoch_layers<S: ObjectStore>(
     layers: &[Arc<BlockLayer>],
     view: &ReadView,
@@ -1701,10 +1701,10 @@ fn count_leaves_in_rlp(rlp: &[u8]) -> u64 {
 pub struct Ingestor<S: ObjectStore, C: BeaconSource, H: HeadTracker = HeadState> {
     head: H,
     backend: Arc<TieredBackend<S>>,
-    state: Arc<BalState<Arc<TieredBackend<S>>>>,
+    state: Arc<NodeState<Arc<TieredBackend<S>>>>,
     beacon: C,
     config: OriginConfig,
-    /// Latest beacon-finalized EL block hash in `BalState.unfinalized` awaiting S3 flush.
+    /// Latest beacon-finalized EL block hash in `NodeState.unfinalized` awaiting S3 flush.
     pending_finalized_hash: Option<B256>,
     /// Number of finalized blocks (`F+1..=pending_finalized_hash`) awaiting S3 flush.
     pending_finalized_count: u64,
@@ -1738,7 +1738,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
     pub fn new(
         head: H,
         backend: Arc<TieredBackend<S>>,
-        state: Arc<BalState<Arc<TieredBackend<S>>>>,
+        state: Arc<NodeState<Arc<TieredBackend<S>>>>,
         beacon: C,
         config: OriginConfig,
     ) -> Self {
@@ -1832,7 +1832,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         &self.backend
     }
 
-    pub fn state(&self) -> &Arc<BalState<Arc<TieredBackend<S>>>> {
+    pub fn state(&self) -> &Arc<NodeState<Arc<TieredBackend<S>>>> {
         &self.state
     }
 
@@ -1902,7 +1902,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
     /// **HARD INVARIANT:** Verifies `keccak256(raw_bal) == header.block_access_list_hash`,
     /// runs parallel subtree prefetch, applies the BAL to a pinned `ReadView`,
     /// and asserts `transition.new_state_root == header.state_root`. On any
-    /// mismatch, `BalState::push_unfinalized` is **NEVER** called and
+    /// mismatch, `NodeState::push_unfinalized` is **NEVER** called and
     /// `Err(IngestError::StateRootMismatch { .. })` is returned.
     pub fn apply_verified_envelope(
         &mut self,
@@ -1944,7 +1944,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         let reader = self.state.state_reader_for_view(Arc::clone(&view));
         let transition = apply_parsed_bal(&reader, view.tip_state_root(), &parsed_bal)?;
 
-        // HARD INVARIANT: exact state_root match before touching BalState.
+        // HARD INVARIANT: exact state_root match before touching NodeState.
         if transition.new_state_root != env.header.state_root {
             if speculative {
                 tracing::warn!(
@@ -2122,11 +2122,11 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
     ///    `/head/updates/<period>`) and cache `/head/finality` & `/head/optimistic`.
     /// 2. Sync execution chain to `head.selected()` — via backward walk for
     ///    short distances or chunked forward slot catch-up over long downtime.
-    /// 3. Mark beacon-finalized blocks in `BalState` ready for S3 flush.
+    /// 3. Mark beacon-finalized blocks in `NodeState` ready for S3 flush.
     /// 4. Flush S3 epoch pack + atomically install new `FinalizedSnapshot` into
     ///    `ReadView` + run NVMe Pareto rebalance when
     ///    `pending_finalized_count >= config.packs.epoch_flush_blocks`.
-    /// 5. Refresh `/healthz` metrics on `BalState`.
+    /// 5. Refresh `/healthz` metrics on `NodeState`.
     pub fn poll_once(&mut self, now_unix: Option<u64>) -> Result<PollReport, IngestError> {
         let mut report = PollReport::default();
 
@@ -2195,7 +2195,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         }
 
         // Publish `/head/finality` & `/head/optimistic` ONLY AFTER execution blocks
-        // up to `selected.el_hash` are applied to `BalState`, so clients never read
+        // up to `selected.el_hash` are applied to `NodeState`, so clients never read
         // a head pointing at uningested blocks (404s during catch-up or after halt).
         if let Some(bytes) = self.unpublished_finality.take() {
             if let Some(cb) = self.on_finality.as_mut() {
@@ -2607,7 +2607,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
 
     /// Durably flush all currently pending finalized blocks (`F+1..=F+k`) to
     /// Tier 2 S3 + Tier 1 NVMe, atomically install the new `FinalizedSnapshot`
-    /// into `BalState` + 256-block retention, and execute Pareto NVMe rebalancing.
+    /// into `NodeState` + 256-block retention, and execute Pareto NVMe rebalancing.
     ///
     /// Safe to call explicitly on graceful shutdown.
     pub fn flush_pending_epoch(&mut self) -> Result<Option<EpochFlushReport>, IngestError> {
@@ -2631,7 +2631,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
 
         let layers = view.unfinalized_chain_up_to(target_hash).ok_or_else(|| {
             IngestError::ParentLinkage(format!(
-                "pending finalized block {target_hash:#x} not found in BalState unfinalized chain"
+                "pending finalized block {target_hash:#x} not found in NodeState unfinalized chain"
             ))
         })?;
         if layers.is_empty() {
@@ -2695,7 +2695,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             )
             .map_err(|e| {
                 IngestError::PostCommitState(format!(
-                    "S3 committed finalized block {} ({:#x}) but BalState advance failed: {e}",
+                    "S3 committed finalized block {} ({:#x}) but NodeState advance failed: {e}",
                     mat.target_number, mat.target_hash
                 ))
             })?;
@@ -2875,7 +2875,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
     }
 
     /// Parse a Beacon API `updates` JSON array and populate immutable
-    /// `/head/updates/<period>` entries on `BalState`.
+    /// `/head/updates/<period>` entries on `NodeState`.
     fn cache_period_updates(&self, start_period: u64, updates_bytes: &Bytes) -> usize {
         let Ok(serde_json::Value::Array(elems)) = serde_json::from_slice(updates_bytes) else {
             return 0;
@@ -3737,7 +3737,7 @@ mod tests {
     }
 
     fn verify_account_via_tiles<B: FinalizedBackend>(
-        state: &BalState<B>,
+        state: &NodeState<B>,
         root: B256,
         addr: Address,
     ) -> Option<TrieAccount> {
@@ -3760,7 +3760,7 @@ mod tests {
     }
 
     fn verify_storage_via_tiles<B: FinalizedBackend>(
-        state: &BalState<B>,
+        state: &NodeState<B>,
         owner: B256,
         storage_root: B256,
         slot: U256,
@@ -3824,7 +3824,7 @@ mod tests {
 
         let genesis_hash = B256::repeat_byte(0x01);
         let genesis_beacon = B256::repeat_byte(0xa0);
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -3953,7 +3953,7 @@ mod tests {
         let backend = Arc::new(TieredBackend::new(nvme, packs));
 
         let genesis_hash = B256::repeat_byte(0x01);
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -4028,7 +4028,7 @@ mod tests {
 
         let genesis_hash = B256::repeat_byte(0x01);
         let genesis_beacon = B256::repeat_byte(0xc0);
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -4132,7 +4132,7 @@ mod tests {
 
         let genesis_hash = B256::repeat_byte(0x01);
         let genesis_beacon = B256::repeat_byte(0x90);
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -4287,7 +4287,7 @@ mod tests {
         let recovered_backend =
             Arc::new(TieredBackend::new(recovered_nvme, Arc::clone(&recovered_packs)));
         let recovered_view = ReadView::from_snapshot(recovered_packs.snapshot());
-        let recovered_state = Arc::new(BalState::new(recovered_backend, cfg, recovered_view));
+        let recovered_state = Arc::new(NodeState::new(recovered_backend, cfg, recovered_view));
 
         let rec_acct = verify_account_via_tiles(&recovered_state, root4, contract).unwrap();
         assert_eq!(rec_acct.code_hash, keccak256(&code));
@@ -4329,7 +4329,7 @@ mod tests {
         let backend = Arc::new(TieredBackend::new(nvme, packs));
 
         let genesis_hash = B256::repeat_byte(0x01);
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -4403,7 +4403,7 @@ mod tests {
         let gets_after_prefetch = mem.get_count.load(Ordering::Relaxed);
         assert_eq!(gets_after_prefetch - gets_before, 6);
 
-        let cold_state = BalState::new(Arc::clone(&cold_backend), cfg, (*cold_view).clone());
+        let cold_state = NodeState::new(Arc::clone(&cold_backend), cfg, (*cold_view).clone());
         let reader = cold_state.state_reader();
         let transition = apply_parsed_bal(&reader, root1, &bal2).unwrap();
         let expected_root2 = ref_state.apply(&bal2);
@@ -4436,7 +4436,7 @@ mod tests {
         let backend = Arc::new(TieredBackend::new(nvme, packs));
 
         let genesis_hash = B256::repeat_byte(0x01);
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -4580,7 +4580,7 @@ mod tests {
 
         let genesis_hash = B256::repeat_byte(0x01);
         let genesis_beacon = B256::repeat_byte(0x80);
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -4704,7 +4704,7 @@ mod tests {
         let genesis_hash = B256::repeat_byte(0x01);
         let genesis_beacon = B256::repeat_byte(0x10);
         let base_slot = 1_000u64;
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -4808,7 +4808,7 @@ mod tests {
         let genesis_hash = B256::repeat_byte(0x01);
         let genesis_beacon = B256::repeat_byte(0x20);
         let p5_slot = 5 * SLOTS_PER_SYNC_COMMITTEE_PERIOD + 10;
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -4884,7 +4884,7 @@ mod tests {
         let backend = Arc::new(TieredBackend::new(nvme, packs));
 
         let genesis_hash = B256::repeat_byte(0x01);
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -5266,7 +5266,7 @@ mod tests {
         let genesis_beacon = B256::repeat_byte(0x20);
         let p = 10u64;
         let p_fin_slot = p * SLOTS_PER_SYNC_COMMITTEE_PERIOD + 8_160;
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -5385,7 +5385,7 @@ mod tests {
         let genesis_hash = B256::repeat_byte(0x01);
         let genesis_beacon = B256::repeat_byte(0x10);
         let base_slot = 2_000u64;
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -5465,7 +5465,7 @@ mod tests {
         );
         // Must reject in Phase 1 with ZERO blocks applied and ZERO S3 flushes!
         assert!(ingestor.poll_once(None).is_err());
-        assert_eq!(state.snapshot().tip_hash, u1_hash, "fake chain must not mutate BalState");
+        assert_eq!(state.snapshot().tip_hash, u1_hash, "fake chain must not mutate NodeState");
         assert_eq!(state.snapshot().finalized_number, 0, "fake chain must not finalize anything");
         assert_eq!(backend.packs().manifest().seq, 0, "fake chain must not flush to S3");
 
@@ -5606,7 +5606,7 @@ mod tests {
 
         let genesis_hash = B256::repeat_byte(0x01);
         let genesis_beacon = B256::repeat_byte(0x20);
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
@@ -5675,7 +5675,7 @@ mod tests {
 
         let genesis_hash = B256::repeat_byte(0x01);
         let genesis_beacon = B256::repeat_byte(0x10);
-        let state = Arc::new(BalState::new(
+        let state = Arc::new(NodeState::new(
             Arc::clone(&backend),
             cfg.clone(),
             genesis_view(genesis_hash),
