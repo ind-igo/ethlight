@@ -505,14 +505,14 @@ impl RefTrieOracle {
             self.account_nodes.remove(p);
         }
         for (p, _, rlp) in &t.account_delta.written {
-            self.account_nodes.insert(*p, rlp.clone());
+            self.account_nodes.insert(*p, rlp.to_vec());
         }
         for (&owner, delta) in &t.storage_deltas {
             for (p, _) in &delta.deleted {
                 self.storage_nodes.remove(&(owner, *p));
             }
             for (p, _, rlp) in &delta.written {
-                self.storage_nodes.insert((owner, *p), rlp.clone());
+                self.storage_nodes.insert((owner, *p), rlp.to_vec());
             }
         }
         self.state_root = t.new_state_root;
@@ -1477,7 +1477,7 @@ fn run_phase3_replay_and_benchmark(
 
     // 1. Bootstrap pre-state into MemObjectStore via export_snapshot + verify_snapshot.
     let t_exp = Instant::now();
-    let exp_report = export_snapshot(Arc::clone(&mem_store), cfg.clone(), &synth.pre_state, false)?;
+    let exp_report = export_snapshot(Arc::clone(&mem_store), cfg.clone(), &synth.pre_state)?;
     let dt_exp = t_exp.elapsed();
     println!(
         "  export_snapshot: {:.2}s | accts={} contracts={} acct_subtrees={} stor_subtrees={} bytecodes={} root={:#x}",
@@ -1491,12 +1491,8 @@ fn run_phase3_replay_and_benchmark(
     );
 
     let t_ver0 = Instant::now();
-    let ver0_report = verify_snapshot(
-        Arc::clone(&mem_store),
-        cfg.clone(),
-        false,
-        Some(synth.pre_state.block_hash),
-    )?;
+    let ver0_report =
+        verify_snapshot(Arc::clone(&mem_store), cfg.clone(), Some(synth.pre_state.block_hash))?;
     let dt_ver0 = t_ver0.elapsed();
     println!(
         "  verify_snapshot (pre): {:.2}s | acct_nodes={} stor_nodes={} accts={} contracts={} bytecodes={} [PASSED]",
@@ -1724,12 +1720,7 @@ fn run_phase3_replay_and_benchmark(
 
     // 4. Exhaustive post-replay verify_snapshot over the S3 bucket.
     let t_ver_post = Instant::now();
-    let ver_post = verify_snapshot(
-        Arc::clone(&mem_store),
-        cfg.clone(),
-        false,
-        Some(last_block_hash),
-    )?;
+    let ver_post = verify_snapshot(Arc::clone(&mem_store), cfg.clone(), Some(last_block_hash))?;
     let dt_ver_post = t_ver_post.elapsed();
     if ver_post.state_root != synth.final_oracle_state_root {
         return Err(format!(

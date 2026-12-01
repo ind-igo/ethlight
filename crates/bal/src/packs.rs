@@ -15,12 +15,12 @@ use crate::config::{OriginConfig, S3Config};
 use crate::disk_index::{
     cleanup_unreferenced_files, encode_contract_meta_bytes, encode_immutable_key,
     encode_pack_ptr_bytes, encode_storage_key, load_active_meta, load_upper_cache,
-    save_active_meta, save_upper_cache, ActiveIndexMeta, ContractMetaDisk, DiskIndexBundle,
-    ExternalSorter, ImmutablePtrDisk, SortedTableWriter, StoragePtrDisk,
-    DEFAULT_FENCEPOST_STRIDE, DEFAULT_SORTER_MEM_BYTES,
+    save_active_meta, save_upper_cache, ActiveIndexMeta, DiskIndexBundle, ExternalSorter,
+    ImmutablePtrDisk, SortedTableWriter, StoragePtrDisk, DEFAULT_FENCEPOST_STRIDE,
+    DEFAULT_SORTER_MEM_BYTES,
 };
 use crate::store::{FinalizedBackend, FinalizedSnapshot, ImmutableKind, ObjectStore, StoreError};
-use alloy_primitives::{keccak256, Bytes, B256};
+use alloy_primitives::{Bytes, B256};
 use alloy_trie::Nibbles;
 use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -47,8 +47,10 @@ pub const PACK_TRAILER_LEN: usize = 48;
 
 /// Checkpoint file header magic (`ELCK`).
 pub const CHECKPOINT_MAGIC: [u8; 4] = *b"ELCK";
-/// Current checkpoint wire format version.
-pub const CHECKPOINT_VERSION: u16 = 1;
+/// Legacy v1 checkpoint version (accepted on read, automatically upgraded to v2 on next write).
+const CHECKPOINT_VERSION_V1: u16 = 1;
+/// Current checkpoint wire format version (section 4 stores only `depth >= D1` split contracts).
+pub const CHECKPOINT_VERSION: u16 = 2;
 /// Fixed checkpoint header length in bytes: `magic(4) + version(2) + flags(2) + seq(8) + compressed_len(8)`.
 pub const CHECKPOINT_HEADER_LEN: usize = 24;
 /// Fixed checkpoint trailer length in bytes: `blake3(32)`.
@@ -780,19 +782,6 @@ pub fn generate_deployment_id() -> B256 {
     }
 }
 
-/// Legacy deterministic deployment stamp helper (superseded by [`generate_deployment_id`]).
-pub fn compute_deployment_id(
-    finalized_hash: B256,
-    finalized_state_root: B256,
-    finalized_number: u64,
-) -> B256 {
-    let mut buf = [0u8; 32 + 32 + 8];
-    buf[0..32].copy_from_slice(finalized_hash.as_slice());
-    buf[32..64].copy_from_slice(finalized_state_root.as_slice());
-    buf[64..72].copy_from_slice(&finalized_number.to_be_bytes());
-    keccak256(buf)
-}
-
 fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -838,205 +827,8 @@ impl Default for Manifest {
 }
 
 // ============================================================================
-// Checkpoint Wire Format
+// Unified Streaming Checkpoint Wire Format (`ELCK` v1/v2)
 // ============================================================================
-
-/// Decoded contents of a pointer-index + upper-trie checkpoint.
-#[derive(Debug, Clone)]
-pub struct CheckpointData {
-    pub seq: u64,
-    pub accounts: Vec<(u32, PackPtr)>,
-    pub storage: Vec<((B256, PackDepth, u32), PackPtr)>,
-    pub immutables: Vec<((ImmutableKind, B256), PackPtr)>,
-    pub contract_meta: Vec<(B256, ContractMeta)>,
-    pub upper_account: Vec<(Nibbles, Bytes)>,
-    pub upper_storage: Vec<((B256, Nibbles), Bytes)>,
-}
-
-/// Encode a checkpoint with `ELCK` v1 header, zstd body, and 32-byte BLAKE3 trailer.
-pub fn encode_checkpoint(data: &CheckpointData, zstd_level: i32) -> Result<Vec<u8>, StoreError> {
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&u32_checked(data.accounts.len(), "checkpoint accounts")?.to_le_bytes());
-    for &(prefix, ptr) in &data.accounts {
-        raw.extend_from_slice(&prefix.to_le_bytes());
-        encode_pack_ptr(&mut raw, ptr);
-    }
-
-    raw.extend_from_slice(&u32_checked(data.storage.len(), "checkpoint storage")?.to_le_bytes());
-    for &((owner, depth, prefix), ptr) in &data.storage {
-        raw.extend_from_slice(owner.as_slice());
-        raw.push(depth as u8);
-        raw.extend_from_slice(&prefix.to_le_bytes());
-        encode_pack_ptr(&mut raw, ptr);
-    }
-
-    raw.extend_from_slice(
-        &u32_checked(data.immutables.len(), "checkpoint immutables")?.to_le_bytes(),
-    );
-    for &((kind, hash), ptr) in &data.immutables {
-        raw.push(kind as u8);
-        raw.extend_from_slice(hash.as_slice());
-        encode_pack_ptr(&mut raw, ptr);
-    }
-
-    raw.extend_from_slice(
-        &u32_checked(data.contract_meta.len(), "checkpoint contract_meta")?.to_le_bytes(),
-    );
-    for &(owner, meta) in &data.contract_meta {
-        raw.extend_from_slice(owner.as_slice());
-        encode_contract_meta(&mut raw, &meta);
-    }
-
-    raw.extend_from_slice(
-        &u32_checked(data.upper_account.len(), "checkpoint upper_account")?.to_le_bytes(),
-    );
-    for (nibbles, val) in &data.upper_account {
-        encode_nibbles(&mut raw, nibbles)?;
-        encode_bytes(&mut raw, val)?;
-    }
-
-    raw.extend_from_slice(
-        &u32_checked(data.upper_storage.len(), "checkpoint upper_storage")?.to_le_bytes(),
-    );
-    for ((owner, nibbles), val) in &data.upper_storage {
-        raw.extend_from_slice(owner.as_slice());
-        encode_nibbles(&mut raw, nibbles)?;
-        encode_bytes(&mut raw, val)?;
-    }
-
-    let compressed = zstd::stream::encode_all(Cursor::new(raw), zstd_level)
-        .map_err(|e| StoreError::Backend(format!("zstd encode checkpoint: {e}")))?;
-
-    let mut out = Vec::with_capacity(
-        CHECKPOINT_HEADER_LEN + compressed.len() + CHECKPOINT_TRAILER_LEN,
-    );
-    out.extend_from_slice(&CHECKPOINT_MAGIC);
-    out.extend_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&data.seq.to_le_bytes());
-    out.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
-    out.extend_from_slice(&compressed);
-    let digest = blake3::hash(&out);
-    out.extend_from_slice(digest.as_bytes());
-    Ok(out)
-}
-
-/// Decode and validate a checkpoint (`ELCK` v1, seq match, BLAKE3 checksum).
-pub fn decode_checkpoint(bytes: &[u8], expected_seq: u64) -> Result<CheckpointData, StoreError> {
-    if bytes.len() < CHECKPOINT_HEADER_LEN + CHECKPOINT_TRAILER_LEN {
-        return Err(StoreError::Backend(format!(
-            "checkpoint truncated ({} bytes)",
-            bytes.len()
-        )));
-    }
-    let body_end = bytes.len() - CHECKPOINT_TRAILER_LEN;
-    let expected_hash = &bytes[body_end..];
-    let actual_hash = blake3::hash(&bytes[..body_end]);
-    if actual_hash.as_bytes() != expected_hash {
-        return Err(StoreError::Backend("checkpoint BLAKE3 checksum mismatch".into()));
-    }
-    if bytes[0..4] != CHECKPOINT_MAGIC {
-        return Err(StoreError::Backend("invalid checkpoint magic".into()));
-    }
-    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != CHECKPOINT_VERSION {
-        return Err(StoreError::Backend(format!(
-            "unsupported checkpoint version {version}"
-        )));
-    }
-    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-    if flags != 0 {
-        return Err(StoreError::Backend(format!(
-            "unsupported checkpoint flags {flags:#x}"
-        )));
-    }
-    let seq = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-    if seq != expected_seq {
-        return Err(StoreError::Backend(format!(
-            "checkpoint seq mismatch: expected {expected_seq}, got {seq}"
-        )));
-    }
-    let compressed_len = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
-    let actual_compressed_len = (body_end - CHECKPOINT_HEADER_LEN) as u64;
-    if compressed_len != actual_compressed_len {
-        return Err(StoreError::Backend(format!(
-            "checkpoint compressed_len mismatch: header {compressed_len}, actual {actual_compressed_len}"
-        )));
-    }
-
-    let raw = crate::trie_util::decode_zstd_bounded(
-        &bytes[CHECKPOINT_HEADER_LEN..body_end],
-        8 * 1024 * 1024 * 1024,
-        "checkpoint",
-    )
-    .map_err(StoreError::Backend)?;
-    let mut r = BinReader::new(&raw);
-
-    let acct_n = r.read_u32()? as usize;
-    let mut accounts = Vec::with_capacity(acct_n.min(65_536));
-    for _ in 0..acct_n {
-        let prefix = r.read_u32()?;
-        validate_subtree_key(&SubtreeKey::Account(prefix))?;
-        let ptr = decode_pack_ptr(&mut r)?;
-        accounts.push((prefix, ptr));
-    }
-
-    let stor_n = r.read_u32()? as usize;
-    let mut storage = Vec::with_capacity(stor_n.min(65_536));
-    for _ in 0..stor_n {
-        let owner = r.read_b256()?;
-        let depth = PackDepth::from_u8(r.read_u8()?).map_err(StoreError::Backend)?;
-        let prefix = r.read_u32()?;
-        validate_subtree_key(&SubtreeKey::Storage { owner, depth, prefix })?;
-        let ptr = decode_pack_ptr(&mut r)?;
-        storage.push(((owner, depth, prefix), ptr));
-    }
-
-    let imm_n = r.read_u32()? as usize;
-    let mut immutables = Vec::with_capacity(imm_n.min(65_536));
-    for _ in 0..imm_n {
-        let kind = immutable_kind_from_u8(r.read_u8()?)?;
-        let hash = r.read_b256()?;
-        let ptr = decode_pack_ptr(&mut r)?;
-        immutables.push(((kind, hash), ptr));
-    }
-
-    let meta_n = r.read_u32()? as usize;
-    let mut contract_meta = Vec::with_capacity(meta_n.min(4096));
-    for _ in 0..meta_n {
-        let owner = r.read_b256()?;
-        let meta = decode_contract_meta(&mut r)?;
-        contract_meta.push((owner, meta));
-    }
-
-    let ua_n = r.read_u32()? as usize;
-    let mut upper_account = Vec::with_capacity(ua_n.min(4096));
-    for _ in 0..ua_n {
-        let nibbles = decode_nibbles(&mut r)?;
-        let val = decode_bytes(&mut r)?;
-        upper_account.push((nibbles, val));
-    }
-
-    let us_n = r.read_u32()? as usize;
-    let mut upper_storage = Vec::with_capacity(us_n.min(4096));
-    for _ in 0..us_n {
-        let owner = r.read_b256()?;
-        let nibbles = decode_nibbles(&mut r)?;
-        let val = decode_bytes(&mut r)?;
-        upper_storage.push(((owner, nibbles), val));
-    }
-
-    r.ensure_eof("checkpoint")?;
-    Ok(CheckpointData {
-        seq,
-        accounts,
-        storage,
-        immutables,
-        contract_meta,
-        upper_account,
-        upper_storage,
-    })
-}
 
 /// RAII guard that removes a temporary file on drop (even on error/unwind).
 struct TempFileGuard(PathBuf);
@@ -1168,43 +960,33 @@ impl<R: Read> StreamBinReader<R> {
     }
 }
 
-/// Stream-verify and stream-decode an `ELCK` v1 checkpoint file on disk directly into
-/// NVMe disk-backed sorted tables (`<idx_dir>/ckpt_<seq:08x>_*.idx` + `upper.bin` +
-/// `active.meta`) using bounded RAM (~64 MiB sorter buffer, zero full-table heap load).
-pub fn decode_checkpoint_file_to_disk_index(
-    ckpt_path: &Path,
+/// Verify an `ELCK` v1/v2 header + streaming BLAKE3 trailer on `reader` (`total_len` bytes)
+/// and return the compressed body length ready to stream from `CHECKPOINT_HEADER_LEN`.
+fn verify_checkpoint_envelope<R: Read + Seek>(
+    reader: &mut R,
+    total_len: u64,
     expected_seq: u64,
-    deployment_id: B256,
-    dense_accounts: bool,
-    idx_dir: &Path,
-    sorter_mem_bytes: usize,
-) -> Result<(FinalizedSnapshot, ActiveIndexMeta), StoreError> {
-    fs::create_dir_all(idx_dir)
-        .map_err(|e| StoreError::Backend(format!("create idx dir {}: {e}", idx_dir.display())))?;
-
-    let mut file = File::open(ckpt_path)
-        .map_err(|e| StoreError::Backend(format!("open checkpoint {}: {e}", ckpt_path.display())))?;
-    let file_len = file
-        .metadata()
-        .map_err(|e| StoreError::Backend(format!("stat checkpoint {}: {e}", ckpt_path.display())))?
-        .len();
+) -> Result<u64, StoreError> {
     let min_len = (CHECKPOINT_HEADER_LEN + CHECKPOINT_TRAILER_LEN) as u64;
-    if file_len < min_len {
+    if total_len < min_len {
         return Err(StoreError::Backend(format!(
-            "checkpoint truncated ({file_len} bytes)"
+            "checkpoint truncated ({total_len} bytes)"
         )));
     }
-    let body_end = file_len - CHECKPOINT_TRAILER_LEN as u64;
+    let body_end = total_len - CHECKPOINT_TRAILER_LEN as u64;
 
-    // 1. Verify header + streaming BLAKE3 over 0..body_end against the 32-byte trailer.
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| StoreError::Backend(format!("seek checkpoint start: {e}")))?;
     let mut header = [0u8; CHECKPOINT_HEADER_LEN];
-    file.read_exact(&mut header)
+    reader
+        .read_exact(&mut header)
         .map_err(|e| StoreError::Backend(format!("read checkpoint header: {e}")))?;
     if header[0..4] != CHECKPOINT_MAGIC {
         return Err(StoreError::Backend("invalid checkpoint magic".into()));
     }
     let version = u16::from_le_bytes([header[4], header[5]]);
-    if version != CHECKPOINT_VERSION {
+    if version != CHECKPOINT_VERSION && version != CHECKPOINT_VERSION_V1 {
         return Err(StoreError::Backend(format!(
             "unsupported checkpoint version {version}"
         )));
@@ -1235,30 +1017,36 @@ pub fn decode_checkpoint_file_to_disk_index(
     let mut remaining = actual_compressed_len;
     while remaining > 0 {
         let to_read = (remaining as usize).min(hash_buf.len());
-        file.read_exact(&mut hash_buf[..to_read])
+        reader
+            .read_exact(&mut hash_buf[..to_read])
             .map_err(|e| StoreError::Backend(format!("hash checkpoint body: {e}")))?;
         hasher.update(&hash_buf[..to_read]);
         remaining -= to_read as u64;
     }
     let mut expected_hash = [0u8; CHECKPOINT_TRAILER_LEN];
-    file.read_exact(&mut expected_hash)
+    reader
+        .read_exact(&mut expected_hash)
         .map_err(|e| StoreError::Backend(format!("read checkpoint trailer: {e}")))?;
     if hasher.finalize().as_bytes() != &expected_hash {
         return Err(StoreError::Backend("checkpoint BLAKE3 checksum mismatch".into()));
     }
 
-    // 2. Stream-decompress body via zstd directly into AccountPtrTable + ExternalSorters.
-    file.seek(SeekFrom::Start(CHECKPOINT_HEADER_LEN as u64))
+    reader
+        .seek(SeekFrom::Start(CHECKPOINT_HEADER_LEN as u64))
         .map_err(|e| StoreError::Backend(format!("seek checkpoint body: {e}")))?;
-    let limited = BufReader::with_capacity(256 * 1024, file.take(compressed_len));
-    let decoder = zstd::stream::read::Decoder::new(limited)
-        .map_err(|e| StoreError::Backend(format!("init zstd checkpoint decoder: {e}")))?;
-    let mut r = StreamBinReader::new(BufReader::with_capacity(256 * 1024, decoder));
+    Ok(compressed_len)
+}
 
-    let active = ActiveIndexMeta::for_generation(deployment_id, expected_seq);
-    let mut snap = FinalizedSnapshot::empty_authoritative(dense_accounts);
-
-    // Section 1: accounts
+/// Shared streaming decoder for `ELCK` v1/v2 checkpoint payloads: populates `snap`'s
+/// `accounts`, `split_contracts` (`depth >= D1`), `upper_account`, and `upper_storage`,
+/// while delegating `storage` and `immutables` records to caller callbacks (either
+/// `ExternalSorter` on NVMe or in-memory overlays).
+fn decode_checkpoint_sections<R: Read>(
+    mut r: StreamBinReader<R>,
+    snap: &mut FinalizedSnapshot,
+    mut on_storage: impl FnMut(&mut FinalizedSnapshot, B256, PackDepth, u32, PackPtr) -> Result<(), StoreError>,
+    mut on_immutable: impl FnMut(&mut FinalizedSnapshot, ImmutableKind, B256, PackPtr) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     let acct_n = r.read_u32()? as usize;
     for _ in 0..acct_n {
         let prefix = r.read_u32()?;
@@ -1267,54 +1055,37 @@ pub fn decode_checkpoint_file_to_disk_index(
         snap.accounts.set(prefix, ptr);
     }
 
-    // Section 2: storage -> StoragePtrDisk (sorter dropped immediately after finish)
     let stor_n = r.read_u32()? as usize;
-    let storage_path = idx_dir.join(&active.storage_file);
-    let storage_disk = {
-        let mut sorter = ExternalSorter::<37, 12>::new(idx_dir, "storage", sorter_mem_bytes)?;
-        for _ in 0..stor_n {
-            let owner = r.read_b256()?;
-            let depth = PackDepth::from_u8(r.read_u8()?).map_err(StoreError::Backend)?;
-            let prefix = r.read_u32()?;
-            validate_subtree_key(&SubtreeKey::Storage { owner, depth, prefix })?;
-            let ptr = r.read_pack_ptr()?;
-            if !ptr.is_empty() {
-                sorter.push(encode_storage_key(owner, depth, prefix), encode_pack_ptr_bytes(ptr))?;
-            }
+    for _ in 0..stor_n {
+        let owner = r.read_b256()?;
+        let depth = PackDepth::from_u8(r.read_u8()?).map_err(StoreError::Backend)?;
+        let prefix = r.read_u32()?;
+        validate_subtree_key(&SubtreeKey::Storage { owner, depth, prefix })?;
+        let ptr = r.read_pack_ptr()?;
+        if !ptr.is_empty() {
+            on_storage(snap, owner, depth, prefix, ptr)?;
         }
-        Arc::new(StoragePtrDisk::from_table(sorter.finish(&storage_path)?))
-    };
+    }
 
-    // Section 3: immutables -> ImmutablePtrDisk (sorter dropped immediately after finish)
     let imm_n = r.read_u32()? as usize;
-    let imm_path = idx_dir.join(&active.immutables_file);
-    let imm_disk = {
-        let mut sorter = ExternalSorter::<33, 12>::new(idx_dir, "imm", sorter_mem_bytes)?;
-        for _ in 0..imm_n {
-            let kind = immutable_kind_from_u8(r.read_u8()?)?;
-            let hash = r.read_b256()?;
-            let ptr = r.read_pack_ptr()?;
-            if !ptr.is_empty() {
-                sorter.push(encode_immutable_key(kind, hash), encode_pack_ptr_bytes(ptr))?;
-            }
+    for _ in 0..imm_n {
+        let kind = immutable_kind_from_u8(r.read_u8()?)?;
+        let hash = r.read_b256()?;
+        let ptr = r.read_pack_ptr()?;
+        if !ptr.is_empty() {
+            on_immutable(snap, kind, hash, ptr)?;
         }
-        Arc::new(ImmutablePtrDisk::from_table(sorter.finish(&imm_path)?))
-    };
+    }
 
-    // Section 4: contract_meta -> ContractMetaDisk (sorter dropped immediately after finish)
+    // Section 4: split_contracts (v1 checkpoints also include D0 rows, which are skipped here
+    // since D0 contracts derive metadata directly from `(owner, D0, 0)` in `storage`).
     let meta_n = r.read_u32()? as usize;
-    let meta_path = idx_dir.join(&active.meta_file);
-    let meta_disk = {
-        let mut sorter = ExternalSorter::<32, 17>::new(idx_dir, "meta", sorter_mem_bytes)?;
-        for _ in 0..meta_n {
-            let owner = r.read_b256()?;
-            let meta = r.read_contract_meta()?;
-            sorter.push(*owner.as_ref(), encode_contract_meta_bytes(meta))?;
-        }
-        Arc::new(ContractMetaDisk::from_table(sorter.finish(&meta_path)?))
-    };
+    for _ in 0..meta_n {
+        let owner = r.read_b256()?;
+        let meta = r.read_contract_meta()?;
+        snap.set_contract_meta(owner, meta);
+    }
 
-    // Section 5: upper_account
     let ua_n = r.read_u32()? as usize;
     for _ in 0..ua_n {
         let nibbles = r.read_nibbles()?;
@@ -1322,7 +1093,6 @@ pub fn decode_checkpoint_file_to_disk_index(
         snap.upper_account.insert(nibbles, val);
     }
 
-    // Section 6: upper_storage
     let us_n = r.read_u32()? as usize;
     let mut by_owner: HashMap<B256, HashMap<Nibbles, Bytes>> = HashMap::new();
     for _ in 0..us_n {
@@ -1335,15 +1105,90 @@ pub fn decode_checkpoint_file_to_disk_index(
         snap.upper_storage.insert(owner, Arc::new(inner));
     }
 
-    r.ensure_eof("checkpoint")?;
+    r.ensure_eof("checkpoint")
+}
 
-    // 3. Persist local warm-restart upper cache + active.meta atomically.
+/// Stream-verify and stream-decode an `ELCK` v1/v2 checkpoint file on disk directly into
+/// NVMe disk-backed sorted tables (`<idx_dir>/ckpt_<seq:08x>_*.idx` + `upper.bin` +
+/// `active.meta`) using bounded RAM (~64 MiB sorter buffer, zero full-table heap load).
+pub fn decode_checkpoint_file_to_disk_index(
+    ckpt_path: &Path,
+    expected_seq: u64,
+    deployment_id: B256,
+    idx_dir: &Path,
+    sorter_mem_bytes: usize,
+) -> Result<(FinalizedSnapshot, ActiveIndexMeta), StoreError> {
+    fs::create_dir_all(idx_dir)
+        .map_err(|e| StoreError::Backend(format!("create idx dir {}: {e}", idx_dir.display())))?;
+
+    let mut file = File::open(ckpt_path)
+        .map_err(|e| StoreError::Backend(format!("open checkpoint {}: {e}", ckpt_path.display())))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| StoreError::Backend(format!("stat checkpoint {}: {e}", ckpt_path.display())))?
+        .len();
+    let compressed_len = verify_checkpoint_envelope(&mut file, file_len, expected_seq)?;
+
+    let limited = BufReader::with_capacity(256 * 1024, file.take(compressed_len));
+    let decoder = zstd::stream::read::Decoder::new(limited)
+        .map_err(|e| StoreError::Backend(format!("init zstd checkpoint decoder: {e}")))?;
+    let reader = StreamBinReader::new(BufReader::with_capacity(256 * 1024, decoder));
+
+    let active = ActiveIndexMeta::for_generation(deployment_id, expected_seq);
+    let mut snap = FinalizedSnapshot::empty_authoritative();
+
+    let storage_path = idx_dir.join(&active.storage_file);
+    let stor_sorter = std::cell::RefCell::new(Some(ExternalSorter::<37, 12>::new(
+        idx_dir,
+        "storage",
+        sorter_mem_bytes,
+    )?));
+    let mut storage_disk: Option<Arc<StoragePtrDisk>> = None;
+    let mut imm_sorter: Option<ExternalSorter<33, 12>> = None;
+
+    decode_checkpoint_sections(
+        reader,
+        &mut snap,
+        |_, owner, depth, prefix, ptr| {
+            stor_sorter
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .push(encode_storage_key(owner, depth, prefix), encode_pack_ptr_bytes(ptr))
+        },
+        |_, kind, hash, ptr| {
+            if let Some(s) = stor_sorter.borrow_mut().take() {
+                storage_disk = Some(Arc::new(StoragePtrDisk::from_table(s.finish(&storage_path)?)));
+            }
+            let imm = match &mut imm_sorter {
+                Some(s) => s,
+                None => imm_sorter
+                    .insert(ExternalSorter::<33, 12>::new(idx_dir, "imm", sorter_mem_bytes)?),
+            };
+            imm.push(encode_immutable_key(kind, hash), encode_pack_ptr_bytes(ptr))
+        },
+    )?;
+
+    let storage_disk = match storage_disk {
+        Some(d) => d,
+        None => Arc::new(StoragePtrDisk::from_table(
+            stor_sorter.into_inner().unwrap().finish(&storage_path)?,
+        )),
+    };
+    let imm_path = idx_dir.join(&active.immutables_file);
+    let imm_sorter = match imm_sorter {
+        Some(s) => s,
+        None => ExternalSorter::<33, 12>::new(idx_dir, "imm", sorter_mem_bytes)?,
+    };
+    let imm_disk = Arc::new(ImmutablePtrDisk::from_table(imm_sorter.finish(&imm_path)?));
+
     let upper_path = idx_dir.join(&active.upper_file);
     save_upper_cache(
         &upper_path,
         deployment_id,
         expected_seq,
         &snap.accounts,
+        &snap.split_contracts,
         &snap.upper_account,
         &snap.upper_storage,
     )?;
@@ -1351,88 +1196,87 @@ pub fn decode_checkpoint_file_to_disk_index(
 
     let bundle = Arc::new(DiskIndexBundle::new(
         Some(storage_disk),
-        Some(meta_disk),
         Some(imm_disk),
         deployment_id,
         expected_seq,
-        vec![storage_path, meta_path, imm_path, upper_path],
+        vec![storage_path, imm_path, upper_path],
     ));
     snap.install_disk_index(bundle);
     Ok((snap, active))
 }
 
-/// Stream-encode a [`FinalizedSnapshot`] directly to an `ELCK` v1 file on disk
-/// (100% wire-compatible with [`encode_checkpoint`] / [`decode_checkpoint`])
-/// without buffering the full tables or compressed body in RAM.
-pub fn encode_checkpoint_snapshot_to_file(
+/// Stream-verify and decode an in-memory `ELCK` v1/v2 checkpoint into a [`FinalizedSnapshot`].
+pub fn decode_checkpoint_snapshot_bytes(
+    bytes: &[u8],
+    expected_seq: u64,
+) -> Result<FinalizedSnapshot, StoreError> {
+    let mut cursor = Cursor::new(bytes);
+    let compressed_len =
+        verify_checkpoint_envelope(&mut cursor, bytes.len() as u64, expected_seq)?;
+    let limited = cursor.take(compressed_len);
+    let decoder = zstd::stream::read::Decoder::new(limited)
+        .map_err(|e| StoreError::Backend(format!("init zstd checkpoint decoder: {e}")))?;
+    let reader = StreamBinReader::new(BufReader::with_capacity(64 * 1024, decoder));
+
+    let mut snap = FinalizedSnapshot::empty_authoritative();
+    decode_checkpoint_sections(
+        reader,
+        &mut snap,
+        |s, owner, depth, prefix, ptr| {
+            s.set_storage_ptr(owner, depth, prefix, ptr);
+            Ok(())
+        },
+        |s, kind, hash, ptr| {
+            s.set_immutable_ptr(kind, hash, ptr);
+            Ok(())
+        },
+    )?;
+    Ok(snap)
+}
+
+/// Shared streaming encoder writing a [`FinalizedSnapshot`] as `ELCK` v2 into any
+/// `Read + Write + Seek` sink (`File` on disk or `Cursor<Vec<u8>>` in memory).
+fn encode_checkpoint_snapshot_stream<W: Read + Write + Seek>(
     seq: u64,
     snap: &FinalizedSnapshot,
     zstd_level: i32,
-    out_path: &Path,
+    sink: &mut W,
 ) -> Result<(), StoreError> {
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            StoreError::Backend(format!("create checkpoint dir {}: {e}", parent.display()))
-        })?;
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(true)
-        .open(out_path)
-        .map_err(|e| StoreError::Backend(format!("create {}: {e}", out_path.display())))?;
-
-    // Placeholder 24-byte ELCK v1 header (filled in once compressed_len is known).
-    file.write_all(&[0u8; CHECKPOINT_HEADER_LEN])
+    sink.write_all(&[0u8; CHECKPOINT_HEADER_LEN])
         .map_err(|e| StoreError::Backend(format!("write ckpt placeholder header: {e}")))?;
 
     {
-        let bw = BufWriter::with_capacity(256 * 1024, &mut file);
+        let bw = BufWriter::with_capacity(256 * 1024, &mut *sink);
         let mut enc = zstd::stream::write::Encoder::new(bw, zstd_level)
             .map_err(|e| StoreError::Backend(format!("init zstd ckpt encoder: {e}")))?;
 
-        let write_all = |enc: &mut zstd::stream::write::Encoder<'_, BufWriter<&mut File>>,
+        let write_all = |enc: &mut zstd::stream::write::Encoder<'_, BufWriter<&mut W>>,
                          data: &[u8]|
          -> Result<(), StoreError> {
             enc.write_all(data)
                 .map_err(|e| StoreError::Backend(format!("zstd write ckpt: {e}")))
         };
 
-        // 1. accounts (canonical sorted by prefix)
-        if snap.accounts.is_dense() {
-            let count = u32_checked(snap.accounts.live_count(), "checkpoint accounts")?;
-            write_all(&mut enc, &count.to_le_bytes())?;
-            let mut err: Option<StoreError> = None;
-            snap.accounts.for_each_live(|prefix, ptr| {
-                if err.is_some() {
-                    return;
-                }
-                let mut rec = [0u8; 16];
-                rec[0..4].copy_from_slice(&prefix.to_le_bytes());
-                rec[4..16].copy_from_slice(&encode_pack_ptr_bytes(ptr));
-                if let Err(e) = write_all(&mut enc, &rec) {
-                    err = Some(e);
-                }
-            });
-            if let Some(e) = err {
-                return Err(e);
+        // 1. accounts (strictly sorted by prefix via `AccountPtrTable::for_each_live`)
+        let acct_count = u32_checked(snap.accounts.live_count(), "checkpoint accounts")?;
+        write_all(&mut enc, &acct_count.to_le_bytes())?;
+        let mut acct_err: Option<StoreError> = None;
+        snap.accounts.for_each_live(|prefix, ptr| {
+            if acct_err.is_some() {
+                return;
             }
-        } else {
-            let mut accounts = Vec::with_capacity(snap.accounts.live_count());
-            snap.accounts.for_each_live(|prefix, ptr| accounts.push((prefix, ptr)));
-            accounts.sort_unstable_by_key(|(p, _)| *p);
-            let count = u32_checked(accounts.len(), "checkpoint accounts")?;
-            write_all(&mut enc, &count.to_le_bytes())?;
-            for (prefix, ptr) in accounts {
-                let mut rec = [0u8; 16];
-                rec[0..4].copy_from_slice(&prefix.to_le_bytes());
-                rec[4..16].copy_from_slice(&encode_pack_ptr_bytes(ptr));
-                write_all(&mut enc, &rec)?;
+            let mut rec = [0u8; 16];
+            rec[0..4].copy_from_slice(&prefix.to_le_bytes());
+            rec[4..16].copy_from_slice(&encode_pack_ptr_bytes(ptr));
+            if let Err(e) = write_all(&mut enc, &rec) {
+                acct_err = Some(e);
             }
+        });
+        if let Some(e) = acct_err {
+            return Err(e);
         }
 
-        // 2. storage (canonical sorted by (owner, depth, prefix); wire prefix is LE!)
+        // 2. storage (canonical sorted by (owner, depth, prefix); wire prefix is LE)
         let stor_count = u32_checked(snap.storage_ptr_count()? as usize, "checkpoint storage")?;
         write_all(&mut enc, &stor_count.to_le_bytes())?;
         let mut emitted_stor = 0u64;
@@ -1446,7 +1290,11 @@ pub fn encode_checkpoint_snapshot_to_file(
             emitted_stor += 1;
             Ok(())
         })?;
-        debug_assert_eq!(emitted_stor, stor_count as u64);
+        if emitted_stor != stor_count as u64 {
+            return Err(StoreError::Backend(format!(
+                "checkpoint storage count mismatch: header {stor_count}, emitted {emitted_stor}"
+            )));
+        }
 
         // 3. immutables (canonical sorted by (kind, hash))
         let imm_count = u32_checked(snap.immutable_ptr_count()? as usize, "checkpoint immutables")?;
@@ -1461,22 +1309,29 @@ pub fn encode_checkpoint_snapshot_to_file(
             emitted_imm += 1;
             Ok(())
         })?;
-        debug_assert_eq!(emitted_imm, imm_count as u64);
+        if emitted_imm != imm_count as u64 {
+            return Err(StoreError::Backend(format!(
+                "checkpoint immutables count mismatch: header {imm_count}, emitted {emitted_imm}"
+            )));
+        }
 
-        // 4. contract_meta (canonical sorted by owner)
-        let meta_count =
-            u32_checked(snap.contract_meta_count()? as usize, "checkpoint contract_meta")?;
-        write_all(&mut enc, &meta_count.to_le_bytes())?;
-        let mut emitted_meta = 0u64;
-        snap.for_each_contract_meta(|owner, meta| {
+        // 4. split_contracts (`depth >= D1`, canonical sorted by owner)
+        let split_count = u32_checked(snap.split_contract_count(), "checkpoint split_contracts")?;
+        write_all(&mut enc, &split_count.to_le_bytes())?;
+        let mut emitted_split = 0usize;
+        snap.for_each_split_contract(|owner, meta| {
             let mut rec = [0u8; 49];
             rec[0..32].copy_from_slice(owner.as_slice());
             rec[32..49].copy_from_slice(&encode_contract_meta_bytes(meta));
             write_all(&mut enc, &rec)?;
-            emitted_meta += 1;
+            emitted_split += 1;
             Ok(())
         })?;
-        debug_assert_eq!(emitted_meta, meta_count as u64);
+        if emitted_split != split_count as usize {
+            return Err(StoreError::Backend(format!(
+                "checkpoint split_contracts count mismatch: header {split_count}, emitted {emitted_split}"
+            )));
+        }
 
         // 5. upper_account (canonical sorted by nibbles)
         let mut upper_account: Vec<(Nibbles, &Bytes)> =
@@ -1514,12 +1369,12 @@ pub fn encode_checkpoint_snapshot_to_file(
             .finish()
             .map_err(|e| StoreError::Backend(format!("finish zstd ckpt encoder: {e}")))?;
         bw.flush()
-            .map_err(|e| StoreError::Backend(format!("flush ckpt file: {e}")))?;
+            .map_err(|e| StoreError::Backend(format!("flush ckpt sink: {e}")))?;
     }
 
-    let body_end = file
+    let body_end = sink
         .stream_position()
-        .map_err(|e| StoreError::Backend(format!("tell ckpt file: {e}")))?;
+        .map_err(|e| StoreError::Backend(format!("tell ckpt sink: {e}")))?;
     let compressed_len = body_end - CHECKPOINT_HEADER_LEN as u64;
 
     let mut header = [0u8; CHECKPOINT_HEADER_LEN];
@@ -1529,47 +1384,109 @@ pub fn encode_checkpoint_snapshot_to_file(
     header[8..16].copy_from_slice(&seq.to_le_bytes());
     header[16..24].copy_from_slice(&compressed_len.to_le_bytes());
 
-    file.seek(SeekFrom::Start(0))
+    sink.seek(SeekFrom::Start(0))
         .map_err(|e| StoreError::Backend(format!("seek ckpt header: {e}")))?;
-    file.write_all(&header)
+    sink.write_all(&header)
         .map_err(|e| StoreError::Backend(format!("write ckpt header: {e}")))?;
 
-    // Stream BLAKE3 over 0..body_end and append 32-byte trailer.
-    file.seek(SeekFrom::Start(0))
+    sink.seek(SeekFrom::Start(0))
         .map_err(|e| StoreError::Backend(format!("seek ckpt for hash: {e}")))?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     let mut remaining = body_end;
     while remaining > 0 {
         let to_read = (remaining as usize).min(buf.len());
-        file.read_exact(&mut buf[..to_read])
+        sink.read_exact(&mut buf[..to_read])
             .map_err(|e| StoreError::Backend(format!("hash encoded ckpt: {e}")))?;
         hasher.update(&buf[..to_read]);
         remaining -= to_read as u64;
     }
     let digest = hasher.finalize();
-    file.write_all(digest.as_bytes())
+    sink.write_all(digest.as_bytes())
         .map_err(|e| StoreError::Backend(format!("write ckpt trailer: {e}")))?;
-    file.flush()
+    sink.flush()
         .map_err(|e| StoreError::Backend(format!("flush encoded ckpt: {e}")))?;
     Ok(())
 }
 
-/// Update the `seq` field in an already-encoded in-memory `ELCK` v1 checkpoint
-/// and recompute its 32-byte BLAKE3 trailer without re-compressing zstd.
-fn rewrite_checkpoint_bytes_seq(bytes: &mut [u8], new_seq: u64) -> Result<(), StoreError> {
-    if bytes.len() < CHECKPOINT_HEADER_LEN + CHECKPOINT_TRAILER_LEN {
-        return Err(StoreError::Backend("in-memory checkpoint truncated during seq rewrite".into()));
+/// Stream-encode a [`FinalizedSnapshot`] directly to an `ELCK` v2 file on disk
+/// without buffering the full tables or compressed body in RAM.
+pub fn encode_checkpoint_snapshot_to_file(
+    seq: u64,
+    snap: &FinalizedSnapshot,
+    zstd_level: i32,
+    out_path: &Path,
+) -> Result<(), StoreError> {
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            StoreError::Backend(format!("create checkpoint dir {}: {e}", parent.display()))
+        })?;
     }
-    bytes[8..16].copy_from_slice(&new_seq.to_le_bytes());
-    let body_end = bytes.len() - CHECKPOINT_TRAILER_LEN;
-    let digest = blake3::hash(&bytes[..body_end]);
-    bytes[body_end..].copy_from_slice(digest.as_bytes());
+    let mut file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(true)
+        .open(out_path)
+        .map_err(|e| StoreError::Backend(format!("create {}: {e}", out_path.display())))?;
+    encode_checkpoint_snapshot_stream(seq, snap, zstd_level, &mut file)
+}
+
+/// Encode a [`FinalizedSnapshot`] to an in-memory `ELCK` v2 byte vector using the
+/// unified streaming encoder.
+pub fn encode_checkpoint_snapshot_bytes(
+    seq: u64,
+    snap: &FinalizedSnapshot,
+    zstd_level: i32,
+) -> Result<Vec<u8>, StoreError> {
+    let mut cursor = Cursor::new(Vec::new());
+    encode_checkpoint_snapshot_stream(seq, snap, zstd_level, &mut cursor)?;
+    Ok(cursor.into_inner())
+}
+
+fn rewrite_checkpoint_seq_stream<W: Read + Write + Seek>(
+    sink: &mut W,
+    total_len: u64,
+    new_seq: u64,
+) -> Result<(), StoreError> {
+    let body_end = total_len
+        .checked_sub(CHECKPOINT_TRAILER_LEN as u64)
+        .filter(|&end| end >= CHECKPOINT_HEADER_LEN as u64)
+        .ok_or_else(|| StoreError::Backend("ckpt truncated during seq rewrite".into()))?;
+
+    sink.seek(SeekFrom::Start(8))
+        .map_err(|e| StoreError::Backend(format!("seek ckpt seq: {e}")))?;
+    sink.write_all(&new_seq.to_le_bytes())
+        .map_err(|e| StoreError::Backend(format!("write ckpt seq: {e}")))?;
+
+    sink.seek(SeekFrom::Start(0))
+        .map_err(|e| StoreError::Backend(format!("seek ckpt rehash: {e}")))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut remaining = body_end;
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(buf.len());
+        sink.read_exact(&mut buf[..to_read])
+            .map_err(|e| StoreError::Backend(format!("rehash ckpt: {e}")))?;
+        hasher.update(&buf[..to_read]);
+        remaining -= to_read as u64;
+    }
+    let digest = hasher.finalize();
+    sink.write_all(digest.as_bytes())
+        .map_err(|e| StoreError::Backend(format!("rewrite ckpt trailer: {e}")))?;
+    sink.flush()
+        .map_err(|e| StoreError::Backend(format!("flush rewritten ckpt: {e}")))?;
     Ok(())
 }
 
-/// Update the `seq` field in an already-encoded `ELCK` v1 checkpoint file in place
-/// and recompute its 32-byte BLAKE3 trailer (avoids re-compressing on orphan seq bumps).
+/// Update the `seq` field in an already-encoded in-memory `ELCK` checkpoint.
+fn rewrite_checkpoint_bytes_seq(bytes: &mut [u8], new_seq: u64) -> Result<(), StoreError> {
+    let total_len = bytes.len() as u64;
+    let mut cursor = Cursor::new(bytes);
+    rewrite_checkpoint_seq_stream(&mut cursor, total_len, new_seq)
+}
+
+/// Update the `seq` field in an already-encoded `ELCK` checkpoint file in place.
 fn rewrite_checkpoint_file_seq(path: &Path, new_seq: u64) -> Result<(), StoreError> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -1580,33 +1497,7 @@ fn rewrite_checkpoint_file_seq(path: &Path, new_seq: u64) -> Result<(), StoreErr
         .metadata()
         .map_err(|e| StoreError::Backend(format!("stat ckpt {}: {e}", path.display())))?
         .len();
-    let body_end = total_len
-        .checked_sub(CHECKPOINT_TRAILER_LEN as u64)
-        .ok_or_else(|| StoreError::Backend("ckpt file truncated during seq rewrite".into()))?;
-
-    file.seek(SeekFrom::Start(8))
-        .map_err(|e| StoreError::Backend(format!("seek ckpt seq: {e}")))?;
-    file.write_all(&new_seq.to_le_bytes())
-        .map_err(|e| StoreError::Backend(format!("write ckpt seq: {e}")))?;
-
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| StoreError::Backend(format!("seek ckpt rehash: {e}")))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut remaining = body_end;
-    while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
-        file.read_exact(&mut buf[..to_read])
-            .map_err(|e| StoreError::Backend(format!("rehash ckpt: {e}")))?;
-        hasher.update(&buf[..to_read]);
-        remaining -= to_read as u64;
-    }
-    let digest = hasher.finalize();
-    file.write_all(digest.as_bytes())
-        .map_err(|e| StoreError::Backend(format!("rewrite ckpt trailer: {e}")))?;
-    file.flush()
-        .map_err(|e| StoreError::Backend(format!("flush rewritten ckpt: {e}")))?;
-    Ok(())
+    rewrite_checkpoint_seq_stream(&mut file, total_len, new_seq)
 }
 
 /// Compact a [`FinalizedSnapshot`] (base `DiskIndexBundle` + in-RAM delta overlays)
@@ -1640,20 +1531,13 @@ pub fn compact_snapshot_to_disk_index(
     })?;
     let imm_disk = Arc::new(ImmutablePtrDisk::from_table(imm_w.finish()?));
 
-    let meta_path = idx_dir.join(&active.meta_file);
-    let mut meta_w = SortedTableWriter::<32, 17>::create(&meta_path, DEFAULT_FENCEPOST_STRIDE)?;
-    snap.for_each_contract_meta(|owner, meta| {
-        let v = encode_contract_meta_bytes(meta);
-        meta_w.push_sorted(owner.as_ref(), &v)
-    })?;
-    let meta_disk = Arc::new(ContractMetaDisk::from_table(meta_w.finish()?));
-
     let upper_path = idx_dir.join(&active.upper_file);
     save_upper_cache(
         &upper_path,
         deployment_id,
         checkpoint_seq,
         &snap.accounts,
+        &snap.split_contracts,
         &snap.upper_account,
         &snap.upper_storage,
     )?;
@@ -1661,11 +1545,10 @@ pub fn compact_snapshot_to_disk_index(
 
     Ok(Arc::new(DiskIndexBundle::new(
         Some(storage_disk),
-        Some(meta_disk),
         Some(imm_disk),
         deployment_id,
         checkpoint_seq,
-        vec![storage_path, meta_path, imm_path, upper_path],
+        vec![storage_path, imm_path, upper_path],
     )))
 }
 
@@ -1684,64 +1567,15 @@ struct PackStoreState {
 }
 
 impl PackStoreState {
-    fn empty(dense_accounts: bool) -> Self {
+    fn empty() -> Self {
         Self {
-            snapshot: Arc::new(FinalizedSnapshot::empty_authoritative(dense_accounts)),
+            snapshot: Arc::new(FinalizedSnapshot::empty_authoritative()),
             manifest: Manifest::default(),
             manifest_etag: None,
             next_pack_id_hint: 1,
             next_seq_hint: 1,
         }
     }
-}
-
-/// Build a canonical sorted [`CheckpointData`] directly from a [`FinalizedSnapshot`].
-fn checkpoint_from_snapshot(seq: u64, snap: &FinalizedSnapshot) -> Result<CheckpointData, StoreError> {
-    let mut accounts = Vec::with_capacity(snap.accounts.live_count());
-    snap.accounts.for_each_live(|prefix, ptr| accounts.push((prefix, ptr)));
-    if !snap.accounts.is_dense() {
-        accounts.sort_unstable_by_key(|(p, _)| *p);
-    }
-
-    let mut storage: Vec<((B256, PackDepth, u32), PackPtr)> = Vec::new();
-    snap.for_each_storage_ptr(|k, ptr| {
-        storage.push((k, ptr));
-        Ok(())
-    })?;
-
-    let mut immutables: Vec<((ImmutableKind, B256), PackPtr)> = Vec::new();
-    snap.for_each_immutable_ptr(|k, ptr| {
-        immutables.push((k, ptr));
-        Ok(())
-    })?;
-
-    let mut contract_meta: Vec<(B256, ContractMeta)> = Vec::new();
-    snap.for_each_contract_meta(|o, m| {
-        contract_meta.push((o, m));
-        Ok(())
-    })?;
-
-    let mut upper_account: Vec<(Nibbles, Bytes)> =
-        snap.upper_account.iter().map(|(p, b)| (*p, b.clone())).collect();
-    upper_account.sort_by(|(a, _), (b, _)| a.cmp(b));
-
-    let mut upper_storage: Vec<((B256, Nibbles), Bytes)> = Vec::new();
-    for (&owner, inner) in &snap.upper_storage {
-        for (path, val) in inner.iter() {
-            upper_storage.push(((owner, *path), val.clone()));
-        }
-    }
-    upper_storage.sort_by(|((ao, an), _), ((bo, bn), _)| ao.cmp(bo).then(an.cmp(bn)));
-
-    Ok(CheckpointData {
-        seq,
-        accounts,
-        storage,
-        immutables,
-        contract_meta,
-        upper_account,
-        upper_storage,
-    })
 }
 
 /// Apply a batch of owner-keyed upper-storage updates to `snap`, leveraging
@@ -1990,14 +1824,14 @@ pub struct PackStore<S: ObjectStore> {
 }
 
 impl<S: ObjectStore> PackStore<S> {
-    /// Create a fresh empty pack store using the production 201 MiB dense account table.
-    pub fn new_dense(store: Arc<S>, config: OriginConfig) -> Self {
-        Self::new_inner(store, config, true, None)
+    /// Create a fresh empty pack store using the lazy-paged COW account table.
+    pub fn new(store: Arc<S>, config: OriginConfig) -> Self {
+        Self::new_inner(store, config, None)
     }
 
-    /// Create a fresh empty pack store using a sparse account table (ideal for fast unit tests).
+    /// Alias of [`PackStore::new`] retained for test readability.
     pub fn new_sparse(store: Arc<S>, config: OriginConfig) -> Self {
-        Self::new_inner(store, config, false, None)
+        Self::new(store, config)
     }
 
     /// Create a fresh empty pack store with an optional NVMe disk-index directory for
@@ -2005,10 +1839,9 @@ impl<S: ObjectStore> PackStore<S> {
     pub fn new_with_index_dir(
         store: Arc<S>,
         config: OriginConfig,
-        dense_accounts: bool,
         idx_dir: Option<&Path>,
     ) -> Self {
-        Self::new_inner(store, config, dense_accounts, idx_dir.map(Path::to_path_buf))
+        Self::new_inner(store, config, idx_dir.map(Path::to_path_buf))
     }
 
     /// Override the wall-clock GC deletion grace window (seconds).
@@ -2020,7 +1853,6 @@ impl<S: ObjectStore> PackStore<S> {
     fn new_inner(
         store: Arc<S>,
         config: OriginConfig,
-        dense_accounts: bool,
         idx_dir: Option<PathBuf>,
     ) -> Self {
         let pacer = S3Pacer::new(&config.s3);
@@ -2031,45 +1863,34 @@ impl<S: ObjectStore> PackStore<S> {
             pacer,
             idx_dir,
             gc_grace_secs,
-            state: RwLock::new(PackStoreState::empty(dense_accounts)),
+            state: RwLock::new(PackStoreState::empty()),
             write_lock: Mutex::new(()),
         }
     }
 
-    /// Recover full finalized state from S3 into a production dense account table:
-    /// `manifest.json` → latest `checkpoints/<seq>.ckpt` → replay footers of `packs_since_checkpoint`
-    /// (validating every header, trailer, and BLAKE3 checksum).
+    /// Recover full finalized state from S3:
+    /// `manifest.json` → latest `checkpoints/<seq>.ckpt` → replay footers of `packs_since_checkpoint`.
     pub fn recover(store: Arc<S>, config: OriginConfig) -> Result<Self, StoreError> {
-        Self::recover_with_index_dir(store, config, true, None)
+        Self::recover_with_index_dir(store, config, None)
     }
 
-    /// Same as [`PackStore::recover`], using a sparse account table for fast unit tests.
+    /// Alias of [`PackStore::recover`] retained for test readability.
     pub fn recover_sparse(store: Arc<S>, config: OriginConfig) -> Result<Self, StoreError> {
-        Self::recover_with_index_dir(store, config, false, None)
+        Self::recover(store, config)
     }
 
     /// Recover finalized state from S3 with optional low-RAM NVMe disk-backed pointer tables
     /// in `idx_dir`.
-    ///
-    /// When `idx_dir` is `Some(dir)`:
-    /// - Warm restart: if `<dir>/active.meta` matches `(manifest.deployment_id, ckpt_seq)` and
-    ///   all `.idx` + `upper.bin` files validate cleanly, opens them in `< 100 ms` without
-    ///   re-downloading the checkpoint from S3.
-    /// - Cold start / mismatch / corruption: streams `checkpoints/<seq:08x>.ckpt` directly to a
-    ///   temp file in `dir`, verifies BLAKE3 streaming, stream-decodes via `ExternalSorter` into
-    ///   NVMe `.idx` files, deletes the temp `.ckpt` file immediately, and replays any
-    ///   `packs_since_checkpoint` footers into the small in-RAM overlay.
     pub fn recover_with_index_dir(
         store: Arc<S>,
         config: OriginConfig,
-        dense_accounts: bool,
         idx_dir: Option<&Path>,
     ) -> Result<Self, StoreError> {
         let manifest_obj = store.get_object(MANIFEST_KEY)?;
         let manifest: Manifest = serde_json::from_slice(&manifest_obj.bytes)
             .map_err(|e| StoreError::Backend(format!("parse {MANIFEST_KEY}: {e}")))?;
 
-        let mut snap = FinalizedSnapshot::empty_authoritative(dense_accounts);
+        let mut snap = FinalizedSnapshot::empty_authoritative();
 
         if let Some(ckpt_seq) = manifest.latest_checkpoint_seq {
             if let Some(dir) = idx_dir {
@@ -2088,20 +1909,20 @@ impl<S: ObjectStore> PackStore<S> {
                                 &dir.join(&meta.upper_file),
                                 manifest.deployment_id,
                                 ckpt_seq,
-                                dense_accounts,
                             ),
                         ) {
-                            (Ok(bundle), Ok((accounts, upper_account, upper_storage))) => {
+                            (Ok(bundle), Ok((accounts, split_contracts, upper_account, upper_storage))) => {
                                 tracing::info!(
                                     deployment_id = %manifest.deployment_id,
                                     checkpoint_seq = ckpt_seq,
                                     storage_ptrs = bundle.storage.as_ref().map_or(0, |t| t.record_count()),
-                                    contract_meta = bundle.contract_meta.as_ref().map_or(0, |t| t.record_count()),
+                                    split_contracts = split_contracts.len(),
                                     immutables = bundle.immutables.as_ref().map_or(0, |t| t.record_count()),
                                     "loaded existing NVMe disk index (warm restart)"
                                 );
                                 cleanup_unreferenced_files(dir, Some(&meta));
                                 snap.accounts = accounts;
+                                snap.split_contracts = split_contracts;
                                 snap.upper_account = upper_account;
                                 snap.upper_storage = upper_storage;
                                 snap.install_disk_index(Arc::new(bundle));
@@ -2142,7 +1963,6 @@ impl<S: ObjectStore> PackStore<S> {
                         tmp_ckpt.path(),
                         ckpt_seq,
                         manifest.deployment_id,
-                        dense_accounts,
                         dir,
                         DEFAULT_SORTER_MEM_BYTES,
                     )?;
@@ -2151,30 +1971,7 @@ impl<S: ObjectStore> PackStore<S> {
                 }
             } else {
                 let ckpt_obj = store.get_object(&checkpoint_key(ckpt_seq))?;
-                let ckpt = decode_checkpoint(&ckpt_obj.bytes, ckpt_seq)?;
-                for (prefix, ptr) in ckpt.accounts {
-                    snap.accounts.set(prefix, ptr);
-                }
-                for ((owner, depth, prefix), ptr) in ckpt.storage {
-                    if !ptr.is_empty() {
-                        snap.set_storage_ptr(owner, depth, prefix, ptr);
-                    }
-                }
-                for ((kind, hash), ptr) in ckpt.immutables {
-                    if !ptr.is_empty() {
-                        snap.set_immutable_ptr(kind, hash, ptr);
-                    }
-                }
-                for (owner, meta) in ckpt.contract_meta {
-                    snap.set_contract_meta(owner, meta);
-                }
-                for (k, v) in ckpt.upper_account {
-                    snap.upper_account.insert(k, v);
-                }
-                apply_upper_storage_batch(
-                    &mut snap,
-                    ckpt.upper_storage.into_iter().map(|(k, v)| (k, Some(v))),
-                );
+                snap = decode_checkpoint_snapshot_bytes(&ckpt_obj.bytes, ckpt_seq)?;
             }
         } else if let Some(dir) = idx_dir {
             let _ = fs::create_dir_all(dir);
@@ -2302,16 +2099,6 @@ impl<S: ObjectStore> PackStore<S> {
                 out.insert((owner, *path), val.clone());
             }
         }
-        out
-    }
-
-    pub fn all_contract_meta(&self) -> HashMap<B256, ContractMeta> {
-        let snap = self.snapshot();
-        let mut out = HashMap::new();
-        let _ = snap.for_each_contract_meta(|o, m| {
-            out.insert(o, m);
-            Ok(())
-        });
         out
     }
 
@@ -2449,9 +2236,15 @@ impl<S: ObjectStore> PackStore<S> {
         snapshot.finalized_state_root = manifest.finalized_state_root;
         snapshot.authoritative_ptrs = true;
 
-        let ckpt_data = checkpoint_from_snapshot(seq, &snapshot)?;
-        let ckpt_bytes = encode_checkpoint(&ckpt_data, self.config.packs.zstd_level)?;
-        self.store.put_conditional(&checkpoint_key(seq), ckpt_bytes, None)?;
+        let tmp_dir = self
+            .idx_dir
+            .clone()
+            .unwrap_or_else(std::env::temp_dir);
+        let guard = TempFileGuard::new(next_ckpt_temp_path(&tmp_dir, "boot"));
+        encode_checkpoint_snapshot_to_file(seq, &snapshot, self.config.packs.zstd_level, guard.path())?;
+        self.store
+            .put_conditional_from_file(&checkpoint_key(seq), guard.path(), None)?;
+        drop(guard);
 
         let manifest_json = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| StoreError::Backend(format!("serialize bootstrap manifest: {e}")))?;
@@ -2937,9 +2730,11 @@ impl<S: ObjectStore> PackStore<S> {
                         }
                     } else {
                         if in_mem_ckpt_bytes.is_none() {
-                            let ckpt_data = checkpoint_from_snapshot(seq, &next_snap)?;
-                            in_mem_ckpt_bytes =
-                                Some(encode_checkpoint(&ckpt_data, self.config.packs.zstd_level)?);
+                            in_mem_ckpt_bytes = Some(encode_checkpoint_snapshot_bytes(
+                                seq,
+                                &next_snap,
+                                self.config.packs.zstd_level,
+                            )?);
                             ckpt_encoded_seq = seq;
                         } else if seq != ckpt_encoded_seq {
                             rewrite_checkpoint_bytes_seq(
@@ -3108,31 +2903,10 @@ impl<S: ObjectStore> PackStore<S> {
     /// Find the smallest unoccupied `pack_id >= start` via lightweight `head_len`
     /// exponential gallop + binary search (O(log(orphans)) HEADs, zero body uploads).
     fn probe_free_pack_id(&self, start: u32) -> Result<u32, StoreError> {
-        if !self.pack_exists(start)? {
-            return Ok(start);
-        }
-        let mut lo = start;
-        let mut step: u32 = 1;
-        let mut hi = loop {
-            if lo == u32::MAX {
-                return Err(StoreError::Backend("pack_id u32 space exhausted".into()));
-            }
-            let cand = lo.saturating_add(step);
-            if !self.pack_exists(cand)? {
-                break cand;
-            }
-            lo = cand;
-            step = step.saturating_mul(2).max(1);
-        };
-        while lo + 1 < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.pack_exists(mid)? {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Ok(hi)
+        let found = probe_first_free(start as u64, u32::MAX as u64, "pack_id u32", |cand| {
+            self.pack_exists(cand as u32)
+        })?;
+        Ok(found as u32)
     }
 
     fn seq_slot_occupied(&self, seq: u64, check_ckpt: bool) -> Result<bool, StoreError> {
@@ -3154,31 +2928,9 @@ impl<S: ObjectStore> PackStore<S> {
     /// Find the smallest unoccupied `seq >= start` via lightweight `head_len`
     /// exponential gallop + binary search (O(log(orphans)) HEADs, zero body uploads).
     fn probe_free_seq(&self, start: u64, check_ckpt: bool) -> Result<u64, StoreError> {
-        if !self.seq_slot_occupied(start, check_ckpt)? {
-            return Ok(start);
-        }
-        let mut lo = start;
-        let mut step: u64 = 1;
-        let mut hi = loop {
-            if lo == u64::MAX {
-                return Err(StoreError::Backend("manifest seq u64 space exhausted".into()));
-            }
-            let cand = lo.saturating_add(step);
-            if !self.seq_slot_occupied(cand, check_ckpt)? {
-                break cand;
-            }
-            lo = cand;
-            step = step.saturating_mul(2).max(1);
-        };
-        while lo + 1 < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.seq_slot_occupied(mid, check_ckpt)? {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        Ok(hi)
+        probe_first_free(start, u64::MAX, "manifest seq u64", |cand| {
+            self.seq_slot_occupied(cand, check_ckpt)
+        })
     }
 
     /// Upload an immutable pack with `If-None-Match: *`. If the key already exists,
@@ -3232,6 +2984,39 @@ impl<S: ObjectStore> PackStore<S> {
             (_, Err(e)) => Err(e),
         }
     }
+}
+
+fn probe_first_free(
+    start: u64,
+    max: u64,
+    label: &str,
+    occupied: impl Fn(u64) -> Result<bool, StoreError>,
+) -> Result<u64, StoreError> {
+    if !occupied(start)? {
+        return Ok(start);
+    }
+    let mut lo = start;
+    let mut step: u64 = 1;
+    let mut hi = loop {
+        if lo >= max {
+            return Err(StoreError::Backend(format!("{label} space exhausted")));
+        }
+        let cand = lo.saturating_add(step).min(max);
+        if !occupied(cand)? {
+            break cand;
+        }
+        lo = cand;
+        step = step.saturating_mul(2).max(1);
+    };
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if occupied(mid)? {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(hi)
 }
 
 impl<S: ObjectStore> FinalizedBackend for PackStore<S> {
@@ -3291,24 +3076,6 @@ fn subtree_sort_key(k: &SubtreeKey) -> (u8, B256, u8, u32) {
 
 fn u32_checked(len: usize, label: &str) -> Result<u32, StoreError> {
     u32::try_from(len).map_err(|_| StoreError::Backend(format!("{label} count exceeds u32::MAX")))
-}
-
-fn encode_pack_ptr(out: &mut Vec<u8>, ptr: PackPtr) {
-    out.extend_from_slice(&ptr.pack_id.to_le_bytes());
-    out.extend_from_slice(&ptr.offset.to_le_bytes());
-    out.extend_from_slice(&ptr.len.to_le_bytes());
-}
-
-fn decode_pack_ptr(r: &mut BinReader<'_>) -> Result<PackPtr, StoreError> {
-    let pack_id = r.read_u32()?;
-    let offset = r.read_u32()?;
-    let len = r.read_u32()?;
-    if (pack_id == 0 && (offset != 0 || len != 0)) || (pack_id != 0 && len == 0) {
-        return Err(StoreError::Backend(format!(
-            "corrupt PackPtr in checkpoint: pack_id={pack_id} offset={offset} len={len}"
-        )));
-    }
-    Ok(PackPtr { pack_id, offset, len })
 }
 
 fn encode_contract_meta(out: &mut Vec<u8>, m: &ContractMeta) {
@@ -4264,7 +4031,7 @@ mod tests {
         // Manifest must not exist until commit_bootstrap!
         assert!(matches!(mem.get_object(MANIFEST_KEY), Err(StoreError::NotFound(_))));
 
-        let mut snap = FinalizedSnapshot::empty_authoritative(false);
+        let mut snap = FinalizedSnapshot::empty_authoritative();
         snap.set_subtree_ptr(k_acc, PackPtr { pack_id: 1, offset: acc_off, len: acc_len });
         snap.set_subtree_ptr(k_stor, PackPtr { pack_id: 1, offset: st_off, len: st_len });
         snap.set_immutable_ptr(
@@ -4405,12 +4172,13 @@ mod tests {
     }
 
     #[test]
-    fn dense_table_roundtrip_and_finalized_backend_trait() {
+    fn paged_table_roundtrip_and_finalized_backend_trait() {
+        use alloy_primitives::keccak256;
         let mem = Arc::new(MemObjectStore::new());
         let mut cfg = test_config();
         cfg.packs.checkpoint_every_epochs = 1;
 
-        let store = PackStore::new_dense(mem.clone(), cfg.clone());
+        let store = PackStore::new(mem.clone(), cfg.clone());
         let k_acc = SubtreeKey::Account(0x0012_3456);
         let owner = B256::repeat_byte(0x77);
         let k_stor = SubtreeKey::Storage { owner, depth: PackDepth::D5, prefix: 0x0abcde };
@@ -4448,105 +4216,116 @@ mod tests {
     }
 
     #[test]
-    fn streaming_checkpoint_elck_v1_parity_with_legacy_codec() {
+    fn streaming_checkpoint_elck_v1_upgrade_and_v2_roundtrip() {
+        use alloy_primitives::keccak256;
         let dir = tempfile::tempdir().unwrap();
         let owner_a = keccak256(b"owner-a");
         let owner_b = keccak256(b"owner-b");
         let code_hash = keccak256(b"bytecode-1");
         let hdr_hash = keccak256(b"header-1");
 
-        let mut ckpt_in = CheckpointData {
-            seq: 7,
-            accounts: vec![
-                (1, PackPtr { pack_id: 1, offset: 16, len: 100 }),
-                (4096, PackPtr { pack_id: 1, offset: 116, len: 250 }),
-            ],
-            storage: vec![
-                ((owner_a, PackDepth::D0, 0), PackPtr { pack_id: 2, offset: 16, len: 80 }),
-                ((owner_b, PackDepth::D4, 0x1234), PackPtr { pack_id: 2, offset: 96, len: 90 }),
-                ((owner_b, PackDepth::D4, 0x00ff), PackPtr { pack_id: 2, offset: 186, len: 95 }),
-            ],
-            immutables: vec![
-                ((ImmutableKind::Bytecode, code_hash), PackPtr { pack_id: 3, offset: 16, len: 42 }),
-                ((ImmutableKind::Header, hdr_hash), PackPtr { pack_id: 3, offset: 58, len: 120 }),
-            ],
-            contract_meta: vec![
-                (owner_a, ContractMeta::new(PackDepth::D0, 12, 80)),
-                (owner_b, ContractMeta::new(PackDepth::D4, 98_765_432_100, 123_456_789_000)),
-            ],
-            upper_account: vec![(Nibbles::from_nibbles([1, 2, 3]), Bytes::from_static(b"ua-rlp"))],
-            upper_storage: vec![
-                ((owner_b, Nibbles::from_nibbles([0xa])), Bytes::from_static(b"us-rlp-1")),
-                ((owner_b, Nibbles::from_nibbles([0xb, 0xc])), Bytes::from_static(b"us-rlp-2")),
-            ],
-        };
-        // Sort expected canonical order (matching legacy checkpoint_from_snapshot).
-        ckpt_in.accounts.sort_by_key(|(p, _)| *p);
-        ckpt_in.storage.sort_by_key(|((o, d, p), _)| (*o, *d, *p));
-        ckpt_in.immutables.sort_by_key(|((k, h), _)| (*k as u8, *h));
-        ckpt_in.contract_meta.sort_by_key(|(o, _)| *o);
-        ckpt_in.upper_account.sort_by(|(a, _), (b, _)| a.cmp(b));
-        ckpt_in.upper_storage.sort_by(|((ao, an), _), ((bo, bn), _)| ao.cmp(bo).then(an.cmp(bn)));
+        // Build a synthetic ELCK v1 checkpoint containing BOTH a D0 contract (owner_a)
+        // and a D4 split contract (owner_b) in section 4, proving zero-downtime R2 upgrade.
+        let mut raw_v1 = Vec::new();
+        raw_v1.extend_from_slice(&2u32.to_le_bytes());
+        for (prefix, ptr) in [
+            (1u32, PackPtr { pack_id: 1, offset: 16, len: 100 }),
+            (4096u32, PackPtr { pack_id: 1, offset: 116, len: 250 }),
+        ] {
+            raw_v1.extend_from_slice(&prefix.to_le_bytes());
+            raw_v1.extend_from_slice(&encode_pack_ptr_bytes(ptr));
+        }
+        let mut stor_entries = vec![
+            ((owner_a, PackDepth::D0, 0u32), PackPtr { pack_id: 2, offset: 16, len: 80 }),
+            ((owner_b, PackDepth::D4, 0x00ff), PackPtr { pack_id: 2, offset: 186, len: 95 }),
+            ((owner_b, PackDepth::D4, 0x1234), PackPtr { pack_id: 2, offset: 96, len: 90 }),
+        ];
+        stor_entries.sort_by_key(|((o, d, p), _)| (*o, *d, *p));
+        raw_v1.extend_from_slice(&(stor_entries.len() as u32).to_le_bytes());
+        for ((owner, depth, prefix), ptr) in &stor_entries {
+            raw_v1.extend_from_slice(owner.as_slice());
+            raw_v1.push(*depth as u8);
+            raw_v1.extend_from_slice(&prefix.to_le_bytes());
+            raw_v1.extend_from_slice(&encode_pack_ptr_bytes(*ptr));
+        }
+        let mut imm_entries = vec![
+            ((ImmutableKind::Bytecode, code_hash), PackPtr { pack_id: 3, offset: 16, len: 42 }),
+            ((ImmutableKind::Header, hdr_hash), PackPtr { pack_id: 3, offset: 58, len: 120 }),
+        ];
+        imm_entries.sort_by_key(|((k, h), _)| (*k as u8, *h));
+        raw_v1.extend_from_slice(&(imm_entries.len() as u32).to_le_bytes());
+        for ((kind, hash), ptr) in &imm_entries {
+            raw_v1.push(*kind as u8);
+            raw_v1.extend_from_slice(hash.as_slice());
+            raw_v1.extend_from_slice(&encode_pack_ptr_bytes(*ptr));
+        }
+        raw_v1.extend_from_slice(&2u32.to_le_bytes());
+        raw_v1.extend_from_slice(owner_a.as_slice());
+        encode_contract_meta(&mut raw_v1, &ContractMeta::new(PackDepth::D0, 12, 80));
+        raw_v1.extend_from_slice(owner_b.as_slice());
+        let meta_b = ContractMeta::new(PackDepth::D4, 98_765_432_100, 123_456_789_000);
+        encode_contract_meta(&mut raw_v1, &meta_b);
+        raw_v1.extend_from_slice(&1u32.to_le_bytes());
+        encode_nibbles(&mut raw_v1, &Nibbles::from_nibbles([1, 2, 3])).unwrap();
+        encode_bytes(&mut raw_v1, &Bytes::from_static(b"ua-rlp")).unwrap();
+        raw_v1.extend_from_slice(&1u32.to_le_bytes());
+        raw_v1.extend_from_slice(owner_b.as_slice());
+        encode_nibbles(&mut raw_v1, &Nibbles::from_nibbles([0xa])).unwrap();
+        encode_bytes(&mut raw_v1, &Bytes::from_static(b"us-rlp-1")).unwrap();
 
-        // 1. Legacy encode -> streaming decode into NVMe DiskIndexBundle.
-        let legacy_bytes = encode_checkpoint(&ckpt_in, 1).unwrap();
-        let legacy_path = dir.path().join("legacy.ckpt");
+        let comp_v1 = zstd::stream::encode_all(Cursor::new(raw_v1), 1).unwrap();
+        let mut legacy_bytes = Vec::new();
+        legacy_bytes.extend_from_slice(&CHECKPOINT_MAGIC);
+        legacy_bytes.extend_from_slice(&CHECKPOINT_VERSION_V1.to_le_bytes());
+        legacy_bytes.extend_from_slice(&0u16.to_le_bytes());
+        legacy_bytes.extend_from_slice(&7u64.to_le_bytes());
+        legacy_bytes.extend_from_slice(&(comp_v1.len() as u64).to_le_bytes());
+        legacy_bytes.extend_from_slice(&comp_v1);
+        let v1_digest = blake3::hash(&legacy_bytes);
+        legacy_bytes.extend_from_slice(v1_digest.as_bytes());
+
+        let legacy_path = dir.path().join("legacy_v1.ckpt");
         fs::write(&legacy_path, &legacy_bytes).unwrap();
 
         let dep_id = B256::repeat_byte(0x42);
         let idx_dir = dir.path().join("idx");
-        let (snap, _active) = decode_checkpoint_file_to_disk_index(
-            &legacy_path,
-            7,
-            dep_id,
-            false,
-            &idx_dir,
-            2048,
-        )
-        .unwrap();
+        let (snap, _active) =
+            decode_checkpoint_file_to_disk_index(&legacy_path, 7, dep_id, &idx_dir, 2048).unwrap();
 
         assert!(snap.disk_index.is_some());
         assert_eq!(snap.storage_ptr_count().unwrap(), 3);
         assert_eq!(snap.immutable_ptr_count().unwrap(), 2);
-        assert_eq!(snap.contract_meta_count().unwrap(), 2);
+        assert_eq!(snap.split_contract_count(), 1, "only D4 contract stored in split_contracts");
+        assert_eq!(snap.contract_meta(&owner_a), Some(ContractMeta::new(PackDepth::D0, 1, 80)));
+        assert_eq!(snap.contract_meta(&owner_b), Some(meta_b));
         assert_eq!(snap.accounts.get(4096), PackPtr { pack_id: 1, offset: 116, len: 250 });
-        assert_eq!(
-            snap.storage_ptr(owner_b, PackDepth::D4, 0x1234),
-            PackPtr { pack_id: 2, offset: 96, len: 90 }
-        );
-        assert_eq!(
-            snap.immutable_ptr(ImmutableKind::Header, &hdr_hash),
-            PackPtr { pack_id: 3, offset: 58, len: 120 }
-        );
-        assert_eq!(
-            snap.contract_meta(&owner_b),
-            Some(ContractMeta::new(PackDepth::D4, 98_765_432_100, 123_456_789_000))
-        );
 
-        // 2. Streaming encode from disk-backed snapshot -> legacy decode_checkpoint!
-        let stream_path = dir.path().join("streamed.ckpt");
+        // 2. Streaming encode from disk-backed snapshot writes ELCK v2 -> decode_checkpoint_snapshot_bytes!
+        let stream_path = dir.path().join("streamed_v2.ckpt");
         encode_checkpoint_snapshot_to_file(7, &snap, 1, &stream_path).unwrap();
         let streamed_bytes = fs::read(&stream_path).unwrap();
-        let decoded = decode_checkpoint(&streamed_bytes, 7).unwrap();
+        assert_eq!(u16::from_le_bytes([streamed_bytes[4], streamed_bytes[5]]), CHECKPOINT_VERSION);
+        let decoded = decode_checkpoint_snapshot_bytes(&streamed_bytes, 7).unwrap();
 
-        assert_eq!(decoded.seq, ckpt_in.seq);
-        assert_eq!(decoded.accounts, ckpt_in.accounts);
-        assert_eq!(decoded.storage, ckpt_in.storage);
-        assert_eq!(decoded.immutables, ckpt_in.immutables);
-        assert_eq!(decoded.contract_meta, ckpt_in.contract_meta);
-        assert_eq!(decoded.upper_account, ckpt_in.upper_account);
-        assert_eq!(decoded.upper_storage, ckpt_in.upper_storage);
+        assert_eq!(decoded.accounts.get(1), PackPtr { pack_id: 1, offset: 16, len: 100 });
+        assert_eq!(decoded.accounts.get(4096), PackPtr { pack_id: 1, offset: 116, len: 250 });
+        assert_eq!(decoded.storage_ptr_count().unwrap(), 3);
+        assert_eq!(decoded.immutable_ptr_count().unwrap(), 2);
+        assert_eq!(decoded.split_contract_count(), 1);
+        assert_eq!(decoded.contract_meta(&owner_a), Some(ContractMeta::new(PackDepth::D0, 1, 80)));
+        assert_eq!(decoded.contract_meta(&owner_b), Some(meta_b));
 
         // 3. In-place seq rewrite updates header + BLAKE3 trailer validly.
         rewrite_checkpoint_file_seq(&stream_path, 9).unwrap();
         let rewritten = fs::read(&stream_path).unwrap();
-        let decoded9 = decode_checkpoint(&rewritten, 9).unwrap();
-        assert_eq!(decoded9.seq, 9);
-        assert_eq!(decoded9.storage, ckpt_in.storage);
+        let decoded9 = decode_checkpoint_snapshot_bytes(&rewritten, 9).unwrap();
+        assert_eq!(decoded9.storage_ptr_count().unwrap(), 3);
+        assert_eq!(decoded9.contract_meta(&owner_b), Some(meta_b));
     }
 
     #[test]
     fn disk_index_warm_restart_mismatch_rebuild_and_pinned_compaction_isolation() {
+        use alloy_primitives::keccak256;
         let dir = tempfile::tempdir().unwrap();
         let idx_dir = dir.path().join("idx");
         let mem = Arc::new(MemObjectStore::new());
@@ -4593,28 +4372,17 @@ mod tests {
 
         // 1. Cold recover with idx_dir downloads manifest.json + checkpoints/00000002.ckpt (2 GETs).
         let gets_before_cold = mem.get_count.load(Ordering::Relaxed);
-        let rec1 = PackStore::recover_with_index_dir(
-            mem.clone(),
-            cfg.clone(),
-            false,
-            Some(&idx_dir),
-        )
-        .unwrap();
+        let rec1 = PackStore::recover_with_index_dir(mem.clone(), cfg.clone(), Some(&idx_dir)).unwrap();
         assert_eq!(mem.get_count.load(Ordering::Relaxed) - gets_before_cold, 2);
         assert!(rec1.snapshot().disk_index.is_some());
         assert_eq!(rec1.storage_ptrs_for_contract(&owner_b).len(), 2);
 
         // 2. Warm restart against same idx_dir skips R2 checkpoint download (ONLY 1 GET for manifest.json!).
         let gets_before_warm = mem.get_count.load(Ordering::Relaxed);
-        let rec2 = PackStore::recover_with_index_dir(
-            mem.clone(),
-            cfg.clone(),
-            false,
-            Some(&idx_dir),
-        )
-        .unwrap();
+        let rec2 = PackStore::recover_with_index_dir(mem.clone(), cfg.clone(), Some(&idx_dir)).unwrap();
         assert_eq!(mem.get_count.load(Ordering::Relaxed) - gets_before_warm, 1);
         assert_eq!(rec2.snapshot().contract_meta(&owner_a).unwrap().depth, PackDepth::D0);
+        assert_eq!(rec2.snapshot().contract_meta(&owner_b).unwrap().depth, PackDepth::D1);
         assert_eq!(rec2.snapshot().immutable_ptr(ImmutableKind::Bytecode, &code1_hash), rec1.snapshot().immutable_ptr(ImmutableKind::Bytecode, &code1_hash));
 
         // 3. Deployment ID mismatch in active.meta forces clean rebuild from S3.
@@ -4622,13 +4390,7 @@ mod tests {
         bad_meta.deployment_id = B256::repeat_byte(0xff);
         save_active_meta(&idx_dir, &bad_meta).unwrap();
         let gets_before_rebuild = mem.get_count.load(Ordering::Relaxed);
-        let rec3 = PackStore::recover_with_index_dir(
-            mem.clone(),
-            cfg.clone(),
-            false,
-            Some(&idx_dir),
-        )
-        .unwrap();
+        let rec3 = PackStore::recover_with_index_dir(mem.clone(), cfg.clone(), Some(&idx_dir)).unwrap();
         assert_eq!(mem.get_count.load(Ordering::Relaxed) - gets_before_rebuild, 2);
         assert_eq!(
             load_active_meta(&idx_dir).unwrap().deployment_id,
@@ -4682,7 +4444,6 @@ mod tests {
             .unwrap();
         assert_eq!(r4.checkpoint_seq, Some(4));
         assert!(r4.snapshot.storage_overlay.is_empty(), "overlays compacted away");
-        assert!(r4.snapshot.contract_meta_overlay.is_empty());
         assert!(r4.snapshot.immutables_overlay.is_empty());
         assert_eq!(r4.snapshot.disk_index.as_ref().unwrap().checkpoint_seq, 4);
 
@@ -4708,13 +4469,7 @@ mod tests {
             assert!(!p.exists(), "superseded gen 2 file {} was not cleaned up", p.display());
         }
         // Gen 4 files remain alive and warm-restart cleanly!
-        let rec4 = PackStore::recover_with_index_dir(
-            mem.clone(),
-            cfg,
-            false,
-            Some(&idx_dir),
-        )
-        .unwrap();
+        let rec4 = PackStore::recover_with_index_dir(mem.clone(), cfg, Some(&idx_dir)).unwrap();
         assert_eq!(rec4.snapshot().contract_meta(&owner_a), None);
         assert_eq!(rec4.snapshot().contract_meta(&owner_b).unwrap().depth, PackDepth::D2);
         assert!(!rec4.snapshot().subtree_ptr(&k_b2).is_empty());

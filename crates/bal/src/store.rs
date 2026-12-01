@@ -2,8 +2,8 @@
 
 use crate::codec::{ContractMeta, PackDepth, PackPtr, SubtreeKey, ACCOUNT_SUBTREE_COUNT};
 use crate::disk_index::{
-    decode_contract_meta_bytes, decode_immutable_key, decode_pack_ptr_bytes, decode_storage_key,
-    encode_immutable_key, encode_storage_key, DiskIndexBundle,
+    decode_immutable_key, decode_pack_ptr_bytes, decode_storage_key, encode_immutable_key,
+    encode_storage_key, DiskIndexBundle, DiskSortedTable,
 };
 use alloy_primitives::{Bytes, B256};
 use alloy_trie::Nibbles;
@@ -14,9 +14,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Page count and entries per page for the COW dense depth-6 account pointer table
-/// (`256 × 65,536 = 16,777,216 = 2^24` entries, 201 MiB total).
-pub const ACCOUNT_PAGE_COUNT: usize = 256;
+/// Page count and entries per page for the lazy COW depth-6 account pointer table
+/// (`4096 × 4096 = 16,777,216 = 2^24` entries; 32 KiB outer table, 48 KiB per populated page,
+/// up to 201 MiB when fully populated on mainnet).
+pub const ACCOUNT_PAGE_COUNT: usize = 4096;
 pub const ACCOUNT_PAGE_SIZE: usize = ACCOUNT_SUBTREE_COUNT / ACCOUNT_PAGE_COUNT;
 
 /// Errors returned by an S3-compatible [`ObjectStore`].
@@ -216,93 +217,79 @@ pub enum ImmutableKind {
     Bal = 2,
 }
 
-/// Copy-on-write depth-6 account pointer table.
+/// Lazy copy-on-write depth-6 account pointer table (`4096 × 4096` slots).
 ///
-/// - `Dense`: 256 COW pages × 65,536 `PackPtr`s (201 MiB total). Cloning is O(1)
-///   (256 `Arc` bumps); mutating copies only touched pages.
-/// - `Sparse`: persistent `imbl::HashMap` for Sepolia/tests (O(1) snapshot clone).
+/// Unpopulated pages stay `None` (so unit tests and testnets use minimal RAM), while
+/// populated pages provide O(1) direct array indexing and strictly sorted iteration.
 #[derive(Clone)]
-pub enum AccountPtrTable {
-    Dense(Vec<Arc<Vec<PackPtr>>>),
-    Sparse(imbl::HashMap<u32, PackPtr>),
+pub struct AccountPtrTable {
+    pages: Vec<Option<Arc<Vec<PackPtr>>>>,
+}
+
+impl Default for AccountPtrTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AccountPtrTable {
-    pub fn new_dense() -> Self {
-        let empty_page = Arc::new(vec![PackPtr::EMPTY; ACCOUNT_PAGE_SIZE]);
-        Self::Dense(vec![empty_page; ACCOUNT_PAGE_COUNT])
-    }
-
-    pub fn new_sparse() -> Self {
-        Self::Sparse(imbl::HashMap::new())
-    }
-
-    pub fn is_dense(&self) -> bool {
-        matches!(self, Self::Dense(_))
+    pub fn new() -> Self {
+        Self { pages: vec![None; ACCOUNT_PAGE_COUNT] }
     }
 
     #[inline]
     pub fn get(&self, prefix: u32) -> PackPtr {
-        match self {
-            Self::Dense(pages) => {
-                let idx = prefix as usize;
-                let page = idx / ACCOUNT_PAGE_SIZE;
-                let off = idx % ACCOUNT_PAGE_SIZE;
-                pages.get(page).and_then(|p| p.get(off)).copied().unwrap_or(PackPtr::EMPTY)
-            }
-            Self::Sparse(map) => map.get(&prefix).copied().unwrap_or(PackPtr::EMPTY),
-        }
+        let idx = prefix as usize;
+        let page = idx / ACCOUNT_PAGE_SIZE;
+        let off = idx % ACCOUNT_PAGE_SIZE;
+        self.pages
+            .get(page)
+            .and_then(|p| p.as_ref())
+            .and_then(|p| p.get(off))
+            .copied()
+            .unwrap_or(PackPtr::EMPTY)
     }
 
     pub fn set(&mut self, prefix: u32, ptr: PackPtr) {
-        match self {
-            Self::Dense(pages) => {
-                let idx = prefix as usize;
-                let page = idx / ACCOUNT_PAGE_SIZE;
-                let off = idx % ACCOUNT_PAGE_SIZE;
-                if let Some(slot) = pages.get_mut(page) {
-                    if slot[off] != ptr {
-                        let vec = Arc::make_mut(slot);
-                        vec[off] = ptr;
-                    }
+        let idx = prefix as usize;
+        let page = idx / ACCOUNT_PAGE_SIZE;
+        let off = idx % ACCOUNT_PAGE_SIZE;
+        let Some(slot) = self.pages.get_mut(page) else {
+            return;
+        };
+        match slot {
+            None => {
+                if !ptr.is_empty() {
+                    let mut vec = vec![PackPtr::EMPTY; ACCOUNT_PAGE_SIZE];
+                    vec[off] = ptr;
+                    *slot = Some(Arc::new(vec));
                 }
             }
-            Self::Sparse(map) => {
-                if ptr.is_empty() {
-                    map.remove(&prefix);
-                } else {
-                    map.insert(prefix, ptr);
+            Some(arc) => {
+                if arc[off] != ptr {
+                    let vec = Arc::make_mut(arc);
+                    vec[off] = ptr;
                 }
             }
         }
     }
 
     pub fn live_count(&self) -> usize {
-        match self {
-            Self::Dense(pages) => {
-                pages.iter().map(|p| p.iter().filter(|ptr| !ptr.is_empty()).count()).sum()
-            }
-            Self::Sparse(map) => map.len(),
-        }
+        self.pages
+            .iter()
+            .flatten()
+            .map(|p| p.iter().filter(|ptr| !ptr.is_empty()).count())
+            .sum()
     }
 
+    /// Iterate live account pointers in strictly ascending `prefix` order.
     pub fn for_each_live(&self, mut f: impl FnMut(u32, PackPtr)) {
-        match self {
-            Self::Dense(pages) => {
-                for (pi, page) in pages.iter().enumerate() {
-                    let base = (pi * ACCOUNT_PAGE_SIZE) as u32;
-                    for (off, &ptr) in page.iter().enumerate() {
-                        if !ptr.is_empty() {
-                            f(base + off as u32, ptr);
-                        }
-                    }
-                }
-            }
-            Self::Sparse(map) => {
-                for (&prefix, &ptr) in map {
-                    if !ptr.is_empty() {
-                        f(prefix, ptr);
-                    }
+        for (pi, page_opt) in self.pages.iter().enumerate() {
+            let Some(page) = page_opt else { continue };
+            let base = (pi * ACCOUNT_PAGE_SIZE) as u32;
+            for (off, &ptr) in page.iter().enumerate() {
+                if !ptr.is_empty() {
+                    f(base + off as u32, ptr);
                 }
             }
         }
@@ -312,7 +299,7 @@ impl AccountPtrTable {
 /// Single immutable, versioned finalized state snapshot pinned inside `ReadView`.
 ///
 /// Cloning is O(1) (`Arc` bump for optional NVMe [`DiskIndexBundle`] + persistent
-/// `imbl::HashMap` delta overlays + 256 COW account pages).
+/// `imbl::HashMap` delta overlays + lazy COW account pages).
 /// In-flight readers holding an older `Arc<ReadView>` resolve `PackPtr`s,
 /// `ContractMeta` (pack depths), and upper tries strictly from this snapshot,
 /// eliminating TOCTOU races during epoch flushes, contract depth splits, and
@@ -335,9 +322,10 @@ pub struct FinalizedSnapshot {
     /// Small delta overlay over `disk_index.immutables` (or full in-RAM map when `disk_index` is `None`).
     /// `Some(ptr)` = live non-empty pointer; `None` = tombstone hiding any disk base entry.
     pub immutables_overlay: imbl::HashMap<(ImmutableKind, B256), Option<PackPtr>>,
-    /// Small delta overlay over `disk_index.contract_meta` (or full in-RAM map when `disk_index` is `None`).
-    /// `Some(meta)` = live metadata; `None` = tombstone hiding any disk base entry.
-    pub contract_meta_overlay: imbl::HashMap<B256, Option<ContractMeta>>,
+    /// Structural metadata for split contracts (`depth >= PackDepth::D1`, <1% of contracts).
+    /// Unsplit `PackDepth::D0` contracts are derived directly from `(owner, D0, 0)` in `storage`,
+    /// eliminating the 22M+ row `meta.idx` table.
+    pub split_contracts: imbl::HashMap<B256, ContractMeta>,
     pub upper_account: imbl::HashMap<Nibbles, Bytes>,
     /// Owner-keyed upper storage tries for O(1) per-contract lookup & COW update.
     pub upper_storage: imbl::HashMap<B256, Arc<HashMap<Nibbles, Bytes>>>,
@@ -345,22 +333,18 @@ pub struct FinalizedSnapshot {
 
 impl FinalizedSnapshot {
     /// Construct an empty authoritative snapshot for a fresh [`crate::packs::PackStore`].
-    pub fn empty_authoritative(dense_accounts: bool) -> Self {
+    pub fn empty_authoritative() -> Self {
         Self {
             manifest_seq: 0,
             finalized_number: 0,
             finalized_hash: B256::ZERO,
             finalized_state_root: B256::ZERO,
             authoritative_ptrs: true,
-            accounts: if dense_accounts {
-                AccountPtrTable::new_dense()
-            } else {
-                AccountPtrTable::new_sparse()
-            },
+            accounts: AccountPtrTable::new(),
             disk_index: None,
             storage_overlay: imbl::HashMap::new(),
             immutables_overlay: imbl::HashMap::new(),
-            contract_meta_overlay: imbl::HashMap::new(),
+            split_contracts: imbl::HashMap::new(),
             upper_account: imbl::HashMap::new(),
             upper_storage: imbl::HashMap::new(),
         }
@@ -393,23 +377,27 @@ impl FinalizedSnapshot {
             finalized_hash,
             finalized_state_root,
             authoritative_ptrs: false,
-            accounts: AccountPtrTable::new_sparse(),
+            accounts: AccountPtrTable::new(),
             disk_index: None,
             storage_overlay: imbl::HashMap::new(),
             immutables_overlay: imbl::HashMap::new(),
-            contract_meta_overlay: imbl::HashMap::new(),
+            split_contracts: imbl::HashMap::new(),
             upper_account: ua,
             upper_storage: us,
         }
     }
 
-    /// Replace the disk-backed base bundle and clear all delta overlays (used on
-    /// checkpoint recovery or post-compaction swap).
+    /// Replace the disk-backed base bundle and clear the pointer delta overlays
+    /// (`split_contracts` remains in RAM alongside `accounts` and `upper_*`).
     pub fn install_disk_index(&mut self, bundle: Arc<DiskIndexBundle>) {
         self.disk_index = Some(bundle);
         self.storage_overlay.clear();
         self.immutables_overlay.clear();
-        self.contract_meta_overlay.clear();
+    }
+
+    /// Total bytes occupied on local NVMe by the active `DiskIndexBundle` (`idx/`).
+    pub fn disk_index_bytes(&self) -> u64 {
+        self.disk_index.as_ref().map_or(0, |b| b.total_bytes())
     }
 
     #[inline]
@@ -499,31 +487,27 @@ impl FinalizedSnapshot {
 
     #[inline]
     pub fn contract_meta(&self, owner: &B256) -> Option<ContractMeta> {
-        if let Some(entry) = self.contract_meta_overlay.get(owner) {
-            return *entry;
+        if let Some(&meta) = self.split_contracts.get(owner) {
+            return Some(meta);
         }
-        if let Some(disk) = self.disk_index.as_ref().and_then(|b| b.contract_meta.as_ref()) {
-            match disk.get(*owner) {
-                Ok(meta) => return meta,
-                Err(e) => {
-                    tracing::error!(error = %e, %owner, "NVMe contract_meta lookup failed");
-                    return None;
-                }
-            }
+        let d0_ptr = self.storage_ptr(*owner, PackDepth::D0, 0);
+        if !d0_ptr.is_empty() {
+            Some(ContractMeta::new(PackDepth::D0, 1, d0_ptr.len as u64))
+        } else {
+            None
         }
-        None
     }
 
     pub fn set_contract_meta(&mut self, owner: B256, meta: ContractMeta) {
-        self.contract_meta_overlay.insert(owner, Some(meta));
+        if meta.depth == PackDepth::D0 {
+            self.split_contracts.remove(&owner);
+        } else {
+            self.split_contracts.insert(owner, meta);
+        }
     }
 
     pub fn remove_contract_meta(&mut self, owner: &B256) {
-        if self.disk_index.as_ref().and_then(|b| b.contract_meta.as_ref()).is_some() {
-            self.contract_meta_overlay.insert(*owner, None);
-        } else {
-            self.contract_meta_overlay.remove(owner);
-        }
+        self.split_contracts.remove(owner);
     }
 
     pub fn apply_contract_meta(&mut self, owner: B256, meta: Option<ContractMeta>) {
@@ -630,288 +614,82 @@ impl FinalizedSnapshot {
     /// Stream every live storage pointer in canonical sorted `(owner, depth, prefix)` order.
     pub fn for_each_storage_ptr(
         &self,
-        mut f: impl FnMut((B256, PackDepth, u32), PackPtr) -> Result<(), StoreError>,
+        f: impl FnMut((B256, PackDepth, u32), PackPtr) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        let mut ov: Vec<([u8; 37], Option<PackPtr>)> = self
+        let ov: Vec<([u8; 37], Option<PackPtr>)> = self
             .storage_overlay
             .iter()
             .map(|(&(o, d, p), &v)| (encode_storage_key(o, d, p), v))
             .collect();
-        ov.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-        if let Some(disk) = self.disk_index.as_ref().and_then(|b| b.storage.as_ref()) {
-            let mut cur = disk.cursor();
-            let mut next_disk = cur.next_record()?;
-            let mut oi = 0usize;
-            while next_disk.is_some() || oi < ov.len() {
-                match (&next_disk, ov.get(oi)) {
-                    (Some((dk, dv)), Some((ok, _))) => match dk.cmp(ok) {
-                        CmpOrdering::Less => {
-                            let key = decode_storage_key(dk)?;
-                            let ptr = decode_pack_ptr_bytes(dv)?;
-                            if !ptr.is_empty() {
-                                f(key, ptr)?;
-                            }
-                            next_disk = cur.next_record()?;
-                        }
-                        CmpOrdering::Equal => {
-                            let (ok_bytes, oval) = ov[oi];
-                            if let Some(ptr) = oval {
-                                if !ptr.is_empty() {
-                                    f(decode_storage_key(&ok_bytes)?, ptr)?;
-                                }
-                            }
-                            oi += 1;
-                            next_disk = cur.next_record()?;
-                        }
-                        CmpOrdering::Greater => {
-                            let (ok_bytes, oval) = ov[oi];
-                            if let Some(ptr) = oval {
-                                if !ptr.is_empty() {
-                                    f(decode_storage_key(&ok_bytes)?, ptr)?;
-                                }
-                            }
-                            oi += 1;
-                        }
-                    },
-                    (Some((dk, dv)), None) => {
-                        let key = decode_storage_key(dk)?;
-                        let ptr = decode_pack_ptr_bytes(dv)?;
-                        if !ptr.is_empty() {
-                            f(key, ptr)?;
-                        }
-                        next_disk = cur.next_record()?;
-                    }
-                    (None, Some(&(ok_bytes, oval))) => {
-                        if let Some(ptr) = oval {
-                            if !ptr.is_empty() {
-                                f(decode_storage_key(&ok_bytes)?, ptr)?;
-                            }
-                        }
-                        oi += 1;
-                    }
-                    (None, None) => break,
-                }
-            }
-        } else {
-            for (ok_bytes, oval) in ov {
-                if let Some(ptr) = oval {
-                    if !ptr.is_empty() {
-                        f(decode_storage_key(&ok_bytes)?, ptr)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        let disk = self
+            .disk_index
+            .as_ref()
+            .and_then(|b| b.storage.as_ref())
+            .map(|s| s.table());
+        merge_disk_and_overlay(disk, ov, decode_storage_key, f)
     }
 
     /// Stream every live immutable pointer in canonical sorted `(kind, hash)` order.
     pub fn for_each_immutable_ptr(
         &self,
-        mut f: impl FnMut((ImmutableKind, B256), PackPtr) -> Result<(), StoreError>,
+        f: impl FnMut((ImmutableKind, B256), PackPtr) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        let mut ov: Vec<([u8; 33], Option<PackPtr>)> = self
+        let ov: Vec<([u8; 33], Option<PackPtr>)> = self
             .immutables_overlay
             .iter()
             .map(|(&(k, h), &v)| (encode_immutable_key(k, h), v))
             .collect();
-        ov.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-        if let Some(disk) = self.disk_index.as_ref().and_then(|b| b.immutables.as_ref()) {
-            let mut cur = disk.cursor();
-            let mut next_disk = cur.next_record()?;
-            let mut oi = 0usize;
-            while next_disk.is_some() || oi < ov.len() {
-                match (&next_disk, ov.get(oi)) {
-                    (Some((dk, dv)), Some((ok, _))) => match dk.cmp(ok) {
-                        CmpOrdering::Less => {
-                            let key = decode_immutable_key(dk)?;
-                            let ptr = decode_pack_ptr_bytes(dv)?;
-                            if !ptr.is_empty() {
-                                f(key, ptr)?;
-                            }
-                            next_disk = cur.next_record()?;
-                        }
-                        CmpOrdering::Equal => {
-                            let (ok_bytes, oval) = ov[oi];
-                            if let Some(ptr) = oval {
-                                if !ptr.is_empty() {
-                                    f(decode_immutable_key(&ok_bytes)?, ptr)?;
-                                }
-                            }
-                            oi += 1;
-                            next_disk = cur.next_record()?;
-                        }
-                        CmpOrdering::Greater => {
-                            let (ok_bytes, oval) = ov[oi];
-                            if let Some(ptr) = oval {
-                                if !ptr.is_empty() {
-                                    f(decode_immutable_key(&ok_bytes)?, ptr)?;
-                                }
-                            }
-                            oi += 1;
-                        }
-                    },
-                    (Some((dk, dv)), None) => {
-                        let key = decode_immutable_key(dk)?;
-                        let ptr = decode_pack_ptr_bytes(dv)?;
-                        if !ptr.is_empty() {
-                            f(key, ptr)?;
-                        }
-                        next_disk = cur.next_record()?;
-                    }
-                    (None, Some(&(ok_bytes, oval))) => {
-                        if let Some(ptr) = oval {
-                            if !ptr.is_empty() {
-                                f(decode_immutable_key(&ok_bytes)?, ptr)?;
-                            }
-                        }
-                        oi += 1;
-                    }
-                    (None, None) => break,
-                }
-            }
-        } else {
-            for (ok_bytes, oval) in ov {
-                if let Some(ptr) = oval {
-                    if !ptr.is_empty() {
-                        f(decode_immutable_key(&ok_bytes)?, ptr)?;
-                    }
-                }
-            }
-        }
-        Ok(())
+        let disk = self
+            .disk_index
+            .as_ref()
+            .and_then(|b| b.immutables.as_ref())
+            .map(|i| i.table());
+        merge_disk_and_overlay(disk, ov, decode_immutable_key, f)
     }
 
-    /// Stream every live contract metadata entry in canonical sorted `owner` order.
-    pub fn for_each_contract_meta(
+    /// Stream every split contract (`depth >= PackDepth::D1`) in canonical sorted `owner` order.
+    pub fn for_each_split_contract(
         &self,
         mut f: impl FnMut(B256, ContractMeta) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
-        let mut ov: Vec<([u8; 32], Option<ContractMeta>)> = self
-            .contract_meta_overlay
-            .iter()
-            .map(|(&o, &v)| (*o.as_ref(), v))
-            .collect();
-        ov.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-
-        if let Some(disk) = self.disk_index.as_ref().and_then(|b| b.contract_meta.as_ref()) {
-            let mut cur = disk.cursor();
-            let mut next_disk = cur.next_record()?;
-            let mut oi = 0usize;
-            while next_disk.is_some() || oi < ov.len() {
-                match (&next_disk, ov.get(oi)) {
-                    (Some((dk, dv)), Some((ok, _))) => match dk.cmp(ok) {
-                        CmpOrdering::Less => {
-                            let owner = B256::from(*dk);
-                            let meta = decode_contract_meta_bytes(dv)?;
-                            f(owner, meta)?;
-                            next_disk = cur.next_record()?;
-                        }
-                        CmpOrdering::Equal => {
-                            let (ok_bytes, oval) = ov[oi];
-                            if let Some(meta) = oval {
-                                f(B256::from(ok_bytes), meta)?;
-                            }
-                            oi += 1;
-                            next_disk = cur.next_record()?;
-                        }
-                        CmpOrdering::Greater => {
-                            let (ok_bytes, oval) = ov[oi];
-                            if let Some(meta) = oval {
-                                f(B256::from(ok_bytes), meta)?;
-                            }
-                            oi += 1;
-                        }
-                    },
-                    (Some((dk, dv)), None) => {
-                        let owner = B256::from(*dk);
-                        let meta = decode_contract_meta_bytes(dv)?;
-                        f(owner, meta)?;
-                        next_disk = cur.next_record()?;
-                    }
-                    (None, Some(&(ok_bytes, oval))) => {
-                        if let Some(meta) = oval {
-                            f(B256::from(ok_bytes), meta)?;
-                        }
-                        oi += 1;
-                    }
-                    (None, None) => break,
-                }
-            }
-        } else {
-            for (ok_bytes, oval) in ov {
-                if let Some(meta) = oval {
-                    f(B256::from(ok_bytes), meta)?;
-                }
-            }
+        let mut entries: Vec<(B256, ContractMeta)> =
+            self.split_contracts.iter().map(|(&o, &m)| (o, m)).collect();
+        entries.sort_unstable_by_key(|(o, _)| *o);
+        for (owner, meta) in entries {
+            f(owner, meta)?;
         }
         Ok(())
     }
 
     /// Exact live storage pointer count in O(|overlay| log N) time.
     pub fn storage_ptr_count(&self) -> Result<u64, StoreError> {
-        if let Some(disk) = self.disk_index.as_ref().and_then(|b| b.storage.as_ref()) {
-            let mut count = disk.record_count();
-            for (&(owner, depth, prefix), &val) in &self.storage_overlay {
-                let in_base = disk.get(owner, depth, prefix)?.is_some();
-                let is_live = val.is_some_and(|p| !p.is_empty());
-                match (in_base, is_live) {
-                    (false, true) => count += 1,
-                    (true, false) => count = count.saturating_sub(1),
-                    _ => {}
-                }
-            }
-            Ok(count)
-        } else {
-            Ok(self
-                .storage_overlay
-                .values()
-                .filter(|v| v.is_some_and(|p| !p.is_empty()))
-                .count() as u64)
-        }
+        overlay_adjusted_count(
+            self.disk_index
+                .as_ref()
+                .and_then(|b| b.storage.as_ref())
+                .map(|s| s.table()),
+            self.storage_overlay
+                .iter()
+                .map(|(&(o, d, p), &v)| (encode_storage_key(o, d, p), v)),
+        )
     }
 
     /// Exact live immutable pointer count in O(|overlay| log N) time.
     pub fn immutable_ptr_count(&self) -> Result<u64, StoreError> {
-        if let Some(disk) = self.disk_index.as_ref().and_then(|b| b.immutables.as_ref()) {
-            let mut count = disk.record_count();
-            for (&(kind, hash), &val) in &self.immutables_overlay {
-                let in_base = disk.get(kind, hash)?.is_some();
-                let is_live = val.is_some_and(|p| !p.is_empty());
-                match (in_base, is_live) {
-                    (false, true) => count += 1,
-                    (true, false) => count = count.saturating_sub(1),
-                    _ => {}
-                }
-            }
-            Ok(count)
-        } else {
-            Ok(self
-                .immutables_overlay
-                .values()
-                .filter(|v| v.is_some_and(|p| !p.is_empty()))
-                .count() as u64)
-        }
+        overlay_adjusted_count(
+            self.disk_index
+                .as_ref()
+                .and_then(|b| b.immutables.as_ref())
+                .map(|i| i.table()),
+            self.immutables_overlay
+                .iter()
+                .map(|(&(k, h), &v)| (encode_immutable_key(k, h), v)),
+        )
     }
 
-    /// Exact live contract metadata count in O(|overlay| log N) time.
-    pub fn contract_meta_count(&self) -> Result<u64, StoreError> {
-        if let Some(disk) = self.disk_index.as_ref().and_then(|b| b.contract_meta.as_ref()) {
-            let mut count = disk.record_count();
-            for (&owner, &val) in &self.contract_meta_overlay {
-                let in_base = disk.get(owner)?.is_some();
-                let is_live = val.is_some();
-                match (in_base, is_live) {
-                    (false, true) => count += 1,
-                    (true, false) => count = count.saturating_sub(1),
-                    _ => {}
-                }
-            }
-            Ok(count)
-        } else {
-            Ok(self.contract_meta_overlay.values().filter(|v| v.is_some()).count() as u64)
-        }
+    /// Exact count of split contracts (`depth >= PackDepth::D1`).
+    pub fn split_contract_count(&self) -> usize {
+        self.split_contracts.len()
     }
 
     #[inline]
@@ -967,6 +745,91 @@ impl FinalizedSnapshot {
                 prev
             }
         }
+    }
+}
+
+fn merge_disk_and_overlay<const K: usize, Key>(
+    disk: Option<&DiskSortedTable<K, 12>>,
+    mut ov: Vec<([u8; K], Option<PackPtr>)>,
+    decode_key: impl Fn(&[u8; K]) -> Result<Key, StoreError>,
+    mut emit: impl FnMut(Key, PackPtr) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    ov.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let Some(disk) = disk else {
+        for (ok_bytes, oval) in ov {
+            if let Some(ptr) = oval {
+                if !ptr.is_empty() {
+                    emit(decode_key(&ok_bytes)?, ptr)?;
+                }
+            }
+        }
+        return Ok(());
+    };
+
+    let mut cur = disk.cursor();
+    let mut next_disk = cur.next_record()?;
+    let mut oi = 0usize;
+    while next_disk.is_some() || oi < ov.len() {
+        let take_disk = match (&next_disk, ov.get(oi)) {
+            (Some((dk, _)), Some((ok, _))) => Some(dk.cmp(ok)),
+            (Some(_), None) => Some(CmpOrdering::Less),
+            (None, Some(_)) => None,
+            (None, None) => break,
+        };
+        match take_disk {
+            Some(CmpOrdering::Less) => {
+                let (dk, dv) = next_disk.as_ref().unwrap();
+                let ptr = decode_pack_ptr_bytes(dv)?;
+                if !ptr.is_empty() {
+                    emit(decode_key(dk)?, ptr)?;
+                }
+                next_disk = cur.next_record()?;
+            }
+            Some(CmpOrdering::Equal) => {
+                let (ok_bytes, oval) = ov[oi];
+                if let Some(ptr) = oval {
+                    if !ptr.is_empty() {
+                        emit(decode_key(&ok_bytes)?, ptr)?;
+                    }
+                }
+                oi += 1;
+                next_disk = cur.next_record()?;
+            }
+            Some(CmpOrdering::Greater) | None => {
+                let (ok_bytes, oval) = ov[oi];
+                if let Some(ptr) = oval {
+                    if !ptr.is_empty() {
+                        emit(decode_key(&ok_bytes)?, ptr)?;
+                    }
+                }
+                oi += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn overlay_adjusted_count<const K: usize>(
+    disk: Option<&DiskSortedTable<K, 12>>,
+    overlay: impl Iterator<Item = ([u8; K], Option<PackPtr>)>,
+) -> Result<u64, StoreError> {
+    if let Some(disk) = disk {
+        let mut count = disk.record_count();
+        for (key_bytes, val) in overlay {
+            let in_base = match disk.get(&key_bytes)? {
+                Some(raw) => !decode_pack_ptr_bytes(&raw)?.is_empty(),
+                None => false,
+            };
+            let is_live = val.is_some_and(|p| !p.is_empty());
+            match (in_base, is_live) {
+                (false, true) => count += 1,
+                (true, false) => count = count.saturating_sub(1),
+                _ => {}
+            }
+        }
+        Ok(count)
+    } else {
+        Ok(overlay.filter(|(_, v)| v.is_some_and(|p| !p.is_empty())).count() as u64)
     }
 }
 

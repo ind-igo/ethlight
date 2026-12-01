@@ -1,4 +1,4 @@
-//! Unfinalized layers, 256-block retention, and pinned `ReadView`
+//! Unfinalized layers, finalized node retention, and pinned `ReadView`
 //! (`docs/origin-spec.md` §6).
 //!
 //! Readers pin a single immutable `Arc<ReadView>` via [`BalState::snapshot`]
@@ -90,11 +90,11 @@ impl BlockLayer {
                 + transition.storage_deltas.values().map(|d| d.written.len()).sum::<usize>(),
         );
         for (_, h, rlp) in &transition.account_delta.written {
-            nodes.insert(*h, Bytes::from(rlp.clone()));
+            nodes.insert(*h, rlp.clone());
         }
         for delta in transition.storage_deltas.values() {
             for (_, h, rlp) in &delta.written {
-                nodes.insert(*h, Bytes::from(rlp.clone()));
+                nodes.insert(*h, rlp.clone());
             }
         }
         let state_root = transition.new_state_root;
@@ -331,7 +331,6 @@ pub struct HealthStatus {
     pub finalized_block: u64,
     pub finalized_hash: B256,
     pub unfinalized_depth: usize,
-    pub spilled_layers: usize,
     pub retention_nodes: usize,
     pub lag_blocks: u64,
     pub pinned_contracts: usize,
@@ -691,10 +690,49 @@ impl<B: FinalizedBackend> BalState<B> {
             insert_retained(h, bytes);
         }
 
-        // 2. Retain every node from all newly finalized layers (`F+1..=F+k`) with `batch_expiry`.
-        for layer in &finalized_chain {
-            for (&h, bytes) in &layer.nodes {
-                insert_retained(h, bytes.clone());
+        // 2. Retain only intermediate nodes created in `F+1..=F+k` that were
+        //    overwritten or deleted before `F+k` (surviving nodes at `F+k` are
+        //    already in `new_snapshot` at their exact trie paths).
+        if finalized_chain.iter().all(|l| l.transition.is_some()) {
+            let mut live_acct: HashMap<Nibbles, B256> = HashMap::new();
+            let mut live_stor: HashMap<(B256, Nibbles), B256> = HashMap::new();
+            for layer in &finalized_chain {
+                let t = layer.transition.as_deref().unwrap();
+                for &(p, _) in &t.account_delta.deleted {
+                    live_acct.remove(&p);
+                }
+                for (p, h, _) in &t.account_delta.written {
+                    live_acct.insert(*p, *h);
+                }
+                for (&owner, delta) in &t.storage_deltas {
+                    for &(p, _) in &delta.deleted {
+                        live_stor.remove(&(owner, p));
+                    }
+                    for (p, h, _) in &delta.written {
+                        live_stor.insert((owner, *p), *h);
+                    }
+                }
+            }
+            for layer in &finalized_chain {
+                let t = layer.transition.as_deref().unwrap();
+                for (p, h, rlp) in &t.account_delta.written {
+                    if live_acct.get(p) != Some(h) {
+                        insert_retained(*h, rlp.clone());
+                    }
+                }
+                for (&owner, delta) in &t.storage_deltas {
+                    for (p, h, rlp) in &delta.written {
+                        if live_stor.get(&(owner, *p)) != Some(h) {
+                            insert_retained(*h, rlp.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            for layer in &finalized_chain[..finalized_chain.len() - 1] {
+                for (&h, bytes) in &layer.nodes {
+                    insert_retained(h, bytes.clone());
+                }
             }
         }
 
@@ -1013,7 +1051,6 @@ impl<B: FinalizedBackend> BalState<B> {
             finalized_block: view.finalized_number,
             finalized_hash: view.finalized_hash,
             unfinalized_depth: view.unfinalized_depth(),
-            spilled_layers: 0,
             retention_nodes: view.retention.len(),
             lag_blocks: m.lag_blocks,
             pinned_contracts: m.pinned_contracts,
@@ -1579,6 +1616,126 @@ mod tests {
     }
 
     #[test]
+    fn transition_retention_skips_surviving_nodes_and_preserves_shared_hashes() {
+        use crate::trie_upd::TrieDelta;
+
+        let state = BalState::new(
+            MockBackend::default(),
+            OriginConfig::default(),
+            ReadView::new(0, B256::repeat_byte(0x01), B256::repeat_byte(0xaa), HashMap::new(), HashMap::new()),
+        );
+
+        let owner_a = B256::repeat_byte(0x11);
+        let owner_b = B256::repeat_byte(0x22);
+        let p_acct = Nibbles::from_nibbles([1, 2]);
+        let p_stor = Nibbles::default();
+
+        // Shared storage node hash written in F+1 for owner_a (later overwritten in F+2)
+        // AND written in F+2 for owner_b (surviving at F+2).
+        let shared_rlp = Bytes::from_static(b"shared-storage-root-rlp");
+        let shared_hash = keccak256(&shared_rlp);
+
+        let dead_acct_rlp = Bytes::from_static(b"dead-acct-f1");
+        let dead_acct_hash = keccak256(&dead_acct_rlp);
+
+        let live_acct_rlp = Bytes::from_static(b"live-acct-f2");
+        let live_acct_hash = keccak256(&live_acct_rlp);
+
+        let live_stor_a_rlp = Bytes::from_static(b"live-stor-a-f2");
+        let live_stor_a_hash = keccak256(&live_stor_a_rlp);
+
+        // Block 1 (F+1): writes `dead_acct_hash` at `p_acct` and `shared_hash` at `(owner_a, p_stor)`.
+        let mut stor_1 = HashMap::new();
+        stor_1.insert(
+            owner_a,
+            TrieDelta {
+                new_root: shared_hash,
+                written: vec![(p_stor, shared_hash, shared_rlp.clone())],
+                deleted: vec![],
+            },
+        );
+        let t1 = BlockTransition {
+            new_state_root: B256::repeat_byte(0xbb),
+            account_delta: TrieDelta {
+                new_root: B256::repeat_byte(0xbb),
+                written: vec![(p_acct, dead_acct_hash, dead_acct_rlp.clone())],
+                deleted: vec![],
+            },
+            storage_deltas: stor_1,
+            new_bytecodes: HashMap::new(),
+            touched_accounts: vec![owner_a],
+        };
+        let b1_hash = B256::repeat_byte(0x02);
+        state
+            .push_unfinalized(BlockLayer::from_transition(
+                1,
+                b1_hash,
+                B256::repeat_byte(0x01),
+                KECCAK256_EMPTY,
+                Bytes::new(),
+                Bytes::new(),
+                t1,
+            ))
+            .unwrap();
+
+        // Block 2 (F+2): overwrites `p_acct` with `live_acct_hash`, overwrites `(owner_a, p_stor)`
+        // with `live_stor_a_hash`, and writes `shared_hash` at `(owner_b, p_stor)`.
+        let mut stor_2 = HashMap::new();
+        stor_2.insert(
+            owner_a,
+            TrieDelta {
+                new_root: live_stor_a_hash,
+                written: vec![(p_stor, live_stor_a_hash, live_stor_a_rlp.clone())],
+                deleted: vec![(p_stor, shared_hash)],
+            },
+        );
+        stor_2.insert(
+            owner_b,
+            TrieDelta {
+                new_root: shared_hash,
+                written: vec![(p_stor, shared_hash, shared_rlp.clone())],
+                deleted: vec![],
+            },
+        );
+        let t2 = BlockTransition {
+            new_state_root: B256::repeat_byte(0xcc),
+            account_delta: TrieDelta {
+                new_root: B256::repeat_byte(0xcc),
+                written: vec![(p_acct, live_acct_hash, live_acct_rlp.clone())],
+                deleted: vec![(p_acct, dead_acct_hash)],
+            },
+            storage_deltas: stor_2,
+            new_bytecodes: HashMap::new(),
+            touched_accounts: vec![owner_a, owner_b],
+        };
+        let b2_hash = B256::repeat_byte(0x03);
+        state
+            .push_unfinalized(BlockLayer::from_transition(
+                2,
+                b2_hash,
+                b1_hash,
+                KECCAK256_EMPTY,
+                Bytes::new(),
+                Bytes::new(),
+                t2,
+            ))
+            .unwrap();
+
+        let adv = state.advance_finality(b2_hash, Vec::new()).unwrap();
+        assert_eq!(adv.finalized_number, 2);
+        let snap = state.snapshot();
+
+        // Surviving nodes at F+2 (`live_acct_hash`, `live_stor_a_hash`) MUST NOT be duplicated into retention.
+        assert!(!snap.retention.contains_key(&live_acct_hash));
+        assert!(!snap.retention.contains_key(&live_stor_a_hash));
+        // Overwritten intermediate node `dead_acct_hash` MUST be retained.
+        assert!(snap.retention.contains_key(&dead_acct_hash));
+        // `shared_hash` was overwritten at `(owner_a, p_stor)` even though it is live at `(owner_b, p_stor)`,
+        // so per-(owner, path) liveness MUST still retain it for F+1 historical proofs on `owner_a`.
+        assert!(snap.retention.contains_key(&shared_hash));
+    }
+
+    #[test]
     fn unfinalized_reorg_drops_orphaned_layers_cleanly() {
         let mut leaves: Vec<(B256, Vec<u8>)> = (0u32..16)
             .map(|i| (keccak256(i.to_be_bytes()), vec![1; 40]))
@@ -1700,11 +1857,10 @@ mod tests {
             state.push_unfinalized(layer).unwrap();
         }
 
-        // Exceeded max_unfinalized_blocks (4 >= 3): degraded, spilled_layers == 0, reads still work!
+        // Exceeded max_unfinalized_blocks (4 >= 3): degraded, reads still work!
         let hz = state.health_status();
         assert_eq!(hz.status, "degraded");
         assert_eq!(hz.unfinalized_depth, 4);
-        assert_eq!(hz.spilled_layers, 0);
 
         let src = state.tile_source(None);
         for &r in &roots {
@@ -1745,7 +1901,7 @@ mod tests {
         // Deliberately populate conflicting live backend metadata to prove PinnedLookup ignores it!
         backend.put_meta(owner, ContractMeta::new(PackDepth::D5, 999_999, 999_999));
 
-        let mut snap1 = FinalizedSnapshot::empty_authoritative(false);
+        let mut snap1 = FinalizedSnapshot::empty_authoritative();
         snap1.manifest_seq = 1;
         snap1.finalized_number = 10;
         snap1.finalized_hash = B256::repeat_byte(0x10);
@@ -1776,7 +1932,7 @@ mod tests {
         let h11 = l11.hash;
         state.push_unfinalized(l11).unwrap();
 
-        let mut snap2 = FinalizedSnapshot::empty_authoritative(false);
+        let mut snap2 = FinalizedSnapshot::empty_authoritative();
         snap2.manifest_seq = 2;
         snap2.finalized_number = 11;
         snap2.finalized_hash = h11;
@@ -2015,7 +2171,7 @@ mod tests {
         .unwrap();
         let blob = SubtreeBlob::new(
             delta.new_root,
-            delta.written.iter().rev().map(|(_, _, r)| Bytes::from(r.clone())).collect(),
+            delta.written.iter().rev().map(|(_, _, r)| r.clone()).collect(),
         );
         state.backend().put_meta(owner, ContractMeta::new(PackDepth::D0, 2, 128));
         state.backend().put_subtree(

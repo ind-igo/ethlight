@@ -881,7 +881,7 @@ impl FoldedTrieDelta {
             }
         }
         for (path, new_hash, rlp) in &delta.written {
-            self.net_written.insert(*path, (*new_hash, Bytes::from(rlp.clone())));
+            self.net_written.insert(*path, (*new_hash, rlp.clone()));
         }
     }
 
@@ -1012,12 +1012,32 @@ trait UpperTrieMap {
     fn insert_upper(&mut self, path: Nibbles, val: Bytes) -> Option<Bytes>;
     fn remove_upper(&mut self, path: &Nibbles) -> Option<Bytes>;
     fn is_upper_empty(&self) -> bool;
+
     fn find_subtree_root(
         &self,
         depth: PackDepth,
         prefix: u32,
         expected_hash: Option<B256>,
-    ) -> Option<(Nibbles, B256)>;
+    ) -> Option<(Nibbles, B256)> {
+        let depth_nibbles = depth.nibbles();
+        if depth_nibbles == 0 {
+            return None;
+        }
+        let prefix_nib = prefix_to_nibbles(prefix, depth_nibbles);
+        for len in 0..depth_nibbles {
+            let anc = prefix_nib.slice(..len);
+            let Some(rlp) = self.get_upper(&anc) else { continue };
+            let Ok(kids) = ethlight_tile::children(&anc, rlp) else { continue };
+            for (child_path, child_hash) in kids {
+                if nibbles_prefix_u32(&child_path, depth_nibbles) == Some(prefix)
+                    && (expected_hash.is_none() || expected_hash == Some(child_hash))
+                {
+                    return Some((child_path, child_hash));
+                }
+            }
+        }
+        None
+    }
 }
 
 impl UpperTrieMap for HashMap<Nibbles, Bytes> {
@@ -1033,14 +1053,6 @@ impl UpperTrieMap for HashMap<Nibbles, Bytes> {
     fn is_upper_empty(&self) -> bool {
         self.is_empty()
     }
-    fn find_subtree_root(
-        &self,
-        depth: PackDepth,
-        prefix: u32,
-        expected_hash: Option<B256>,
-    ) -> Option<(Nibbles, B256)> {
-        find_subtree_root_in_upper(self, depth, prefix, expected_hash)
-    }
 }
 
 impl UpperTrieMap for imbl::HashMap<Nibbles, Bytes> {
@@ -1055,31 +1067,6 @@ impl UpperTrieMap for imbl::HashMap<Nibbles, Bytes> {
     }
     fn is_upper_empty(&self) -> bool {
         self.is_empty()
-    }
-    fn find_subtree_root(
-        &self,
-        depth: PackDepth,
-        prefix: u32,
-        expected_hash: Option<B256>,
-    ) -> Option<(Nibbles, B256)> {
-        let depth_nibbles = depth.nibbles();
-        if depth_nibbles == 0 {
-            return None;
-        }
-        let prefix_nib = prefix_to_nibbles(prefix, depth_nibbles);
-        for len in 0..depth_nibbles {
-            let anc = prefix_nib.slice(..len);
-            let Some(rlp) = self.get(&anc) else { continue };
-            let Ok(kids) = ethlight_tile::children(&anc, rlp) else { continue };
-            for (child_path, child_hash) in kids {
-                if nibbles_prefix_u32(&child_path, depth_nibbles) == Some(prefix)
-                    && (expected_hash.is_none() || expected_hash == Some(child_hash))
-                {
-                    return Some((child_path, child_hash));
-                }
-            }
-        }
-        None
     }
 }
 
@@ -1153,7 +1140,7 @@ fn fetch_subtree_from_snap<S: ObjectStore>(
 /// Materialize all touched bottom subtrees (`path.len() >= depth`) for either
 /// the account trie (`owner = None`) or one contract's storage trie (`owner = Some`).
 ///
-/// Returns `(delta_leaves, delta_zstd_bytes, max_written_blob_len)`.
+/// Returns `(delta_leaves, delta_zstd_bytes, max_written_blob_len, last_new_leaf_count)`.
 #[allow(clippy::too_many_arguments)]
 fn materialize_bottom_subtrees<S: ObjectStore, M: UpperTrieMap>(
     owner: Option<B256>,
@@ -1167,7 +1154,7 @@ fn materialize_bottom_subtrees<S: ObjectStore, M: UpperTrieMap>(
     out_subtrees: &mut Vec<(SubtreeKey, Vec<u8>)>,
     out_deleted: &mut Vec<SubtreeKey>,
     overwritten_map: &mut HashMap<B256, Bytes>,
-) -> Result<(i64, i64, usize), IngestError> {
+) -> Result<(i64, i64, usize, u64), IngestError> {
     let depth_nibbles = depth.nibbles();
 
     let mut buckets: HashMap<u32, (Vec<(Nibbles, B256, Bytes)>, Vec<Nibbles>)> = HashMap::new();
@@ -1190,6 +1177,7 @@ fn materialize_bottom_subtrees<S: ObjectStore, M: UpperTrieMap>(
     let mut leaf_delta: i64 = 0;
     let mut zstd_delta: i64 = 0;
     let mut max_blob_len: usize = 0;
+    let mut last_new_leaves: u64 = 0;
 
     for prefix in prefixes {
         let (written, deleted_paths) = buckets.remove(&prefix).unwrap();
@@ -1289,6 +1277,7 @@ fn materialize_bottom_subtrees<S: ObjectStore, M: UpperTrieMap>(
 
                 let blob = SubtreeBlob::new(root_hash, new_nodes);
                 let new_leaf_count = count_leaves_in_blob(&blob) as i64;
+                last_new_leaves = new_leaf_count.max(0) as u64;
                 let encoded = blob.encode_zstd(zstd_level).map_err(|e| {
                     IngestError::Store(StoreError::Backend(format!(
                         "encode subtree {key:?}: {e}"
@@ -1303,7 +1292,7 @@ fn materialize_bottom_subtrees<S: ObjectStore, M: UpperTrieMap>(
         }
     }
 
-    Ok((leaf_delta, zstd_delta, max_blob_len))
+    Ok((leaf_delta, zstd_delta, max_blob_len, last_new_leaves))
 }
 
 /// Generic contract storage resplit for ANY `old_depth < new_depth` across
@@ -1339,6 +1328,7 @@ fn resplit_contract_storage<S: ObjectStore>(
     // `old_depth` is at most D4 (65,536 buckets) since MAX_STORAGE_PACK_DEPTH == D5,
     // so probing `0..old_depth.max_buckets()` is strictly O(old_buckets) and never
     // scans other contracts' entries.
+    let mut old_bottom_nodes: Vec<(B256, Bytes)> = Vec::new();
     for prefix in 0..old_depth.max_buckets() {
         let old_key = SubtreeKey::Storage { owner, depth: old_depth, prefix };
         let Some(compressed) = fetch_subtree_from_snap(snap, backend, &old_key)? else {
@@ -1353,7 +1343,7 @@ fn resplit_contract_storage<S: ObjectStore>(
         let mut old_by_hash: HashMap<B256, Bytes> = HashMap::with_capacity(old_blob.nodes.len());
         for node in &old_blob.nodes {
             let h = keccak256(node);
-            overwritten_map.insert(h, node.clone());
+            old_bottom_nodes.push((h, node.clone()));
             old_by_hash.insert(h, node.clone());
         }
 
@@ -1413,6 +1403,14 @@ fn resplit_contract_storage<S: ObjectStore>(
         reachable_by_path.insert(path, (expected_hash, rlp.clone()));
         for kid in kids {
             queue.push_back(kid);
+        }
+    }
+
+    let reachable_hashes: HashSet<B256> =
+        reachable_by_path.values().map(|(h, _)| *h).collect();
+    for (h, rlp) in old_bottom_nodes {
+        if !reachable_hashes.contains(&h) {
+            overwritten_map.insert(h, rlp);
         }
     }
 
@@ -1538,7 +1536,7 @@ fn materialize_contract_storage<S: ObjectStore>(
             batch.upper_storage_updates.push(((owner, path), val));
         }
 
-        let (_, zstd_delta, _) = materialize_bottom_subtrees(
+        let (_, zstd_delta, _, _) = materialize_bottom_subtrees(
             Some(owner),
             depth,
             folded,
@@ -1551,8 +1549,10 @@ fn materialize_contract_storage<S: ObjectStore>(
             &mut batch.deleted_subtrees,
             overwritten_map,
         )?;
-        let new_meta = ContractMeta::new(depth, leaf_count, zstd_delta.max(0) as u64);
-        batch.contract_meta_updates.push((owner, Some(new_meta)));
+        if depth != PackDepth::D0 {
+            let new_meta = ContractMeta::new(depth, leaf_count, zstd_delta.max(0) as u64);
+            batch.contract_meta_updates.push((owner, Some(new_meta)));
+        }
         return Ok(());
     };
 
@@ -1594,7 +1594,7 @@ fn materialize_contract_storage<S: ObjectStore>(
     let mut local_subtrees: Vec<(SubtreeKey, Vec<u8>)> = Vec::new();
     let mut local_deleted: Vec<SubtreeKey> = Vec::new();
 
-    let (leaf_delta, zstd_delta, max_blob_len) = materialize_bottom_subtrees(
+    let (leaf_delta, zstd_delta, max_blob_len, d0_exact_leaves) = materialize_bottom_subtrees(
         Some(owner),
         meta.depth,
         folded,
@@ -1608,7 +1608,11 @@ fn materialize_contract_storage<S: ObjectStore>(
         &mut local_overwritten,
     )?;
 
-    let new_approx_leaves = add_signed_u64(meta.approx_leaves, leaf_delta);
+    let new_approx_leaves = if meta.depth == PackDepth::D0 {
+        d0_exact_leaves
+    } else {
+        add_signed_u64(meta.approx_leaves, leaf_delta)
+    };
     let mut target_depth = choose_storage_pack_depth(new_approx_leaves);
     if meta.depth < MAX_STORAGE_PACK_DEPTH {
         let size_trigger = (meta.depth == PackDepth::D0 && max_blob_len > D0_RESPLIT_ZSTD_BYTES)
@@ -1643,9 +1647,11 @@ fn materialize_contract_storage<S: ObjectStore>(
     batch.deleted_subtrees.extend(local_deleted);
     overwritten_map.extend(local_overwritten);
 
-    meta.approx_leaves = new_approx_leaves;
-    meta.approx_zstd_bytes = add_signed_u64(meta.approx_zstd_bytes, zstd_delta);
-    batch.contract_meta_updates.push((owner, Some(meta)));
+    if meta.depth != PackDepth::D0 {
+        meta.approx_leaves = new_approx_leaves;
+        meta.approx_zstd_bytes = add_signed_u64(meta.approx_zstd_bytes, zstd_delta);
+        batch.contract_meta_updates.push((owner, Some(meta)));
+    }
     Ok(())
 }
 
@@ -1723,6 +1729,8 @@ pub struct Ingestor<S: ObjectStore, C: BeaconSource, H: HeadTracker = HeadState>
     last_head_tip_hash: Option<B256>,
     /// Bounded LRU of rejected speculative head hashes so invalid upstream tips are never re-applied.
     rejected_speculative_hashes: VecDeque<B256>,
+    /// Optional callback invoked synchronously whenever a newly verified `/head/finality` JSON is published.
+    on_finality: Option<Box<dyn FnMut(&[u8]) + Send>>,
 }
 
 impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
@@ -1782,7 +1790,14 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             last_head_envelope_bytes: None,
             last_head_tip_hash: None,
             rejected_speculative_hashes: VecDeque::with_capacity(32),
+            on_finality: None,
         }
+    }
+
+    /// Register a callback invoked synchronously whenever `/head/finality` advances.
+    pub fn with_on_finality(mut self, cb: impl FnMut(&[u8]) + Send + 'static) -> Self {
+        self.on_finality = Some(Box::new(cb));
+        self
     }
 
     /// Override the earliest sync-committee period backfilled on startup.
@@ -2158,46 +2173,23 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             }
         }
 
-        // 2. Sync execution chain from beacon selected tip back to a known ancestor
-        //    (or run authenticated two-phase catch-up when > max_chain_walk behind).
+        // 2. Sync execution chain from beacon selected tip back to a known ancestor.
         let selected = self.head.selected();
         let view = self.state.snapshot();
         if selected.el_hash != view.tip_hash {
             if is_known_in_view(&view, selected.el_hash) {
                 if !speculative_suffix_still_valid(&view, selected) {
                     self.ensure_not_behind_pending_finalized(&view, selected.el_hash)?;
-                    let dropped = self.state.reorg_to(selected.el_hash)?;
-                    report.reorged_blocks = dropped;
+                    report.reorged_blocks = self.state.reorg_to(selected.el_hash)?;
                 }
-            } else if self.last_applied_slot > 0
-                && selected.beacon_slot.saturating_sub(self.last_applied_slot)
-                    > self.max_chain_walk as u64
-            {
-                let catchup = self.catch_up_forward_by_slot(selected)?;
+            } else {
+                let catchup = self.sync_to_selected(&view, selected)?;
                 report.applied_blocks += catchup.applied_blocks;
                 report.reorged_blocks += catchup.reorged_blocks;
                 if catchup.last_flush.is_some() {
                     report.epoch_flushed = catchup.last_flush;
                     report.rebalance = catchup.last_rebalance;
                     report.finality_advanced = true;
-                }
-            } else {
-                match self.resolve_chain_to_known_ancestor(&view, selected)? {
-                    WalkOutcome::Found(chain) => {
-                        let applied = self.apply_chain_to_tip(&chain)?;
-                        report.reorged_blocks = applied.reorged_blocks;
-                        report.applied_blocks = applied.applied_blocks;
-                    }
-                    WalkOutcome::ExceededMaxWalk => {
-                        let catchup = self.catch_up_forward_by_slot(selected)?;
-                        report.applied_blocks += catchup.applied_blocks;
-                        report.reorged_blocks += catchup.reorged_blocks;
-                        if catchup.last_flush.is_some() {
-                            report.epoch_flushed = catchup.last_flush;
-                            report.rebalance = catchup.last_rebalance;
-                            report.finality_advanced = true;
-                        }
-                    }
                 }
             }
         }
@@ -2206,6 +2198,9 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         // up to `selected.el_hash` are applied to `BalState`, so clients never read
         // a head pointing at uningested blocks (404s during catch-up or after halt).
         if let Some(bytes) = self.unpublished_finality.take() {
+            if let Some(cb) = self.on_finality.as_mut() {
+                cb(&bytes);
+            }
             self.state.set_finality_update(bytes);
         }
         if let Some(bytes) = self.unpublished_optimistic.take() {
@@ -2241,32 +2236,56 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         Ok(report)
     }
 
-    /// Authenticated two-phase catch-up for downtime longer than `max_chain_walk`:
+    /// Unified execution catch-up from `target` back to a known ancestor in `view`:
     ///
-    /// - **Phase 1 (Authenticate chain):** Resolve `target.el_hash` starting from
-    ///   `target.beacon_parent_root` (never touching `target.beacon_slot`'s own
-    ///   unreferenced child payload) and walk backward through cryptographically
-    ///   verified `parent_hash` links using parallel 64-slot prefetch batches
-    ///   (falling back to exact-root `resolve_gloas_envelope_with` across long
-    ///   empty gaps or non-canonical forks) until hitting a known hash in `view`
-    ///   (`>= view.finalized_number`). Retains only lightweight `LightBlockMeta`
-    ///   (~144 B/block), rejects any chain that forks behind `view.finalized_number`
-    ///   or doesn't connect to `target.el_hash`, and locates the exact index of
-    ///   `head.finalized().el_hash` along the authenticated chain.
-    /// - **Phase 2 (Replay forward):** If `anchor` is behind an orphaned
-    ///   unfinalized tip, reorg back to `anchor` first (`>= view.finalized_hash`).
-    ///   Fetch & verify each authenticated `(beacon_block_root, expected_el_hash)`
-    ///   in parallel windows via `verify_gloas_envelope(&env, expected_el_hash)`,
-    ///   apply sequentially up to `target.el_hash`, and mark finalized / flush
-    ///   epochs incrementally ONLY for blocks `<= head.finalized().el_hash`
-    ///   (never finalizing by `slot <= fin_slot`).
-    fn catch_up_forward_by_slot(
+    /// - **Fast path (`<= max_chain_walk` blocks):** Walks backward directly via
+    ///   `resolve_verified_envelope` (typically 1 envelope on steady-state polls)
+    ///   and applies the verified envelopes in place with zero re-fetching.
+    /// - **Long-downtime path (`> max_chain_walk` blocks):** Seamlessly transitions
+    ///   any already-fetched envelopes into lightweight `LightBlockMeta` (~144 B/block),
+    ///   authenticates the remaining parent chain via parallel 64-slot prefetch batches,
+    ///   and replays in bounded batches while incrementally flushing finalized epochs.
+    fn sync_to_selected(
         &mut self,
+        view: &ReadView,
         target: ExecutionRef,
     ) -> Result<ForwardCatchupReport, IngestError> {
-        let view = self.state.snapshot();
-        let fin_el_hash = self.head.finalized().el_hash;
+        let skip_fast_walk = self.last_applied_slot > 0
+            && target.beacon_slot.saturating_sub(self.last_applied_slot)
+                > self.max_chain_walk as u64;
+        let fast_limit = if skip_fast_walk { 0 } else { self.max_chain_walk };
 
+        let mut fast_desc: Vec<VerifiedEnvelope> = Vec::new();
+        let mut cur_beacon_root = target.beacon_parent_root;
+        let mut cur_el_hash = target.el_hash;
+
+        for _ in 0..fast_limit {
+            let verified = self.resolve_verified_envelope(cur_beacon_root, cur_el_hash)?;
+            let parent_el_hash = verified.header.parent_hash;
+            let block_number = verified.header.number;
+            let next_beacon_root = verified.parent_beacon_block_root;
+            fast_desc.push(verified);
+
+            if is_known_in_view(view, parent_el_hash) {
+                fast_desc.reverse();
+                let applied = self.apply_chain_to_tip(&fast_desc)?;
+                return Ok(ForwardCatchupReport {
+                    applied_blocks: applied.applied_blocks,
+                    reorged_blocks: applied.reorged_blocks,
+                    ..Default::default()
+                });
+            }
+            if block_number <= view.finalized_number {
+                return Err(IngestError::BehindFinalized(format!(
+                    "walked back to block {block_number} (parent {parent_el_hash:#x}) behind finalized block {} ({:#x})",
+                    view.finalized_number, view.finalized_hash
+                )));
+            }
+            cur_el_hash = parent_el_hash;
+            cur_beacon_root = next_beacon_root;
+        }
+
+        let fin_el_hash = self.head.finalized().el_hash;
         tracing::info!(
             target_slot = target.beacon_slot,
             target_el = %target.el_hash,
@@ -2275,15 +2294,16 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             "starting authenticated two-phase catch-up"
         );
 
-        // Phase 1: Authenticate the exact hash chain `[anchor+1 ..= target.el_hash]`.
-        let (anchor, chain_asc) = self.authenticate_catchup_chain(&view, target)?;
+        let seed_desc: Vec<LightBlockMeta> = fast_desc
+            .into_iter()
+            .map(LightBlockMeta::from_verified)
+            .collect();
+        let (anchor, chain_asc) = self.authenticate_catchup_chain(view, target, seed_desc)?;
         let finalized_idx = chain_asc.iter().position(|m| m.el_hash == fin_el_hash);
 
         let mut out = ForwardCatchupReport::default();
-
-        // Phase 2: Reorg any unfinalized orphan fork back to `anchor`, then replay forward.
         if anchor != view.tip_hash {
-            self.ensure_not_behind_pending_finalized(&view, anchor)?;
+            self.ensure_not_behind_pending_finalized(view, anchor)?;
             out.reorged_blocks = self.state.reorg_to(anchor)?;
         }
 
@@ -2297,8 +2317,6 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                     self.last_applied_slot = self.last_applied_slot.max(meta.slot);
                 }
 
-                // Mark finalized & flush incrementally ONLY for authenticated blocks
-                // at or before `head.finalized().el_hash` (never `slot <= fin_slot`).
                 if finalized_idx.is_some_and(|fi| global_idx <= fi) {
                     self.mark_finalized_up_to(verified.header.hash);
                     if self.pending_finalized_count >= self.config.packs.epoch_flush_blocks {
@@ -2326,12 +2344,12 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         Ok(out)
     }
 
-    fn resolve_one_light_meta(
+    fn resolve_verified_envelope(
         &self,
         start_beacon_root: B256,
         expected_el_hash: B256,
-    ) -> Result<LightBlockMeta, IngestError> {
-        let verified = resolve_gloas_envelope_with(
+    ) -> Result<VerifiedEnvelope, IngestError> {
+        resolve_gloas_envelope_with(
             start_beacon_root,
             expected_el_hash,
             self.max_slot_walk,
@@ -2348,15 +2366,16 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                     .ok_or_else(|| format!("missing beacon header for {root:#x}"))
             },
         )
-        .map_err(IngestError::Beacon)?;
-        Ok(LightBlockMeta {
-            slot: verified.header.slot_number.unwrap_or(0),
-            beacon_block_root: verified.beacon_block_root,
-            parent_beacon_block_root: verified.parent_beacon_block_root,
-            el_hash: verified.header.hash,
-            parent_hash: verified.header.parent_hash,
-            number: verified.header.number,
-        })
+        .map_err(IngestError::Beacon)
+    }
+
+    fn resolve_one_light_meta(
+        &self,
+        start_beacon_root: B256,
+        expected_el_hash: B256,
+    ) -> Result<LightBlockMeta, IngestError> {
+        self.resolve_verified_envelope(start_beacon_root, expected_el_hash)
+            .map(LightBlockMeta::from_verified)
     }
 
     fn prefetch_light_meta_slots(
@@ -2439,20 +2458,25 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         &self,
         view: &ReadView,
         target: ExecutionRef,
+        mut chain_desc: Vec<LightBlockMeta>,
     ) -> Result<(B256, Vec<LightBlockMeta>), IngestError> {
-        let tip_meta = self.resolve_one_light_meta(target.beacon_parent_root, target.el_hash)?;
-        if tip_meta.number <= view.finalized_number && !is_known_in_view(view, tip_meta.el_hash) {
-            return Err(IngestError::BehindFinalized(format!(
-                "catch-up target block {} ({:#x}) is at or behind finalized block {} ({:#x})",
-                tip_meta.number, tip_meta.el_hash, view.finalized_number, view.finalized_hash
-            )));
+        if chain_desc.is_empty() {
+            let tip_meta = self.resolve_one_light_meta(target.beacon_parent_root, target.el_hash)?;
+            if tip_meta.number <= view.finalized_number && !is_known_in_view(view, tip_meta.el_hash)
+            {
+                return Err(IngestError::BehindFinalized(format!(
+                    "catch-up target block {} ({:#x}) is at or behind finalized block {} ({:#x})",
+                    tip_meta.number, tip_meta.el_hash, view.finalized_number, view.finalized_hash
+                )));
+            }
+            chain_desc.push(tip_meta);
         }
 
-        let mut chain_desc: Vec<LightBlockMeta> = vec![tip_meta];
-        let mut need_el_hash = tip_meta.parent_hash;
-        let mut need_beacon_root = tip_meta.parent_beacon_block_root;
-        let mut need_number = tip_meta.number.saturating_sub(1);
-        let mut scanned_below = tip_meta.slot;
+        let tail = *chain_desc.last().unwrap();
+        let mut need_el_hash = tail.parent_hash;
+        let mut need_beacon_root = tail.parent_beacon_block_root;
+        let mut need_number = tail.number.saturating_sub(1);
+        let mut scanned_below = tail.slot;
         let mut by_el_hash: HashMap<B256, LightBlockMeta> = HashMap::new();
 
         while !is_known_in_view(view, need_el_hash) {
@@ -2871,63 +2895,6 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         count
     }
 
-    /// Walk backward from `target` via Gloas execution payload envelopes and
-    /// beacon headers until hitting a known ancestor in `view`, returning the
-    /// verified envelopes in ascending chronological order (or signaling that
-    /// `max_chain_walk` was exceeded so the caller can switch to forward slot catch-up).
-    fn resolve_chain_to_known_ancestor(
-        &self,
-        view: &ReadView,
-        target: ExecutionRef,
-    ) -> Result<WalkOutcome, IngestError> {
-        let mut chain_desc: Vec<VerifiedEnvelope> = Vec::new();
-        let mut cur_beacon_root = target.beacon_parent_root;
-        let mut cur_el_hash = target.el_hash;
-
-        for _ in 0..self.max_chain_walk {
-            let verified = resolve_gloas_envelope_with(
-                cur_beacon_root,
-                cur_el_hash,
-                self.max_slot_walk,
-                |root| {
-                    self.beacon
-                        .fetch_gloas_envelope(root)
-                        .map(|opt| opt.map(|b| b.to_vec()))
-                        .map_err(|e| e.to_string())
-                },
-                |root| {
-                    self.beacon
-                        .fetch_parent_beacon_root(root)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("missing beacon header for {root:#x}"))
-                },
-            )
-            .map_err(IngestError::Beacon)?;
-
-            let parent_el_hash = verified.header.parent_hash;
-            let block_number = verified.header.number;
-            let next_beacon_root = verified.parent_beacon_block_root;
-
-            chain_desc.push(verified);
-
-            if is_known_in_view(view, parent_el_hash) {
-                chain_desc.reverse();
-                return Ok(WalkOutcome::Found(chain_desc));
-            }
-            if block_number <= view.finalized_number {
-                return Err(IngestError::BehindFinalized(format!(
-                    "walked back to block {block_number} (parent {parent_el_hash:#x}) behind finalized block {} ({:#x})",
-                    view.finalized_number, view.finalized_hash
-                )));
-            }
-
-            cur_el_hash = parent_el_hash;
-            cur_beacon_root = next_beacon_root;
-        }
-
-        Ok(WalkOutcome::ExceededMaxWalk)
-    }
-
     /// Best-effort speculative tip sync from `/eth/v1/beacon/execution_payload_envelopes/head`.
     ///
     /// - Never rolls back `self.head.selected().el_hash` or any finalized block.
@@ -3002,23 +2969,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             if self.rejected_speculative_hashes.contains(&cur_el_hash) {
                 return;
             }
-            let parent_env = match resolve_gloas_envelope_with(
-                cur_beacon_root,
-                cur_el_hash,
-                self.max_slot_walk,
-                |root| {
-                    self.beacon
-                        .fetch_gloas_envelope(root)
-                        .map(|opt| opt.map(|b| b.to_vec()))
-                        .map_err(|e| e.to_string())
-                },
-                |root| {
-                    self.beacon
-                        .fetch_parent_beacon_root(root)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("missing beacon header for {root:#x}"))
-                },
-            ) {
+            let parent_env = match self.resolve_verified_envelope(cur_beacon_root, cur_el_hash) {
                 Ok(env) => env,
                 Err(e) => {
                     tracing::debug!(error = %e, "could not walk speculative head back to known view");
@@ -3105,7 +3056,8 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         let nvme_bytes = nvme_stats
             .pinned_bytes
             .saturating_add(nvme_stats.acct_lru_bytes)
-            .saturating_add(nvme_stats.cold_stor_lru_bytes);
+            .saturating_add(nvme_stats.cold_stor_lru_bytes)
+            .saturating_add(view.finalized.disk_index_bytes());
         let r2_bytes: u64 = self
             .backend
             .packs()
@@ -3197,11 +3149,6 @@ fn depth_above_selected(
     }
 }
 
-enum WalkOutcome {
-    Found(Vec<VerifiedEnvelope>),
-    ExceededMaxWalk,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct LightBlockMeta {
     slot: u64,
@@ -3210,6 +3157,19 @@ struct LightBlockMeta {
     el_hash: B256,
     parent_hash: B256,
     number: u64,
+}
+
+impl LightBlockMeta {
+    fn from_verified(verified: VerifiedEnvelope) -> Self {
+        Self {
+            slot: verified.header.slot_number.unwrap_or(0),
+            beacon_block_root: verified.beacon_block_root,
+            parent_beacon_block_root: verified.parent_beacon_block_root,
+            el_hash: verified.header.hash,
+            parent_hash: verified.header.parent_hash,
+            number: verified.header.number,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -3407,7 +3367,7 @@ mod tests {
     }
 
     fn genesis_view(genesis_hash: B256) -> ReadView {
-        let mut snap = FinalizedSnapshot::empty_authoritative(false);
+        let mut snap = FinalizedSnapshot::empty_authoritative();
         snap.finalized_number = 0;
         snap.finalized_hash = genesis_hash;
         snap.finalized_state_root = EMPTY_ROOT_HASH;
@@ -3447,14 +3407,14 @@ mod tests {
                 self.accounts.remove(p);
             }
             for (p, _, rlp) in &t.account_delta.written {
-                self.accounts.insert(*p, rlp.clone());
+                self.accounts.insert(*p, rlp.to_vec());
             }
             for (&owner, delta) in &t.storage_deltas {
                 for (p, _) in &delta.deleted {
                     self.storage.remove(&(owner, *p));
                 }
                 for (p, _, rlp) in &delta.written {
-                    self.storage.insert((owner, *p), rlp.clone());
+                    self.storage.insert((owner, *p), rlp.to_vec());
                 }
             }
             self.root = t.new_state_root;
@@ -4967,7 +4927,8 @@ mod tests {
 
         let meta1 = state.snapshot().finalized.contract_meta(&owner).unwrap();
         assert_eq!(meta1.depth, PackDepth::D0);
-        assert_eq!(meta1.approx_leaves, 10);
+        assert!(meta1.approx_zstd_bytes > 0);
+        assert!(!state.snapshot().finalized.split_contracts.contains_key(&owner));
         assert!(!backend
             .packs()
             .subtree_ptr(&SubtreeKey::Storage { owner, depth: PackDepth::D0, prefix: 0 })

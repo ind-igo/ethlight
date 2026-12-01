@@ -39,7 +39,6 @@ use helios_consensus_core::{
     verify_bootstrap, verify_finality_update, verify_optimistic_update, verify_update,
 };
 use serde::de::DeserializeOwned;
-use std::path::Path;
 
 /// Sync-committee size and strict two-thirds quorum (342 of 512).
 pub const SYNC_COMMITTEE_SIZE: u64 = 512;
@@ -580,24 +579,6 @@ fn check_quorum(what: &str, participants: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// The verified finalized execution block (backwards-compatible with pre-Gloas
-/// `ethlight-demo` callers).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Head {
-    pub number: u64,
-    pub hash: B256,
-    pub state_root: B256,
-    pub timestamp: u64,
-    /// Sync-committee members that signed, of 512.
-    pub participants: u64,
-    /// Unix time at the end of the slot the finality update was signed in.
-    pub signed_at: u64,
-    /// Beacon slot of the finalized header.
-    pub slot: u64,
-    /// Beacon slot of the bootstrap checkpoint header.
-    pub checkpoint_slot: u64,
-}
-
 fn data<T: DeserializeOwned>(mut v: serde_json::Value, what: &str) -> Result<T, String> {
     let inner = v
         .as_object_mut()
@@ -610,243 +591,10 @@ fn parse(bytes: &[u8], name: &str) -> Result<serde_json::Value, String> {
     serde_json::from_slice(bytes).map_err(|e| format!("{name}: {e}"))
 }
 
-fn load(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
-    std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"))
-}
-
-/// Verify recorded pre-Gloas mainnet beacon light-client JSON bytes from
-/// `checkpoint` without filesystem access.
-pub fn verify_bytes(
-    checkpoint: B256,
-    bootstrap_json: &[u8],
-    updates_json: &[u8],
-    finality_json: &[u8],
-) -> Result<Head, String> {
-    verify_bytes_for(Network::Mainnet, checkpoint, bootstrap_json, updates_json, finality_json, None)
-}
-
-/// Network-parameterized version of [`verify_bytes`]. For Gloas updates, use
-/// [`HeadState`] + [`verify_gloas_envelope`] or [`verify_rlp_header`].
-pub fn verify_bytes_for(
-    network: Network,
-    checkpoint: B256,
-    bootstrap_json: &[u8],
-    updates_json: &[u8],
-    finality_json: &[u8],
-    now_unix: Option<u64>,
-) -> Result<Head, String> {
-    let mut state = HeadState::from_bootstrap(network, checkpoint, bootstrap_json, now_unix)?;
-    let finality_val = parse(finality_json, "finality.json")?;
-    let sig_slot: u64 = finality_val["data"]["signature_slot"]
-        .as_str()
-        .and_then(|s| s.parse().ok())
-        .ok_or("finality: missing signature_slot")?;
-    let target_period = calc_sync_period::<Spec>(sig_slot);
-    state.apply_period_updates_json(updates_json, target_period, now_unix)?;
-    let adv = state.apply_finality_update(finality_json, now_unix)?;
-    let emb = adv
-        .finalized
-        .embedded
-        .ok_or("finality: Gloas header has no embedded execution payload; resolve via envelope/RLP header")?;
-    Ok(Head {
-        number: emb.number,
-        hash: adv.finalized.el_hash,
-        state_root: emb.state_root,
-        timestamp: emb.timestamp,
-        participants: adv.participants,
-        signed_at: adv.signed_at,
-        slot: adv.finalized.beacon_slot,
-        checkpoint_slot: state.checkpoint_slot,
-    })
-}
-
-/// Verify the recording in `dir` from `checkpoint` (Mainnet pre-Gloas).
-pub fn verify(dir: &Path, checkpoint: B256) -> Result<Head, String> {
-    let bootstrap = load(dir, "bootstrap.json")?;
-    let updates = load(dir, "updates.json")?;
-    let finality = load(dir, "finality.json")?;
-    verify_bytes(checkpoint, &bootstrap, &updates, &finality)
-}
-
-#[cfg(feature = "record")]
-mod client {
-    use super::*;
-    use std::time::Duration;
-
-    const MAX_BEACON_BODY_BYTES: u64 = 64 * 1024 * 1024;
-    const DEFAULT_BEACON_TIMEOUT: Duration = Duration::from_secs(30);
-
-    fn redact(base: &str, path: &str, err: impl std::fmt::Display) -> String {
-        let raw = err.to_string();
-        let scrubbed = if base.is_empty() { raw } else { raw.replace(base, "<beacon>") };
-        format!("{path}: {scrubbed}")
-    }
-
-    fn build_agent() -> ureq::Agent {
-        ureq::Agent::config_builder()
-            .http_status_as_error(true)
-            .timeout_global(Some(DEFAULT_BEACON_TIMEOUT))
-            .build()
-            .into()
-    }
-
-    fn get_bytes(agent: &ureq::Agent, base: &str, path: &str) -> Result<Vec<u8>, String> {
-        let url = format!("{base}{path}");
-        let mut res = agent.get(&url).call().map_err(|e| redact(base, path, e))?;
-        res.body_mut()
-            .with_config()
-            .limit(MAX_BEACON_BODY_BYTES)
-            .read_to_vec()
-            .map_err(|e| redact(base, path, e))
-    }
-
-    fn get_json(agent: &ureq::Agent, base: &str, path: &str) -> Result<serde_json::Value, String> {
-        let bytes = get_bytes(agent, base, path)?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))
-    }
-
-    fn save(dir: &Path, name: &str, v: &serde_json::Value) -> Result<(), String> {
-        std::fs::write(dir.join(name), v.to_string()).map_err(|e| format!("{name}: {e}"))
-    }
-
-    /// Record a head from a beacon node into `dir`, returning the checkpoint.
-    pub fn record(beacon: &str, dir: &Path) -> Result<B256, String> {
-        let agent = build_agent();
-        let beacon = beacon.trim_end_matches('/');
-        let cp = get_json(&agent, beacon, "/eth/v1/beacon/states/finalized/finality_checkpoints")?;
-        let checkpoint: B256 = serde_json::from_value(cp["data"]["finalized"]["root"].clone())
-            .map_err(|e| format!("finality_checkpoints: {e}"))?;
-        let bootstrap =
-            get_json(&agent, beacon, &format!("/eth/v1/beacon/light_client/bootstrap/{checkpoint}"))?;
-        let finality =
-            get_json(&agent, beacon, "/eth/v1/beacon/light_client/finality_update")?;
-        let slot = |v: &serde_json::Value, path: &[&str]| -> Result<u64, String> {
-            path.iter()
-                .fold(v, |v, k| &v[k])
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| format!("no {}", path.join(".")))
-        };
-        let first = calc_sync_period::<Spec>(slot(&bootstrap, &["data", "header", "beacon", "slot"])?);
-        let signed = calc_sync_period::<Spec>(slot(&finality, &["data", "signature_slot"])?);
-        let updates = if signed > first {
-            get_json(
-                &agent,
-                beacon,
-                &format!(
-                    "/eth/v1/beacon/light_client/updates?start_period={first}&count={}",
-                    signed - first
-                ),
-            )?
-        } else {
-            serde_json::Value::Array(vec![])
-        };
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        save(dir, "bootstrap.json", &bootstrap)?;
-        save(dir, "updates.json", &updates)?;
-        save(dir, "finality.json", &finality)?;
-        Ok(checkpoint)
-    }
-
-    /// Minimal HTTP Beacon API client for live light-client updates and Gloas
-    /// execution payload envelope resolution.
-    pub struct BeaconClient {
-        base: String,
-        agent: ureq::Agent,
-    }
-
-    impl BeaconClient {
-        pub fn new(base_url: &str) -> Self {
-            Self { base: base_url.trim_end_matches('/').to_owned(), agent: build_agent() }
-        }
-
-        pub fn finality_checkpoint(&self) -> Result<B256, String> {
-            let cp = get_json(
-                &self.agent,
-                &self.base,
-                "/eth/v1/beacon/states/finalized/finality_checkpoints",
-            )?;
-            serde_json::from_value(cp["data"]["finalized"]["root"].clone())
-                .map_err(|e| format!("finality_checkpoints: {e}"))
-        }
-
-        pub fn bootstrap(&self, checkpoint: B256) -> Result<Vec<u8>, String> {
-            get_bytes(
-                &self.agent,
-                &self.base,
-                &format!("/eth/v1/beacon/light_client/bootstrap/{checkpoint:#x}"),
-            )
-        }
-
-        pub fn updates(&self, start_period: u64, count: u64) -> Result<Vec<u8>, String> {
-            get_bytes(
-                &self.agent,
-                &self.base,
-                &format!(
-                    "/eth/v1/beacon/light_client/updates?start_period={start_period}&count={count}"
-                ),
-            )
-        }
-
-        pub fn finality_update(&self) -> Result<Vec<u8>, String> {
-            get_bytes(&self.agent, &self.base, "/eth/v1/beacon/light_client/finality_update")
-        }
-
-        pub fn optimistic_update(&self) -> Result<Vec<u8>, String> {
-            get_bytes(&self.agent, &self.base, "/eth/v1/beacon/light_client/optimistic_update")
-        }
-
-        /// Resolve a Gloas `ExecutionRef` to a cryptographically verified
-        /// execution header + raw RLP BAL by walking backward from
-        /// `exec.beacon_parent_root` across any skipped or withheld/`EMPTY`
-        /// payload slots (up to `max_walk` beacon blocks).
-        pub fn resolve_gloas_envelope(
-            &self,
-            exec: ExecutionRef,
-            max_walk: usize,
-        ) -> Result<VerifiedEnvelope, String> {
-            resolve_gloas_envelope_with(
-                exec.beacon_parent_root,
-                exec.el_hash,
-                max_walk,
-                |root| {
-                    let path = format!("/eth/v1/beacon/execution_payload_envelopes/{root:#x}");
-                    let env_url = format!("{}{path}", self.base);
-                    match self.agent.get(&env_url).call() {
-                        Ok(mut res) => {
-                            let bytes = res
-                                .body_mut()
-                                .with_config()
-                                .limit(MAX_BEACON_BODY_BYTES)
-                                .read_to_vec()
-                                .map_err(|e| redact(&self.base, &path, e))?;
-                            Ok(Some(bytes))
-                        }
-                        Err(ureq::Error::StatusCode(404)) => Ok(None),
-                        Err(e) => Err(redact(&self.base, &path, e)),
-                    }
-                },
-                |root| {
-                    let path = format!("/eth/v1/beacon/headers/{root:#x}");
-                    let hdr = get_json(&self.agent, &self.base, &path)?;
-                    let parent_str = hdr["data"]["header"]["message"]["parent_root"]
-                        .as_str()
-                        .ok_or_else(|| format!("beacon header {root:#x}: missing parent_root"))?;
-                    parent_str
-                        .parse()
-                        .map_err(|e| format!("beacon header {root:#x}: bad parent_root: {e}"))
-                },
-            )
-        }
-    }
-}
-
-#[cfg(feature = "record")]
-pub use client::{record, BeaconClient};
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     const CHECKPOINT: B256 =
         fixed_bytes!("1d68d87a9d6cb312fd980bfc7c61491b4750145f0b2b69b051808269a2d4f7e5");
@@ -859,21 +607,43 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sepolia_gloas")
     }
 
+    fn verify_recorded_mainnet(
+        checkpoint: B256,
+        bootstrap_json: &[u8],
+        updates_json: &[u8],
+        finality_json: &[u8],
+    ) -> Result<(HeadState, FinalityAdvance), String> {
+        let mut state = HeadState::from_bootstrap(Network::Mainnet, checkpoint, bootstrap_json, None)?;
+        let finality_val = parse(finality_json, "finality.json")?;
+        let sig_slot: u64 = finality_val["data"]["signature_slot"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or("finality: missing signature_slot")?;
+        let target_period = calc_sync_period::<Spec>(sig_slot);
+        state.apply_period_updates_json(updates_json, target_period, None)?;
+        let adv = state.apply_finality_update(finality_json, None)?;
+        Ok((state, adv))
+    }
+
     #[test]
     fn verifies_the_recorded_mainnet_head() {
-        let h = verify(&fixture(), CHECKPOINT).unwrap();
-        assert_eq!(h.number, 26_460_850);
+        let boot = std::fs::read(fixture().join("bootstrap.json")).unwrap();
+        let upd = std::fs::read(fixture().join("updates.json")).unwrap();
+        let fin = std::fs::read(fixture().join("finality.json")).unwrap();
+        let (state, adv) = verify_recorded_mainnet(CHECKPOINT, &boot, &upd, &fin).unwrap();
+        let emb = adv.finalized.embedded.unwrap();
+        assert_eq!(emb.number, 26_460_850);
         assert_eq!(
-            h.hash,
+            adv.finalized.el_hash,
             fixed_bytes!("1a3af4310056f7f82d94e70ea593d6971752c676a94555faff4394e6998a7339")
         );
         assert_eq!(
-            h.state_root,
+            emb.state_root,
             fixed_bytes!("f051ece36f51c97966793af115402506cf1a20c1f652f303b4d1095000271af3")
         );
-        assert_eq!(h.participants, 512);
-        assert_eq!(h.slot, 15_700_704);
-        assert_eq!(h.checkpoint_slot, 15_700_640);
+        assert_eq!(adv.participants, 512);
+        assert_eq!(adv.finalized.beacon_slot, 15_700_704);
+        assert_eq!(state.checkpoint_slot, 15_700_640);
     }
 
     #[test]
@@ -883,7 +653,7 @@ mod tests {
         let fin = std::fs::read(fixture().join("finality.json")).unwrap();
 
         // Wrong checkpoint
-        assert!(verify_bytes(B256::repeat_byte(1), &boot, &upd, &fin).is_err());
+        assert!(verify_recorded_mainnet(B256::repeat_byte(1), &boot, &upd, &fin).is_err());
 
         // Tampered state_root in finality
         let fin_str = String::from_utf8(fin.clone()).unwrap();
@@ -891,18 +661,18 @@ mod tests {
             "f051ece36f51c97966793af115402506cf1a20c1f652f303b4d1095000271af3",
             "f051ece36f51c97966793af115402506cf1a20c1f652f303b4d1095000271af4",
         );
-        let r = verify_bytes(CHECKPOINT, &boot, &upd, bad_root.as_bytes());
+        let r = verify_recorded_mainnet(CHECKPOINT, &boot, &upd, bad_root.as_bytes());
         assert!(r.as_ref().is_err_and(|e| e.starts_with("finality:")), "{r:?}");
 
         // Tampered BLS aggregate signature in finality
         let bad_sig = fin_str.replace("0x89df6dad", "0x89df6dae");
-        let r = verify_bytes(CHECKPOINT, &boot, &upd, bad_sig.as_bytes());
+        let r = verify_recorded_mainnet(CHECKPOINT, &boot, &upd, bad_sig.as_bytes());
         assert!(r.as_ref().is_err_and(|e| e.starts_with("finality:")), "{r:?}");
 
         // Tampered sync committee pubkey in bootstrap
         let boot_str = String::from_utf8(boot.clone()).unwrap();
         let bad_boot = boot_str.replace("0xb7266a98", "0xb7266a99");
-        let r = verify_bytes(CHECKPOINT, bad_boot.as_bytes(), &upd, &fin);
+        let r = verify_recorded_mainnet(CHECKPOINT, bad_boot.as_bytes(), &upd, &fin);
         assert!(r.as_ref().is_err_and(|e| e.starts_with("bootstrap:")), "{r:?}");
     }
 
@@ -1220,41 +990,5 @@ mod tests {
             },
         );
         assert!(too_short.is_err());
-    }
-
-    #[test]
-    #[ignore = "hits live Sepolia beacon API (lodestar-sepolia.chainsafe.io)"]
-    fn live_sepolia_gloas_head_and_envelope() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let client = BeaconClient::new("https://lodestar-sepolia.chainsafe.io");
-        let cp = client.finality_checkpoint().unwrap();
-        let boot = client.bootstrap(cp).unwrap();
-        let fin = client.finality_update().unwrap();
-        let opt = client.optimistic_update().unwrap();
-
-        let mut state = HeadState::from_bootstrap(Network::Sepolia, cp, &boot, Some(now)).unwrap();
-        let fin_adv = state.apply_finality_update(&fin, Some(now)).unwrap();
-        let opt_adv = state.apply_optimistic_update(&opt, Some(now)).unwrap();
-
-        let fin_env = client.resolve_gloas_envelope(fin_adv.finalized, 16).unwrap();
-        let opt_env = client.resolve_gloas_envelope(opt_adv.exec, 16).unwrap();
-
-        eprintln!(
-            "LIVE SEPOLIA GLOAS OK:\n  finalized: slot {} -> block {} ({:#x}) state_root {:#x} bal {} B\n  optimistic: slot {} -> block {} ({:#x}) state_root {:#x} bal {} B",
-            fin_adv.finalized.beacon_slot,
-            fin_env.header.number,
-            fin_env.header.hash,
-            fin_env.header.state_root,
-            fin_env.raw_bal.len(),
-            opt_adv.exec.beacon_slot,
-            opt_env.header.number,
-            opt_env.header.hash,
-            opt_env.header.state_root,
-            opt_env.raw_bal.len(),
-        );
-        assert!(opt_env.header.number >= fin_env.header.number);
     }
 }

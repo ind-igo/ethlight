@@ -374,7 +374,7 @@ Because S3 holds the authoritative finalized state and local NVMe is strictly a 
 | `packs.gc_delete_delay_epochs` | `1` | — | Epochs to wait before deleting a GC'd pack (in-flight `ReadView` safety) |
 | `s3.max_in_flight` | `64` | `32`–`128` | Max concurrent S3 range GETs during BAL prefetch |
 | `s3.max_rps` | `0` | `400` (Hetzner) | Optional token-bucket RPS cap (`0` = unlimited for R2/GCS) |
-| `state.retention_blocks` | `256` | — | Recent finalized/intermediate node retention window in RAM |
+| `state.retention_blocks` | `64` | — | Recent finalized/intermediate node retention window in RAM |
 | `state.unfinalized_spill_blocks` | `128` | — | Spill older unfinalized layers to NVMe WAL during long non-finality |
 
 *(If `nvme.pin_budget_gib` is lowered on restart, the pinner simply drops the lowest-scoring pinned contracts from `nvme/pinned.db` until under budget; if raised, new contracts promote automatically on the next epoch.)*

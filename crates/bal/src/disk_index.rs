@@ -44,10 +44,10 @@ const CURSOR_CHUNK_RECORDS: usize = 4096;
 
 /// Magic bytes for the local warm-restart upper-trie + account-table cache (`ELUP`).
 const UPPER_CACHE_MAGIC: [u8; 4] = *b"ELUP";
-const UPPER_CACHE_VERSION: u16 = 1;
+const UPPER_CACHE_VERSION: u16 = 2;
 /// Active generation metadata filename inside `<nvme_dir>/idx/`.
 pub const ACTIVE_META_FILENAME: &str = "active.meta";
-const ACTIVE_META_VERSION: u32 = 1;
+const ACTIVE_META_VERSION: u32 = 2;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1018,42 +1018,9 @@ impl StoragePtrDisk {
     pub fn cursor(&self) -> DiskTableCursor<'_, 37, 12> {
         self.table.cursor()
     }
-}
 
-/// Disk-backed sorted contract metadata table (`32B key + 17B val = 49B/rec`).
-#[derive(Debug)]
-pub struct ContractMetaDisk {
-    table: DiskSortedTable<32, 17>,
-}
-
-impl ContractMetaDisk {
-    pub fn from_table(table: DiskSortedTable<32, 17>) -> Self {
-        Self { table }
-    }
-
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        Ok(Self {
-            table: DiskSortedTable::open(path)?,
-        })
-    }
-
-    pub fn record_count(&self) -> u64 {
-        self.table.record_count()
-    }
-
-    pub fn path(&self) -> &Path {
-        self.table.path()
-    }
-
-    pub fn get(&self, owner: B256) -> Result<Option<ContractMeta>, StoreError> {
-        match self.table.get(owner.as_ref())? {
-            Some(val) => Ok(Some(decode_contract_meta_bytes(&val)?)),
-            None => Ok(None),
-        }
-    }
-
-    pub fn cursor(&self) -> DiskTableCursor<'_, 32, 17> {
-        self.table.cursor()
+    pub fn table(&self) -> &DiskSortedTable<37, 12> {
+        &self.table
     }
 }
 
@@ -1093,6 +1060,10 @@ impl ImmutablePtrDisk {
     pub fn cursor(&self) -> DiskTableCursor<'_, 33, 12> {
         self.table.cursor()
     }
+
+    pub fn table(&self) -> &DiskSortedTable<33, 12> {
+        &self.table
+    }
 }
 
 // ============================================================================
@@ -1107,7 +1078,6 @@ pub struct ActiveIndexMeta {
     pub deployment_id: B256,
     pub checkpoint_seq: u64,
     pub storage_file: String,
-    pub meta_file: String,
     pub immutables_file: String,
     pub upper_file: String,
 }
@@ -1119,7 +1089,6 @@ impl ActiveIndexMeta {
             deployment_id,
             checkpoint_seq,
             storage_file: format!("ckpt_{checkpoint_seq:08x}_storage.idx"),
-            meta_file: format!("ckpt_{checkpoint_seq:08x}_meta.idx"),
             immutables_file: format!("ckpt_{checkpoint_seq:08x}_imm.idx"),
             upper_file: format!("ckpt_{checkpoint_seq:08x}_upper.bin"),
         }
@@ -1135,10 +1104,10 @@ impl ActiveIndexMeta {
 #[derive(Debug)]
 pub struct DiskIndexBundle {
     pub storage: Option<Arc<StoragePtrDisk>>,
-    pub contract_meta: Option<Arc<ContractMetaDisk>>,
     pub immutables: Option<Arc<ImmutablePtrDisk>>,
     pub deployment_id: B256,
     pub checkpoint_seq: u64,
+    total_bytes: u64,
     owned_files: Vec<PathBuf>,
     unlink_on_drop: AtomicBool,
 }
@@ -1146,18 +1115,21 @@ pub struct DiskIndexBundle {
 impl DiskIndexBundle {
     pub fn new(
         storage: Option<Arc<StoragePtrDisk>>,
-        contract_meta: Option<Arc<ContractMetaDisk>>,
         immutables: Option<Arc<ImmutablePtrDisk>>,
         deployment_id: B256,
         checkpoint_seq: u64,
         owned_files: Vec<PathBuf>,
     ) -> Self {
+        let total_bytes: u64 = owned_files
+            .iter()
+            .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+            .sum();
         Self {
             storage,
-            contract_meta,
             immutables,
             deployment_id,
             checkpoint_seq,
+            total_bytes,
             owned_files,
             unlink_on_drop: AtomicBool::new(false),
         }
@@ -1166,22 +1138,23 @@ impl DiskIndexBundle {
     /// Open an existing generation described by `meta` in `idx_dir`.
     pub fn open_from_meta(idx_dir: &Path, meta: &ActiveIndexMeta) -> Result<Self, StoreError> {
         let storage_path = idx_dir.join(&meta.storage_file);
-        let meta_path = idx_dir.join(&meta.meta_file);
         let imm_path = idx_dir.join(&meta.immutables_file);
         let upper_path = idx_dir.join(&meta.upper_file);
 
         let storage = Arc::new(StoragePtrDisk::open(&storage_path)?);
-        let contract_meta = Arc::new(ContractMetaDisk::open(&meta_path)?);
         let immutables = Arc::new(ImmutablePtrDisk::open(&imm_path)?);
 
         Ok(Self::new(
             Some(storage),
-            Some(contract_meta),
             Some(immutables),
             meta.deployment_id,
             meta.checkpoint_seq,
-            vec![storage_path, meta_path, imm_path, upper_path],
+            vec![storage_path, imm_path, upper_path],
         ))
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
     }
 
     /// Mark this generation as superseded by a newer committed generation.
@@ -1263,7 +1236,6 @@ pub fn cleanup_unreferenced_files(idx_dir: &Path, active: Option<&ActiveIndexMet
         }
         let is_active = active.is_some_and(|m| {
             name_str == m.storage_file
-                || name_str == m.meta_file
                 || name_str == m.immutables_file
                 || name_str == m.upper_file
         });
@@ -1273,13 +1245,14 @@ pub fn cleanup_unreferenced_files(idx_dir: &Path, active: Option<&ActiveIndexMet
     }
 }
 
-/// Save `accounts`, `upper_account`, and `upper_storage` into a compact checksummed
-/// local file so warm restarts load in `< 200 ms` without re-downloading from R2.
+/// Save `accounts`, `split_contracts`, `upper_account`, and `upper_storage` into a compact
+/// checksummed local file so warm restarts load in `< 200 ms` without re-downloading from R2.
 pub fn save_upper_cache(
     path: &Path,
     deployment_id: B256,
     checkpoint_seq: u64,
     accounts: &AccountPtrTable,
+    split_contracts: &imbl::HashMap<B256, ContractMeta>,
     upper_account: &imbl::HashMap<Nibbles, Bytes>,
     upper_storage: &imbl::HashMap<B256, Arc<HashMap<Nibbles, Bytes>>>,
 ) -> Result<(), StoreError> {
@@ -1327,6 +1300,17 @@ pub fn save_upper_cache(
     if let Some(e) = acct_err {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
+    }
+
+    // Split contracts (`depth >= D1`)
+    let split_count = u32::try_from(split_contracts.len())
+        .map_err(|_| StoreError::Backend("split_contracts count exceeds u32::MAX".into()))?;
+    w.write_all(&split_count.to_le_bytes())?;
+    for (&owner, &meta) in split_contracts {
+        let mut rec = [0u8; 49];
+        rec[0..32].copy_from_slice(owner.as_slice());
+        rec[32..49].copy_from_slice(&encode_contract_meta_bytes(meta));
+        w.write_all(&rec)?;
     }
 
     // Upper account
@@ -1386,17 +1370,17 @@ pub fn save_upper_cache(
     })
 }
 
-/// Load and BLAKE3-verify `accounts`, `upper_account`, and `upper_storage` from
-/// a warm-restart `upper.bin` cache file.
+/// Load and BLAKE3-verify `accounts`, `split_contracts`, `upper_account`, and `upper_storage`
+/// from a warm-restart `upper.bin` cache file.
 #[allow(clippy::type_complexity)]
 pub fn load_upper_cache(
     path: &Path,
     expected_deployment_id: B256,
     expected_checkpoint_seq: u64,
-    dense_accounts: bool,
 ) -> Result<
     (
         AccountPtrTable,
+        imbl::HashMap<B256, ContractMeta>,
         imbl::HashMap<Nibbles, Bytes>,
         imbl::HashMap<B256, Arc<HashMap<Nibbles, Bytes>>>,
     ),
@@ -1443,11 +1427,7 @@ pub fn load_upper_cache(
         )));
     }
 
-    let mut accounts = if dense_accounts {
-        AccountPtrTable::new_dense()
-    } else {
-        AccountPtrTable::new_sparse()
-    };
+    let mut accounts = AccountPtrTable::new();
     let acct_n = r.read_u32()? as usize;
     for _ in 0..acct_n {
         let mut rec = [0u8; 16];
@@ -1457,6 +1437,18 @@ pub fn load_upper_cache(
         ptr_bytes.copy_from_slice(&rec[4..16]);
         let ptr = decode_pack_ptr_bytes(&ptr_bytes)?;
         accounts.set(prefix, ptr);
+    }
+
+    let split_n = r.read_u32()? as usize;
+    let mut split_contracts = imbl::HashMap::new();
+    for _ in 0..split_n {
+        let owner = r.read_b256()?;
+        let mut meta_bytes = [0u8; 17];
+        r.read_exact(&mut meta_bytes)?;
+        let meta = decode_contract_meta_bytes(&meta_bytes)?;
+        if meta.depth != PackDepth::D0 {
+            split_contracts.insert(owner, meta);
+        }
     }
 
     let ua_n = r.read_u32()? as usize;
@@ -1491,7 +1483,7 @@ pub fn load_upper_cache(
         ));
     }
 
-    Ok((accounts, upper_account, upper_storage))
+    Ok((accounts, split_contracts, upper_account, upper_storage))
 }
 
 struct HashingWriter<W: Write> {
@@ -1702,25 +1694,18 @@ mod tests {
     }
 
     #[test]
-    fn contract_meta_and_immutable_disk_roundtrip_and_upper_cache() {
+    fn immutable_disk_roundtrip_and_upper_cache() {
         let dir = tempfile::tempdir().unwrap();
 
-        let mut meta_sorter = ExternalSorter::<32, 17>::new(dir.path(), "meta", 4096).unwrap();
         let mut imm_sorter = ExternalSorter::<33, 12>::new(dir.path(), "imm", 4096).unwrap();
 
-        let mut exp_meta = HashMap::new();
+        let mut exp_split = imbl::HashMap::new();
         let mut exp_imm = HashMap::new();
         for i in 0..300u64 {
             let owner = keccak256(i.to_be_bytes());
-            let cm = ContractMeta::new(
-                PackDepth::from_u8((i % 7) as u8).unwrap(),
-                1_000_000_000_000 + i,
-                9_000_000_000_000 + i * 3,
-            );
-            meta_sorter
-                .push(*owner.as_ref(), encode_contract_meta_bytes(cm))
-                .unwrap();
-            exp_meta.insert(owner, cm);
+            let depth = PackDepth::from_u8(((i % 6) + 1) as u8).unwrap();
+            let cm = ContractMeta::new(depth, 1_000_000_000_000 + i, 9_000_000_000_000 + i * 3);
+            exp_split.insert(owner, cm);
 
             let kind = match i % 3 {
                 0 => ImmutableKind::Bytecode,
@@ -1746,20 +1731,16 @@ mod tests {
         )
         .unwrap();
         let _ = stor_w.finish().unwrap();
-        let meta_disk =
-            ContractMetaDisk::from_table(meta_sorter.finish(dir.path().join(&active.meta_file)).unwrap());
-        let imm_disk =
-            ImmutablePtrDisk::from_table(imm_sorter.finish(dir.path().join(&active.immutables_file)).unwrap());
+        let imm_disk = ImmutablePtrDisk::from_table(
+            imm_sorter.finish(dir.path().join(&active.immutables_file)).unwrap(),
+        );
 
-        for (&o, &m) in &exp_meta {
-            assert_eq!(meta_disk.get(o).unwrap(), Some(m));
-        }
         for (&(k, h), &p) in &exp_imm {
             assert_eq!(imm_disk.get(k, h).unwrap(), Some(p));
         }
 
         // Save and reload upper cache + active.meta + bundle.
-        let mut accts = AccountPtrTable::new_sparse();
+        let mut accts = AccountPtrTable::new();
         accts.set(42, PackPtr { pack_id: 1, offset: 16, len: 100 });
         let mut ua = imbl::HashMap::new();
         ua.insert(Nibbles::from_nibbles([1, 2]), Bytes::from_static(b"ua-node"));
@@ -1769,17 +1750,21 @@ mod tests {
         us.insert(B256::repeat_byte(0x11), Arc::new(us_inner));
 
         let upper_path = dir.path().join(&active.upper_file);
-        save_upper_cache(&upper_path, dep_id, 5, &accts, &ua, &us).unwrap();
+        save_upper_cache(&upper_path, dep_id, 5, &accts, &exp_split, &ua, &us).unwrap();
         save_active_meta(dir.path(), &active).unwrap();
 
         let loaded_meta = load_active_meta(dir.path()).unwrap();
         assert_eq!(loaded_meta, active);
         let bundle = DiskIndexBundle::open_from_meta(dir.path(), &loaded_meta).unwrap();
-        assert_eq!(bundle.contract_meta.as_ref().unwrap().record_count(), 300);
         assert_eq!(bundle.immutables.as_ref().unwrap().record_count(), 300);
+        assert!(bundle.total_bytes() > 0);
 
-        let (accts2, ua2, us2) = load_upper_cache(&upper_path, dep_id, 5, false).unwrap();
+        let (accts2, split2, ua2, us2) = load_upper_cache(&upper_path, dep_id, 5).unwrap();
         assert_eq!(accts2.get(42), PackPtr { pack_id: 1, offset: 16, len: 100 });
+        assert_eq!(split2.len(), 300);
+        for (&o, &cm) in &exp_split {
+            assert_eq!(split2.get(&o), Some(&cm));
+        }
         assert_eq!(ua2.get(&Nibbles::from_nibbles([1, 2])), Some(&Bytes::from_static(b"ua-node")));
         assert_eq!(
             us2.get(&B256::repeat_byte(0x11))
@@ -1787,12 +1772,11 @@ mod tests {
             Some(&Bytes::from_static(b"us-node"))
         );
         // Wrong deployment_id must fail cleanly.
-        assert!(load_upper_cache(&upper_path, B256::repeat_byte(0xcd), 5, false).is_err());
+        assert!(load_upper_cache(&upper_path, B256::repeat_byte(0xcd), 5).is_err());
 
         // Superseded bundle unlinks its files when dropped.
         bundle.mark_superseded();
         drop(bundle);
-        assert!(!dir.path().join(&active.meta_file).exists());
         assert!(!dir.path().join(&active.immutables_file).exists());
         assert!(!upper_path.exists());
     }

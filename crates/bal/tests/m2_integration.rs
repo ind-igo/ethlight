@@ -229,24 +229,24 @@ fn m2_end_to_end_bal_epoch_flush_nvme_cold_miss_rebalance_recovery_and_http() {
     // Build finalized epoch batch for block 2 (combine live finalized trie nodes).
     let mut live_acct_nodes: HashMap<Nibbles, Bytes> = HashMap::new();
     for (p, _, rlp) in &t1.account_delta.written {
-        live_acct_nodes.insert(*p, Bytes::from(rlp.clone()));
+        live_acct_nodes.insert(*p, rlp.clone());
     }
     for (p, _) in &t2.account_delta.deleted {
         live_acct_nodes.remove(p);
     }
     for (p, _, rlp) in &t2.account_delta.written {
-        live_acct_nodes.insert(*p, Bytes::from(rlp.clone()));
+        live_acct_nodes.insert(*p, rlp.clone());
     }
 
     let mut live_stor_nodes: HashMap<Nibbles, Bytes> = HashMap::new();
     for (p, _, rlp) in &t1.storage_deltas[&contract_owner].written {
-        live_stor_nodes.insert(*p, Bytes::from(rlp.clone()));
+        live_stor_nodes.insert(*p, rlp.clone());
     }
     for (p, _) in &t2.storage_deltas[&contract_owner].deleted {
         live_stor_nodes.remove(p);
     }
     for (p, _, rlp) in &t2.storage_deltas[&contract_owner].written {
-        live_stor_nodes.insert(*p, Bytes::from(rlp.clone()));
+        live_stor_nodes.insert(*p, rlp.clone());
     }
 
     let (upper_acct, acct_subtrees) =

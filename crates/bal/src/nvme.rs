@@ -37,10 +37,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
 const PINNED_INDEX_MAGIC: [u8; 4] = *b"ELPI";
-const PINNED_INDEX_VERSION_V3: u16 = 3;
 const PINNED_INDEX_VERSION: u16 = 4;
-const PINNED_INDEX_V3_HEADER_LEN: usize = 4 + 2 + 2 + 32 + 8 + 4; // 52 B
-const PINNED_INDEX_HEADER_LEN: usize = 4 + 2 + 2 + 32 + 8 + 8 + 4; // 60 B (adds db_gen: u64)
+const PINNED_INDEX_HEADER_LEN: usize = 4 + 2 + 2 + 32 + 8 + 8 + 4; // 60 B
 const PINNED_CONTRACT_HEADER_LEN: usize = 32 + 4; // 36 B
 const PINNED_ENTRY_LEN: usize = 4 + 4 + 4 + 8 + 4; // 24 B
 const RECORD_CHECKSUM_LEN: usize = 32;
@@ -1390,7 +1388,7 @@ fn load_pinned_index(
     expected_deployment_id: B256,
 ) -> Result<(u64, u64, HashMap<B256, PinnedContract>, u64), NvmeError> {
     let raw = fs::read(idx_path)?;
-    if raw.len() < PINNED_INDEX_V3_HEADER_LEN + RECORD_CHECKSUM_LEN {
+    if raw.len() < PINNED_INDEX_HEADER_LEN + RECORD_CHECKSUM_LEN {
         return Err(NvmeError::Corrupt(format!("pinned.idx truncated ({} bytes)", raw.len())));
     }
 
@@ -1408,14 +1406,8 @@ fn load_pinned_index(
     pos += 4;
 
     let version = u16::from_le_bytes([body[pos], body[pos + 1]]);
-    if version != PINNED_INDEX_VERSION && version != PINNED_INDEX_VERSION_V3 {
+    if version != PINNED_INDEX_VERSION {
         return Err(NvmeError::Corrupt(format!("pinned.idx unsupported version {version}")));
-    }
-    if version == PINNED_INDEX_VERSION && body.len() < PINNED_INDEX_HEADER_LEN {
-        return Err(NvmeError::Corrupt(format!(
-            "pinned.idx v{version} truncated header ({} bytes)",
-            body.len()
-        )));
     }
     pos += 4; // version (2) + reserved (2)
 
@@ -1428,14 +1420,8 @@ fn load_pinned_index(
         });
     }
 
-    let db_gen = if version == PINNED_INDEX_VERSION {
-        let g = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
-        pos += 8;
-        g
-    } else {
-        // Legacy v3 index always references `pinned.db` (generation 0).
-        0
-    };
+    let db_gen = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
+    pos += 8;
 
     let db_file_len = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
     pos += 8;
@@ -2982,40 +2968,6 @@ mod tests {
             assert_eq!(store.get(c1, p3).unwrap(), Some(vec![0x33; 1024]));
             assert_eq!(store.get(c2, p2).unwrap(), Some(vec![0x22; 1024]));
         }
-
-        // 4. Backward compatibility: open a legacy v3 `pinned.idx` + `pinned.db`.
-        let legacy_dir = tempdir().unwrap();
-        let payload = b"legacy-v3-blob";
-        let hash = pinned_record_checksum(c1, p1, payload);
-        let mut db_bytes = Vec::new();
-        db_bytes.extend_from_slice(&hash);
-        db_bytes.extend_from_slice(payload);
-        fs::write(legacy_dir.path().join("pinned.db"), &db_bytes).unwrap();
-
-        let mut v3_idx = Vec::new();
-        v3_idx.extend_from_slice(&PINNED_INDEX_MAGIC);
-        v3_idx.extend_from_slice(&PINNED_INDEX_VERSION_V3.to_le_bytes());
-        v3_idx.extend_from_slice(&0u16.to_le_bytes());
-        v3_idx.extend_from_slice(d.as_slice());
-        v3_idx.extend_from_slice(&(db_bytes.len() as u64).to_le_bytes());
-        v3_idx.extend_from_slice(&1u32.to_le_bytes());
-        v3_idx.extend_from_slice(c1.as_slice());
-        v3_idx.extend_from_slice(&1u32.to_le_bytes());
-        v3_idx.extend_from_slice(&p1.pack_id.to_le_bytes());
-        v3_idx.extend_from_slice(&p1.offset.to_le_bytes());
-        v3_idx.extend_from_slice(&p1.len.to_le_bytes());
-        v3_idx.extend_from_slice(&0u64.to_le_bytes());
-        v3_idx.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        let idx_hash = blake3::hash(&v3_idx);
-        v3_idx.extend_from_slice(idx_hash.as_bytes());
-        fs::write(legacy_dir.path().join("pinned.idx"), &v3_idx).unwrap();
-
-        let mut legacy_store = PinnedStore::open(legacy_dir.path(), d).unwrap();
-        assert_eq!(legacy_store.db_gen(), 0);
-        assert_eq!(legacy_store.get(c1, p1).unwrap(), Some(payload.to_vec()));
-        legacy_store.compact().unwrap();
-        assert_eq!(legacy_store.db_gen(), 1);
-        assert_eq!(legacy_store.get(c1, p1).unwrap(), Some(payload.to_vec()));
     }
 
     #[test]

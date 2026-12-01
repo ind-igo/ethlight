@@ -91,7 +91,7 @@ pub struct TrieDelta {
     pub new_root: B256,
     /// Newly written hashed trie nodes `(path, hash, raw_rlp)`.
     /// Always includes the root node at `Nibbles::default()` unless `new_root == EMPTY_ROOT_HASH`.
-    pub written: Vec<(Nibbles, B256, Vec<u8>)>,
+    pub written: Vec<(Nibbles, B256, Bytes)>,
     /// Superseded/removed hashed trie nodes `(path, old_hash)`.
     pub deleted: Vec<(Nibbles, B256)>,
 }
@@ -439,7 +439,7 @@ pub fn update_trie(
         }
     };
 
-    let written: Vec<(Nibbles, B256, Vec<u8>)> = ctx.written.into_iter().flatten().collect();
+    let written: Vec<(Nibbles, B256, Bytes)> = ctx.written.into_iter().flatten().collect();
     Ok(TrieDelta { new_root, written, deleted: ctx.deleted })
 }
 
@@ -455,7 +455,7 @@ enum NodeOut {
 struct UpdateCtx<'a, R: TrieNodeReader> {
     reader: &'a R,
     /// Written nodes in insertion order (`None` marks entries unwrote during branch collapse).
-    written: Vec<Option<(Nibbles, B256, Vec<u8>)>>,
+    written: Vec<Option<(Nibbles, B256, Bytes)>>,
     /// O(1) side index from `(path, hash)` into `written` (eliminates O(W^2) scans).
     written_idx: HashMap<(Nibbles, B256), usize>,
     deleted: Vec<(Nibbles, B256)>,
@@ -464,7 +464,7 @@ struct UpdateCtx<'a, R: TrieNodeReader> {
 impl<R: TrieNodeReader> UpdateCtx<'_, R> {
     fn push_written(&mut self, path: Nibbles, hash: B256, rlp: Vec<u8>) {
         let idx = self.written.len();
-        self.written.push(Some((path, hash, rlp)));
+        self.written.push(Some((path, hash, Bytes::from(rlp))));
         if let Some(prev_idx) = self.written_idx.insert((path, hash), idx) {
             self.written[prev_idx] = None;
         }
@@ -977,7 +977,7 @@ mod tests {
             }
             for (p, h, rlp) in &delta.written {
                 assert_eq!(keccak256(rlp), *h);
-                self.nodes.insert(*p, rlp.clone());
+                self.nodes.insert(*p, rlp.to_vec());
             }
             self.root = delta.new_root;
             Ok(delta)
@@ -1032,7 +1032,7 @@ mod tests {
                     }
                 }
                 for (p, _, rlp) in &delta.written {
-                    t.nodes.insert(*p, rlp.clone());
+                    t.nodes.insert(*p, rlp.to_vec());
                 }
                 t.root = delta.new_root;
                 if t.root == EMPTY_ROOT_HASH {
@@ -1047,7 +1047,7 @@ mod tests {
                 }
             }
             for (p, _, rlp) in &tr.account_delta.written {
-                self.accounts.nodes.insert(*p, rlp.clone());
+                self.accounts.nodes.insert(*p, rlp.to_vec());
             }
             self.accounts.root = tr.new_state_root;
             for (ch, code) in &tr.new_bytecodes {

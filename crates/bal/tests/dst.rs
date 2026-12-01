@@ -2080,12 +2080,12 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
 
     // 1. Bootstrap genesis via `export_snapshot` + `verify_snapshot`.
     let genesis_hash = oracle.tip_block().hash;
-    let exp = export_snapshot(Arc::clone(&sim_s3), cfg.clone(), &genesis_source, false)
+    let exp = export_snapshot(Arc::clone(&sim_s3), cfg.clone(), &genesis_source)
         .unwrap_or_else(|e| panic!("[seed={seed:#x} step=0] bootstrap export failed: {e}"));
     assert_eq!(exp.block_hash, genesis_hash);
     assert_eq!(exp.state_root, oracle.tip_block().state_root);
 
-    let ver = verify_snapshot(Arc::clone(&sim_s3), cfg.clone(), false, Some(genesis_hash))
+    let ver = verify_snapshot(Arc::clone(&sim_s3), cfg.clone(), Some(genesis_hash))
         .unwrap_or_else(|e| panic!("[seed={seed:#x} step=0] bootstrap verify failed: {e}"));
     assert_eq!(ver.accounts_verified, oracle.tip_block().state.accounts.len() as u64);
 
@@ -2244,7 +2244,13 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
                     p_res.status, 200,
                     "{ctx}: /head/updates/{p} must be populated after crossing period {p} -> {cur_period}"
                 );
-                assert_eq!(p_res.header("Cache-Control"), Some(CACHE_IMMUTABLE));
+                let expected_cc =
+                    if health.finalized_slot >= (p + 1) * SLOTS_PER_SYNC_COMMITTEE_PERIOD {
+                        CACHE_IMMUTABLE
+                    } else {
+                        ethlight_bal::http::CACHE_UPDATES_HEAD
+                    };
+                assert_eq!(p_res.header("Cache-Control"), Some(expected_cc));
                 assert_eq!(p_res.header("Content-Type"), Some(CONTENT_TYPE_JSON));
                 let parsed: serde_json::Value = serde_json::from_slice(&p_res.body).unwrap();
                 assert_eq!(parsed["data"]["period_marker"].as_u64(), Some(p));
@@ -2411,7 +2417,7 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
     }
 
     // Exhaustive O(1)-memory S3 `verify_snapshot` against WorldOracle's finalized tip!
-    let verify_rep = verify_snapshot(Arc::clone(&sim_s3), cfg.clone(), false, Some(final_tip.hash))
+    let verify_rep = verify_snapshot(Arc::clone(&sim_s3), cfg.clone(), Some(final_tip.hash))
         .unwrap_or_else(|e| panic!("[seed={seed:#x} step=verify] verify_snapshot failed: {e}"));
     assert_eq!(verify_rep.block_number, final_tip.number, "[seed={seed:#x}] verify number");
     assert_eq!(verify_rep.block_hash, final_tip.hash, "[seed={seed:#x}] verify hash");
@@ -2558,9 +2564,8 @@ fn dst_long_downtime_forward_catchup_and_contract_resplit() {
     let (mut oracle, genesis_source, beacon) = WorldOracle::new(seed, base_slot);
     let sim_s3 = Arc::new(SimObjectStore::new(seed));
 
-    export_snapshot(Arc::clone(&sim_s3), cfg.clone(), &genesis_source, false).unwrap();
-    verify_snapshot(Arc::clone(&sim_s3), cfg.clone(), false, Some(oracle.tip_block().hash))
-        .unwrap();
+    export_snapshot(Arc::clone(&sim_s3), cfg.clone(), &genesis_source).unwrap();
+    verify_snapshot(Arc::clone(&sim_s3), cfg.clone(), Some(oracle.tip_block().hash)).unwrap();
 
     // Phase 1: Boot live node, sync 4 blocks, flush initial epoch while hot contract is D0.
     let packs1 = Arc::new(PackStore::recover_sparse(Arc::clone(&sim_s3), cfg.clone()).unwrap());
@@ -2758,8 +2763,7 @@ fn dst_long_downtime_forward_catchup_and_contract_resplit() {
         &format!("[seed={seed:#x} post-corrupt-restart]"),
     );
 
-    let vrep =
-        verify_snapshot(Arc::clone(&sim_s3), cfg, false, Some(oracle.tip_block().hash)).unwrap();
+    let vrep = verify_snapshot(Arc::clone(&sim_s3), cfg, Some(oracle.tip_block().hash)).unwrap();
     assert_eq!(vrep.block_number, oracle.tip_block().number);
     assert_eq!(vrep.state_root, oracle.tip_block().state_root);
     assert_eq!(vrep.accounts_verified, oracle.tip_block().state.accounts.len() as u64);
@@ -2786,7 +2790,7 @@ fn dst_zombie_writer_split_brain_fence_halts_safely() {
     let (mut oracle, genesis_source, beacon) = WorldOracle::new(seed, 500);
     let sim_s3 = Arc::new(SimObjectStore::new(seed));
 
-    export_snapshot(Arc::clone(&sim_s3), cfg.clone(), &genesis_source, false).unwrap();
+    export_snapshot(Arc::clone(&sim_s3), cfg.clone(), &genesis_source).unwrap();
 
     let packs = Arc::new(PackStore::recover_sparse(Arc::clone(&sim_s3), cfg.clone()).unwrap());
     let nvme =

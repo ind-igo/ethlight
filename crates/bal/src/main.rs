@@ -10,7 +10,6 @@ use ethlight_bal::nvme::NvmeTier;
 use ethlight_bal::packs::PackStore;
 use ethlight_bal::s3::{S3ClientConfig, S3ObjectStore};
 use ethlight_bal::state::{BalState, BootstrapResolve, HeadMissResolver, ReadView};
-use ethlight_bal::store::FinalizedBackend;
 use ethlight_bal::tiered::TieredBackend;
 use ethlight_bal::OriginConfig;
 use ethlight_head::{HeadState, Network};
@@ -71,9 +70,6 @@ enum Command {
         /// Poll interval in seconds for the beacon sync loop (SSE events wake earlier).
         #[arg(long, default_value_t = 4)]
         poll_secs: u64,
-        /// Use sparse account pointer table (recommended for Sepolia/testnets; false = dense 201 MiB table for mainnet).
-        #[arg(long)]
-        sparse_accounts: bool,
         /// Skip the startup S3 conditional-PUT (`If-None-Match`) capability probe.
         #[arg(long)]
         skip_cas_probe: bool,
@@ -87,9 +83,6 @@ enum Command {
         /// Optional path to an OriginConfig TOML file.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Use sparse account pointer table during verification.
-        #[arg(long)]
-        sparse_accounts: bool,
         /// Optional expected anchor block hash (0x-prefixed or 64 hex) asserted against `manifest.json`.
         #[arg(long)]
         expect_block_hash: Option<String>,
@@ -120,9 +113,6 @@ enum Command {
         /// Expected anchor execution block hash (required when using `--header-rlp` or `--beacon`).
         #[arg(long)]
         expect_block_hash: Option<String>,
-        /// Use sparse account pointer table during export.
-        #[arg(long)]
-        sparse_accounts: bool,
         /// Skip the startup S3 conditional-PUT (`If-None-Match`) capability probe.
         #[arg(long)]
         skip_cas_probe: bool,
@@ -340,16 +330,13 @@ fn extract_finalized_beacon_checkpoint(finality_json: &[u8]) -> Option<(u64, B25
     ))
 }
 
-fn try_persist_latest_checkpoint<B: FinalizedBackend>(
-    state: &BalState<B>,
+fn try_persist_latest_checkpoint(
+    finality_json: &[u8],
     checkpoint_file: &Path,
     last_slot: &mut u64,
     last_cp: &mut B256,
 ) {
-    let Some(finality_json) = state.head_files.read().finality.clone() else {
-        return;
-    };
-    let Some((slot, root)) = extract_finalized_beacon_checkpoint(&finality_json) else {
+    let Some((slot, root)) = extract_finalized_beacon_checkpoint(finality_json) else {
         return;
     };
     if slot > *last_slot && root != *last_cp {
@@ -438,7 +425,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
 
-        Command::Verify { config, sparse_accounts, expect_block_hash, s3 } => {
+        Command::Verify { config, expect_block_hash, s3 } => {
             let origin_cfg = load_origin_config(config.as_ref(), false)?;
             let expected_hash = match expect_block_hash {
                 Some(ref s) => Some(parse_b256_hex(s)?),
@@ -447,7 +434,7 @@ fn run() -> Result<(), String> {
             let s3_cfg = s3.build_client_config()?;
             let store = Arc::new(S3ObjectStore::new(s3_cfg).map_err(|e| e.to_string())?);
             tracing::info!("verifying S3 snapshot...");
-            let report = verify_snapshot(store, origin_cfg, !sparse_accounts, expected_hash)
+            let report = verify_snapshot(store, origin_cfg, expected_hash)
                 .map_err(|e| format!("verification failed: {e}"))?;
             tracing::info!(
                 block = report.block_number,
@@ -471,7 +458,6 @@ fn run() -> Result<(), String> {
             beacon,
             beacon_slot,
             expect_block_hash,
-            sparse_accounts,
             skip_cas_probe,
             s3,
         } => {
@@ -546,13 +532,8 @@ fn run() -> Result<(), String> {
                     state_root = %src.state_root(),
                     "exporting frozen reth snapshot to S3..."
                 );
-                let report = ethlight_bal::bootstrap::export_snapshot(
-                    store,
-                    origin_cfg,
-                    &src,
-                    !sparse_accounts,
-                )
-                .map_err(|e| format!("export failed: {e}"))?;
+                let report = ethlight_bal::bootstrap::export_snapshot(store, origin_cfg, &src)
+                    .map_err(|e| format!("export failed: {e}"))?;
                 tracing::info!(
                     block = report.block_number,
                     accounts = report.accounts_exported,
@@ -575,7 +556,6 @@ fn run() -> Result<(), String> {
                     beacon,
                     beacon_slot,
                     expect_block_hash,
-                    sparse_accounts,
                     skip_cas_probe,
                     s3,
                 );
@@ -597,7 +577,6 @@ fn run() -> Result<(), String> {
             nvme_dir,
             origin_secret,
             poll_secs,
-            sparse_accounts,
             skip_cas_probe,
             s3,
         } => {
@@ -619,13 +598,8 @@ fn run() -> Result<(), String> {
             let idx_dir = nvme_dir.join("idx");
             tracing::info!(idx_dir = %idx_dir.display(), "recovering finalized PackStore from S3...");
             let packs = Arc::new(
-                PackStore::recover_with_index_dir(
-                    store,
-                    origin_cfg.clone(),
-                    !sparse_accounts,
-                    Some(&idx_dir),
-                )
-                .map_err(|e| format!("recover PackStore: {e}"))?,
+                PackStore::recover_with_index_dir(store, origin_cfg.clone(), Some(&idx_dir))
+                    .map_err(|e| format!("recover PackStore: {e}"))?,
             );
 
             let manifest = packs.manifest();
@@ -741,40 +715,6 @@ fn run() -> Result<(), String> {
             let shutdown = Arc::new(AtomicBool::new(false));
             register_shutdown_signals(&shutdown)?;
 
-            // Background checkpoint persister: persists updated sync-committee-verified
-            // finalized beacon checkpoints to `<nvme_dir>/beacon_checkpoint.txt`.
-            let persister_stop = Arc::new(AtomicBool::new(false));
-            let persister_state = Arc::clone(&state);
-            let persister_path = checkpoint_file.clone();
-            let persister_stop_flag = Arc::clone(&persister_stop);
-            let persister_handle = std::thread::Builder::new()
-                .name("ethlight-cp-persister".into())
-                .spawn(move || {
-                    let mut last_slot = initial_cp_slot;
-                    let mut last_cp = active_cp;
-                    while !persister_stop_flag.load(Ordering::Relaxed) {
-                        try_persist_latest_checkpoint(
-                            &persister_state,
-                            &persister_path,
-                            &mut last_slot,
-                            &mut last_cp,
-                        );
-                        for _ in 0..50 {
-                            if persister_stop_flag.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                    }
-                    try_persist_latest_checkpoint(
-                        &persister_state,
-                        &persister_path,
-                        &mut last_slot,
-                        &mut last_cp,
-                    );
-                })
-                .map_err(|e| format!("spawn checkpoint persister thread: {e}"))?;
-
             let sse_stop = Arc::new(AtomicBool::new(false));
             let sse_wake = Arc::new((parking_lot::Mutex::new((false, false)), parking_lot::Condvar::new()));
             let sse_handle = match beacon_client.spawn_sse_wakeup(
@@ -788,8 +728,19 @@ fn run() -> Result<(), String> {
                 }
             };
 
+            let mut last_cp_slot = initial_cp_slot;
+            let mut last_cp_root = active_cp;
+            let cp_path = checkpoint_file.clone();
             let mut ingestor =
-                Ingestor::new(head, backend, Arc::clone(&state), beacon_client, origin_cfg);
+                Ingestor::new(head, backend, Arc::clone(&state), beacon_client, origin_cfg)
+                    .with_on_finality(move |finality_json| {
+                        try_persist_latest_checkpoint(
+                            finality_json,
+                            &cp_path,
+                            &mut last_cp_slot,
+                            &mut last_cp_root,
+                        );
+                    });
             let loop_res = ingestor.run_loop_with_wakeup(
                 Arc::clone(&shutdown),
                 Duration::from_secs(poll_secs.max(1)),
@@ -797,8 +748,6 @@ fn run() -> Result<(), String> {
             );
 
             sse_stop.store(true, Ordering::Relaxed);
-            persister_stop.store(true, Ordering::Relaxed);
-            let _ = persister_handle.join();
             let _ = sse_handle;
 
             if let Err(ref e) = loop_res {

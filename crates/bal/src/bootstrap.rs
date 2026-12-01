@@ -851,15 +851,8 @@ pub fn export_snapshot<S: ObjectStore, Src: StateSnapshotSource>(
     store: Arc<S>,
     config: OriginConfig,
     source: &Src,
-    dense_accounts: bool,
 ) -> Result<ExportReport, BootstrapError> {
-    export_snapshot_with_pack_target(
-        store,
-        config,
-        source,
-        dense_accounts,
-        TARGET_BOOTSTRAP_PACK_BYTES,
-    )
+    export_snapshot_with_pack_target(store, config, source, TARGET_BOOTSTRAP_PACK_BYTES)
 }
 
 /// Configurable-pack-size variant of [`export_snapshot`] (primarily for tests
@@ -868,7 +861,6 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
     store: Arc<S>,
     config: OriginConfig,
     source: &Src,
-    dense_accounts: bool,
     target_pack_bytes: usize,
 ) -> Result<ExportReport, BootstrapError> {
     let block_number = source.block_number();
@@ -915,13 +907,9 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
     }
 
     let zstd_level = config.packs.zstd_level;
-    let pack_store = if dense_accounts {
-        PackStore::new_dense(store, config)
-    } else {
-        PackStore::new_sparse(store, config)
-    };
+    let pack_store = PackStore::new(store, config);
 
-    let mut snapshot = FinalizedSnapshot::empty_authoritative(dense_accounts);
+    let mut snapshot = FinalizedSnapshot::empty_authoritative();
     snapshot.manifest_seq = 1;
     snapshot.finalized_number = block_number;
     snapshot.finalized_hash = block_hash;
@@ -1249,14 +1237,9 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
 pub fn verify_snapshot<S: ObjectStore>(
     store: Arc<S>,
     config: OriginConfig,
-    dense_accounts: bool,
     expected_block_hash: Option<B256>,
 ) -> Result<VerifyReport, BootstrapError> {
-    let pack_store = if dense_accounts {
-        PackStore::recover(store, config)?
-    } else {
-        PackStore::recover_sparse(store, config)?
-    };
+    let pack_store = PackStore::recover(store, config)?;
     let manifest = pack_store.manifest();
     let snap = pack_store.snapshot();
     let block_number = manifest.finalized_number;
@@ -1407,7 +1390,10 @@ pub fn verify_snapshot<S: ObjectStore>(
                         "walked 0 storage leaves for {owner:#x} despite non-empty storage_root"
                     )));
                 }
-                if manifest.seq == 1 && meta.approx_leaves != walked_leaves {
+                if manifest.seq == 1
+                    && meta.depth != PackDepth::D0
+                    && meta.approx_leaves != walked_leaves
+                {
                     return Err(BootstrapError::InvalidSnapshot(format!(
                         "ContractMeta approx_leaves {} != walked {} for {owner:#x} at bootstrap seq=1",
                         meta.approx_leaves, walked_leaves
@@ -2308,7 +2294,10 @@ pub use reth_adapter::RethSnapshotSource;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::packs::{checkpoint_key, decode_checkpoint, encode_checkpoint, pack_key};
+    use crate::packs::{
+        checkpoint_key, decode_checkpoint_snapshot_bytes, encode_checkpoint_snapshot_bytes,
+        pack_key,
+    };
     use crate::state::{BalState, ReadView};
     use crate::store::MemObjectStore;
     use alloy_trie::proof::ProofRetainer;
@@ -2603,7 +2592,7 @@ mod tests {
         let src = MemSnapshotSource::new_synthetic(0);
         assert_eq!(src.state_root(), EMPTY_ROOT_HASH);
 
-        let exp = export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+        let exp = export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
         assert_eq!(exp.block_number, 0);
         assert_eq!(exp.block_hash, src.block_hash());
         assert_eq!(exp.state_root, EMPTY_ROOT_HASH);
@@ -2614,9 +2603,7 @@ mod tests {
         assert_eq!(exp.bytecodes_exported, 0);
         assert_eq!(exp.manifest_seq, 1);
 
-        let ver =
-            verify_snapshot(Arc::clone(&store), test_config(), false, Some(src.block_hash()))
-                .unwrap();
+        let ver = verify_snapshot(Arc::clone(&store), test_config(), Some(src.block_hash())).unwrap();
         assert_eq!(ver.block_number, 0);
         assert_eq!(ver.block_hash, src.block_hash());
         assert_eq!(ver.state_root, EMPTY_ROOT_HASH);
@@ -2638,7 +2625,7 @@ mod tests {
         src.finalize_state_root();
 
         let store = Arc::new(MemObjectStore::new());
-        let exp = export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+        let exp = export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
 
         // 8 EOAs + 3 colliding EOAs + 1 code-only + 2 D0 contracts + 1 D1 contract + 1 legacy empty = 16
         assert_eq!(exp.accounts_exported, 16);
@@ -2658,16 +2645,15 @@ mod tests {
         assert_eq!(manifest.latest_checkpoint_seq, Some(1));
         assert!(manifest.packs_since_checkpoint.is_empty());
         assert_eq!(snap.contract_meta(&d0_owner).unwrap().depth, PackDepth::D0);
-        assert_eq!(snap.contract_meta(&d0_owner).unwrap().approx_leaves, 24);
+        assert!(snap.contract_meta(&d0_owner).unwrap().approx_zstd_bytes > 0);
+        assert!(!snap.split_contracts.contains_key(&d0_owner));
         assert_eq!(snap.contract_meta(&d1_owner).unwrap().depth, PackDepth::D1);
         assert_eq!(snap.contract_meta(&d1_owner).unwrap().approx_leaves, 540);
         assert!(!snap.upper_account.is_empty());
         assert!(snap.upper_storage.contains_key(&d1_owner));
         assert!(!snap.upper_storage.contains_key(&d0_owner));
 
-        let ver =
-            verify_snapshot(Arc::clone(&store), test_config(), false, Some(src.block_hash()))
-                .unwrap();
+        let ver = verify_snapshot(Arc::clone(&store), test_config(), Some(src.block_hash())).unwrap();
         assert_eq!(ver.block_number, exp.block_number);
         assert_eq!(ver.block_hash, exp.block_hash);
         assert_eq!(ver.state_root, exp.state_root);
@@ -2685,14 +2671,9 @@ mod tests {
 
         // Force tiny 1 KiB packs so rolling staging emits multiple mutable packs
         // AND commits manifest.json strictly once at seq=1.
-        let exp = export_snapshot_with_pack_target(
-            Arc::clone(&store),
-            test_config(),
-            &src,
-            false,
-            1024,
-        )
-        .unwrap();
+        let exp =
+            export_snapshot_with_pack_target(Arc::clone(&store), test_config(), &src, 1024)
+                .unwrap();
         assert_eq!(exp.manifest_seq, 1);
 
         let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
@@ -2710,9 +2691,7 @@ mod tests {
         assert_eq!(manifest.latest_checkpoint_seq, Some(1));
         assert!(manifest.packs_since_checkpoint.is_empty());
 
-        let ver =
-            verify_snapshot(Arc::clone(&store), test_config(), false, Some(src.block_hash()))
-                .unwrap();
+        let ver = verify_snapshot(Arc::clone(&store), test_config(), Some(src.block_hash())).unwrap();
         assert_eq!(ver.accounts_verified, exp.accounts_exported);
         assert_eq!(ver.contracts_verified, exp.contracts_exported);
         assert_eq!(ver.bytecodes_verified, exp.bytecodes_exported);
@@ -2724,7 +2703,7 @@ mod tests {
         let store = Arc::new(MemObjectStore::new());
         let cfg = test_config();
 
-        let exp = export_snapshot(Arc::clone(&store), cfg.clone(), &src, false).unwrap();
+        let exp = export_snapshot(Arc::clone(&store), cfg.clone(), &src).unwrap();
 
         let pack_store = PackStore::recover_sparse(Arc::clone(&store), cfg.clone()).unwrap();
         let view = ReadView::from_snapshot(pack_store.snapshot());
@@ -2807,7 +2786,7 @@ mod tests {
         // Test 1: corrupt 1 byte inside a depth-6 account subtree blob in S3.
         {
             let store = Arc::new(MemObjectStore::new());
-            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+            export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
 
             let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
             let ptr = ps.snapshot().subtree_ptr(&SubtreeKey::Account(0x00ab_cdef));
@@ -2819,8 +2798,7 @@ mod tests {
             obj.bytes[flip_at] ^= 0x01;
             store.put_object(&key, obj.bytes).unwrap();
 
-            let err =
-                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
+            let err = verify_snapshot(Arc::clone(&store), test_config(), None).unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -2833,7 +2811,7 @@ mod tests {
         // Test 2: corrupt 1 byte inside a D0 storage subtree blob in S3.
         {
             let store = Arc::new(MemObjectStore::new());
-            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+            export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
 
             let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
             let ptr = ps.snapshot().subtree_ptr(&SubtreeKey::Storage {
@@ -2849,8 +2827,7 @@ mod tests {
             obj.bytes[flip_at] ^= 0xff;
             store.put_object(&key, obj.bytes).unwrap();
 
-            let err =
-                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
+            let err = verify_snapshot(Arc::clone(&store), test_config(), None).unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -2869,7 +2846,7 @@ mod tests {
         // Subcase A: corrupt 1 byte in the immutable pack's bytecode payload in S3.
         {
             let store = Arc::new(MemObjectStore::new());
-            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+            export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
 
             let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
             let ptr = ps.snapshot().immutable_ptr(ImmutableKind::Bytecode, &target_code_hash);
@@ -2881,8 +2858,7 @@ mod tests {
             obj.bytes[flip_at] ^= 0x55;
             store.put_object(&key, obj.bytes).unwrap();
 
-            let err =
-                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
+            let err = verify_snapshot(Arc::clone(&store), test_config(), None).unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -2895,21 +2871,18 @@ mod tests {
         // Subcase B: remove bytecode index entry from checkpoint -> MissingBytecode!
         {
             let store = Arc::new(MemObjectStore::new());
-            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+            export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
 
             let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
             let ckpt_seq = ps.manifest().latest_checkpoint_seq.unwrap();
             let ckpt_key = checkpoint_key(ckpt_seq);
             let ckpt_obj = store.get_object(&ckpt_key).unwrap();
-            let mut ckpt = decode_checkpoint(&ckpt_obj.bytes, ckpt_seq).unwrap();
-            ckpt.immutables.retain(|&((kind, hash), _)| {
-                !(kind == ImmutableKind::Bytecode && hash == target_code_hash)
-            });
-            let reencoded = encode_checkpoint(&ckpt, 1).unwrap();
+            let mut snap = decode_checkpoint_snapshot_bytes(&ckpt_obj.bytes, ckpt_seq).unwrap();
+            snap.remove_immutable_ptr(ImmutableKind::Bytecode, target_code_hash);
+            let reencoded = encode_checkpoint_snapshot_bytes(ckpt_seq, &snap, 1).unwrap();
             store.put_object(&ckpt_key, reencoded).unwrap();
 
-            let err =
-                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
+            let err = verify_snapshot(Arc::clone(&store), test_config(), None).unwrap_err();
             assert!(
                 matches!(err, BootstrapError::MissingBytecode { code_hash } if code_hash == target_code_hash),
                 "expected MissingBytecode, got: {err:?}"
@@ -2919,24 +2892,19 @@ mod tests {
         // Subcase C: point bytecode PackPtr at header -> CorruptBytecode!
         {
             let store = Arc::new(MemObjectStore::new());
-            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+            export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
 
             let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
             let header_ptr = ps.snapshot().immutable_ptr(ImmutableKind::Header, &src.block_hash());
             let ckpt_seq = ps.manifest().latest_checkpoint_seq.unwrap();
             let ckpt_key = checkpoint_key(ckpt_seq);
             let ckpt_obj = store.get_object(&ckpt_key).unwrap();
-            let mut ckpt = decode_checkpoint(&ckpt_obj.bytes, ckpt_seq).unwrap();
-            for ((kind, hash), ptr) in &mut ckpt.immutables {
-                if *kind == ImmutableKind::Bytecode && *hash == target_code_hash {
-                    *ptr = header_ptr;
-                }
-            }
-            let reencoded = encode_checkpoint(&ckpt, 1).unwrap();
+            let mut snap = decode_checkpoint_snapshot_bytes(&ckpt_obj.bytes, ckpt_seq).unwrap();
+            snap.set_immutable_ptr(ImmutableKind::Bytecode, target_code_hash, header_ptr);
+            let reencoded = encode_checkpoint_snapshot_bytes(ckpt_seq, &snap, 1).unwrap();
             store.put_object(&ckpt_key, reencoded).unwrap();
 
-            let err =
-                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
+            let err = verify_snapshot(Arc::clone(&store), test_config(), None).unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -2950,16 +2918,15 @@ mod tests {
 
     #[test]
     fn verify_rejects_header_number_state_root_expected_hash_and_missing_contract_meta() {
-        let (src, _, d0_owner, _, _, _) = rich_snapshot();
+        let (src, _, _, _, d1_owner, _) = rich_snapshot();
 
         // Subcase 1: expected_block_hash mismatch
         {
             let store = Arc::new(MemObjectStore::new());
-            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+            export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
             let wrong_hash = B256::repeat_byte(0x99);
             let err =
-                verify_snapshot(Arc::clone(&store), test_config(), false, Some(wrong_hash))
-                    .unwrap_err();
+                verify_snapshot(Arc::clone(&store), test_config(), Some(wrong_hash)).unwrap_err();
             assert!(
                 matches!(err, BootstrapError::CorruptHeader { expected, actual } if expected == wrong_hash && actual == src.block_hash()),
                 "expected CorruptHeader for expected_block_hash mismatch, got: {err:?}"
@@ -2969,7 +2936,7 @@ mod tests {
         // Subcase 2: anchor header number mismatch vs manifest.finalized_number
         {
             let store = Arc::new(MemObjectStore::new());
-            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+            export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
 
             let m_obj = store.get_object(crate::packs::MANIFEST_KEY).unwrap();
             let mut manifest: Manifest = serde_json::from_slice(&m_obj.bytes).unwrap();
@@ -2978,8 +2945,7 @@ mod tests {
                 .put_object(crate::packs::MANIFEST_KEY, serde_json::to_vec(&manifest).unwrap())
                 .unwrap();
 
-            let err =
-                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
+            let err = verify_snapshot(Arc::clone(&store), test_config(), None).unwrap_err();
             assert!(
                 matches!(err, BootstrapError::InvalidSnapshot(ref msg) if msg.contains("anchor header number")),
                 "expected InvalidSnapshot for header number mismatch, got: {err:?}"
@@ -2989,7 +2955,7 @@ mod tests {
         // Subcase 3: anchor header state_root mismatch vs manifest.finalized_state_root
         {
             let store = Arc::new(MemObjectStore::new());
-            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+            export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
 
             let m_obj = store.get_object(crate::packs::MANIFEST_KEY).unwrap();
             let mut manifest: Manifest = serde_json::from_slice(&m_obj.bytes).unwrap();
@@ -2998,8 +2964,7 @@ mod tests {
                 .put_object(crate::packs::MANIFEST_KEY, serde_json::to_vec(&manifest).unwrap())
                 .unwrap();
 
-            let err =
-                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
+            let err = verify_snapshot(Arc::clone(&store), test_config(), None).unwrap_err();
             assert!(
                 matches!(err, BootstrapError::StateRootMismatch { expected, actual }
                     if expected == src.state_root() && actual == B256::repeat_byte(0x77)),
@@ -3007,22 +2972,21 @@ mod tests {
             );
         }
 
-        // Subcase 4: missing ContractMeta in checkpoint for a contract with non-empty storage
+        // Subcase 4: missing ContractMeta in checkpoint for a split contract with non-empty storage
         {
             let store = Arc::new(MemObjectStore::new());
-            export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+            export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
 
             let ps = PackStore::recover_sparse(Arc::clone(&store), test_config()).unwrap();
             let ckpt_seq = ps.manifest().latest_checkpoint_seq.unwrap();
             let ckpt_key = checkpoint_key(ckpt_seq);
             let ckpt_obj = store.get_object(&ckpt_key).unwrap();
-            let mut ckpt = decode_checkpoint(&ckpt_obj.bytes, ckpt_seq).unwrap();
-            ckpt.contract_meta.retain(|&(owner, _)| owner != d0_owner);
-            let reencoded = encode_checkpoint(&ckpt, 1).unwrap();
+            let mut snap = decode_checkpoint_snapshot_bytes(&ckpt_obj.bytes, ckpt_seq).unwrap();
+            snap.remove_contract_meta(&d1_owner);
+            let reencoded = encode_checkpoint_snapshot_bytes(ckpt_seq, &snap, 1).unwrap();
             store.put_object(&ckpt_key, reencoded).unwrap();
 
-            let err =
-                verify_snapshot(Arc::clone(&store), test_config(), false, None).unwrap_err();
+            let err = verify_snapshot(Arc::clone(&store), test_config(), None).unwrap_err();
             assert!(
                 matches!(err, BootstrapError::InvalidSnapshot(ref msg) if msg.contains("missing ContractMeta")),
                 "expected InvalidSnapshot for missing ContractMeta, got: {err:?}"
@@ -3039,7 +3003,7 @@ mod tests {
         src.set_state_root(wrong_root);
 
         let store = Arc::new(MemObjectStore::new());
-        let err = export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap_err();
+        let err = export_snapshot(Arc::clone(&store), test_config(), &src).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -3056,7 +3020,7 @@ mod tests {
     fn export_preflight_fails_fast_when_manifest_already_exists() {
         let (src, _, _, _, _, _) = rich_snapshot();
         let store = Arc::new(MemObjectStore::new());
-        export_snapshot(Arc::clone(&store), test_config(), &src, false).unwrap();
+        export_snapshot(Arc::clone(&store), test_config(), &src).unwrap();
 
         let puts_before = store.put_count.load(Ordering::Relaxed);
         let keys_before = store.keys();
@@ -3064,7 +3028,7 @@ mod tests {
         // Re-running export against a bucket that already has manifest.json must
         // fail immediately without uploading any staged packs (even with tiny pack target).
         let err =
-            export_snapshot_with_pack_target(Arc::clone(&store), test_config(), &src, false, 64)
+            export_snapshot_with_pack_target(Arc::clone(&store), test_config(), &src, 64)
                 .unwrap_err();
         assert!(
             matches!(err, BootstrapError::Store(StoreError::PreconditionFailed(_))),

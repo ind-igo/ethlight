@@ -180,7 +180,7 @@ pub struct StateConfig {
 
 impl Default for StateConfig {
     fn default() -> Self {
-        Self { retention_blocks: 256, max_unfinalized_blocks: 512 }
+        Self { retention_blocks: 64, max_unfinalized_blocks: 512 }
     }
 }
 

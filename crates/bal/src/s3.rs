@@ -382,165 +382,6 @@ pub fn sha256_file_hex(path: &Path) -> Result<(String, u64), StoreError> {
     }
 }
 
-/// Minimal pure-Rust RFC 1321 MD5 hasher for S3/R2 single-part `ETag` verification
-/// on large (`> 1 MiB`) 412-after-retry self-commit recovery (zero extra dependencies).
-struct Md5 {
-    state: [u32; 4],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bytes: u64,
-}
-
-impl Md5 {
-    fn new() -> Self {
-        Self {
-            state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    fn compress(state: &mut [u32; 4], block: &[u8; 64]) {
-        const S: [u32; 64] = [
-            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-            5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-            4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-        ];
-        const K: [u32; 64] = [
-            0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee,
-            0xf57c_0faf, 0x4787_c62a, 0xa830_4613, 0xfd46_9501,
-            0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be,
-            0x6b90_1122, 0xfd98_7193, 0xa679_438e, 0x49b4_0821,
-            0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa,
-            0xd62f_105d, 0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8,
-            0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
-            0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a,
-            0xfffa_3942, 0x8771_f681, 0x6d9d_6122, 0xfde5_380c,
-            0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70,
-            0x289b_7ec6, 0xeaa1_27fa, 0xd4ef_3085, 0x0488_1d05,
-            0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665,
-            0xf429_2244, 0x432a_ff97, 0xab94_23a7, 0xfc93_a039,
-            0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
-            0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1,
-            0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb, 0xeb86_d391,
-        ];
-
-        let mut m = [0u32; 16];
-        for (i, word) in m.iter_mut().enumerate() {
-            let o = i * 4;
-            *word = u32::from_le_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
-        }
-
-        let [mut a, mut b, mut c, mut d] = *state;
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | (!b & d), i),
-                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let next_b = b.wrapping_add(
-                a.wrapping_add(f)
-                    .wrapping_add(K[i])
-                    .wrapping_add(m[g])
-                    .rotate_left(S[i]),
-            );
-            a = d;
-            d = c;
-            c = b;
-            b = next_b;
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                Self::compress(&mut self.state, &self.buf);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let block: &[u8; 64] = data[..64].try_into().expect("slice len >= 64");
-            Self::compress(&mut self.state, block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    fn finalize(mut self) -> [u8; 16] {
-        let bit_len = self.total_bytes.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
-            Self::compress(&mut self.state, &self.buf);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bit_len.to_le_bytes());
-        Self::compress(&mut self.state, &self.buf);
-
-        let mut out = [0u8; 16];
-        for (i, w) in self.state.iter().enumerate() {
-            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
-        }
-        out
-    }
-}
-
-/// Compute lowercase hex RFC 1321 MD5 of `data`.
-pub fn md5_hex(data: &[u8]) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
-}
-
-/// Compute lowercase hex RFC 1321 MD5 of a file on disk using streaming 64 KiB chunks.
-pub fn md5_file_hex(path: &Path) -> Result<(String, u64), StoreError> {
-    let mut file = File::open(path)
-        .map_err(|e| StoreError::Backend(format!("open {} for md5: {e}", path.display())))?;
-    let mut hasher = Md5::new();
-    let mut buf = [0u8; STREAM_IO_CHUNK_BYTES];
-    let mut total = 0u64;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| StoreError::Backend(format!("read {} for md5: {e}", path.display())))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-    Ok((hex::encode(hasher.finalize()), total))
-}
-
-fn etag_matches_md5(etag: &str, expected_md5_hex: &str) -> bool {
-    let trimmed = etag.trim();
-    if trimmed.starts_with("W/") || trimmed.starts_with("w/") {
-        return false;
-    }
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(trimmed);
-    unquoted.len() == 32 && unquoted.eq_ignore_ascii_case(expected_md5_hex)
-}
-
 /// AWS SigV4 RFC 3986 percent-encoding.
 ///
 /// Leaves unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`) intact.
@@ -1446,38 +1287,9 @@ impl S3ObjectStore {
             )));
         }
 
-        // Large payload (> 1 MiB): verify via HEAD Content-Length + RFC 1321 MD5 ETag
-        // so recovering a 1 GiB pack/checkpoint costs zero download bandwidth.
-        let local_md5 = match payload {
-            PutPayload::Bytes(b) => md5_hex(b),
-            PutPayload::File(path, _) => {
-                let (digest, actual_len) = md5_file_hex(path)?;
-                if actual_len != local_len {
-                    return Err(StoreError::Backend(format!(
-                        "file {} changed size during PUT verification ({local_len} -> {actual_len})",
-                        path.display()
-                    )));
-                }
-                digest
-            }
-        };
-        let (remote_len, remote_etag) = self.head_metadata(key).map_err(|e| {
-            StoreError::Backend(format!(
-                "conditional PUT 412 after retry on {key} ({orig_detail}); HEAD verification failed: {e}"
-            ))
-        })?;
-        if remote_len == local_len && etag_matches_md5(&remote_etag, &local_md5) {
-            debug!(
-                key,
-                etag = %remote_etag,
-                len = remote_len,
-                "recovered landed large If-None-Match PUT via HEAD MD5 ETag"
-            );
-            return Ok(remote_etag);
-        }
-        Err(StoreError::PreconditionFailed(format!(
-            "{orig_detail} (remote HEAD len={remote_len} etag={remote_etag} did not match local len={local_len} md5={local_md5})"
-        )))
+        // Large `.pack` / `.ckpt` payloads (`> 1 MiB`) allocate fresh slots via
+        // `PackStore::probe_free_pack_id` / `probe_free_seq` on `PreconditionFailed`.
+        Err(StoreError::PreconditionFailed(orig_detail.to_owned()))
     }
 }
 
@@ -2521,44 +2333,6 @@ mod tests {
     }
 
     #[test]
-    fn rfc1321_md5_vectors_and_etag_matching() {
-        // Official RFC 1321 §A.5 test vectors.
-        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
-        assert_eq!(md5_hex(b"a"), "0cc175b9c0f1b6a831c399e269772661");
-        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(md5_hex(b"message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
-        assert_eq!(
-            md5_hex(b"abcdefghijklmnopqrstuvwxyz"),
-            "c3fcd3d76192e4007dfb496cca67e13b"
-        );
-        assert_eq!(
-            md5_hex(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),
-            "d174ab98d277d9f5a5611c2c9f419d9f"
-        );
-        assert_eq!(
-            md5_hex(b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"),
-            "57edf4a22be3c955ac49da2e2107b67a"
-        );
-
-        // Streaming file MD5 across multiple 64 KiB chunks matches in-memory md5_hex.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("chunked.bin");
-        let data: Vec<u8> = (0..(150 * 1024 + 37)).map(|i| ((i * 31) & 0xff) as u8).collect();
-        std::fs::write(&path, &data).unwrap();
-        let (file_md5, file_len) = md5_file_hex(&path).unwrap();
-        assert_eq!(file_len, data.len() as u64);
-        assert_eq!(file_md5, md5_hex(&data));
-
-        let digest = "900150983cd24fb0d6963f7d28e17f72";
-        assert!(etag_matches_md5(&format!("\"{digest}\""), digest));
-        assert!(etag_matches_md5(digest, digest));
-        assert!(etag_matches_md5(&format!("\"{}\"", digest.to_uppercase()), digest));
-        assert!(!etag_matches_md5(&format!("W/\"{digest}\""), digest));
-        assert!(!etag_matches_md5(&format!("\"{digest}-2\""), digest));
-        assert!(!etag_matches_md5("", digest));
-    }
-
-    #[test]
     fn body_timeout_scales_with_payload_and_is_bounded() {
         // Minimum baseline of 30s even when timeout_secs < 30.
         assert_eq!(compute_body_timeout(5, 0), Duration::from_secs(30));
@@ -2587,13 +2361,12 @@ mod tests {
     }
 
     #[test]
-    fn put_conditional_recovers_landed_write_on_412_after_retry() {
+    fn put_conditional_recovers_landed_small_write_on_412_after_retry() {
         #[derive(Default)]
         struct Retry412State {
             objects: HashMap<String, (Vec<u8>, String)>,
             put_attempts: HashMap<String, usize>,
             get_calls: usize,
-            head_calls: usize,
         }
 
         struct Retry412Mock {
@@ -2610,6 +2383,10 @@ mod tests {
                 b = b.header(*k, *v);
             }
             b.body(ureq::Body::builder().data(body)).unwrap()
+        }
+
+        fn mock_etag(body: &[u8]) -> String {
+            format!("\"{}\"", hex::encode(blake3::hash(body).as_bytes()))
         }
 
         impl ureq::middleware::Middleware for Retry412Mock {
@@ -2631,35 +2408,21 @@ mod tests {
                         *attempt += 1;
                         let n = *attempt;
 
-                        // Scenario A & C: attempt 1 ACTUALLY commits the object, then response is lost (Timeout)!
-                        if (path.ends_with("/small-landed")
-                            || path.ends_with("/large-landed")
-                            || path.ends_with("/large-file-landed"))
+                        if (path.ends_with("/small-landed") || path.ends_with("/large-landed"))
                             && n == 1
                         {
-                            let etag = format!("\"{}\"", md5_hex(&body));
+                            let etag = mock_etag(&body);
                             g.objects.insert(path, (body, etag));
                             return Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse));
                         }
 
-                        // Scenario B: attempt 1 times out WITHOUT committing, and another writer lands different bytes.
                         if path.ends_with("/small-other-writer") && n == 1 {
                             let other = b"written-by-another-process".to_vec();
-                            let etag = format!("\"{}\"", md5_hex(&other));
+                            let etag = mock_etag(&other);
                             g.objects.insert(path, (other, etag));
                             return Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse));
                         }
 
-                        // Scenario D: large object times out on attempt 1, another writer commits same length but different bytes.
-                        if path.ends_with("/large-other-writer") && n == 1 {
-                            let mut other = body.clone();
-                            other[0] ^= 0xff;
-                            let etag = format!("\"{}\"", md5_hex(&other));
-                            g.objects.insert(path, (other, etag));
-                            return Err(ureq::Error::Timeout(ureq::Timeout::RecvResponse));
-                        }
-
-                        // Standard If-None-Match: * handling.
                         if parts
                             .headers
                             .get("if-none-match")
@@ -2670,7 +2433,7 @@ mod tests {
                             return Ok(build_resp(412, &[], b"PreconditionFailed".to_vec()));
                         }
 
-                        let etag = format!("\"{}\"", md5_hex(&body));
+                        let etag = mock_etag(&body);
                         g.objects.insert(path, (body, etag.clone()));
                         Ok(build_resp(200, &[("ETag", etag.as_str())], Vec::new()))
                     }
@@ -2679,20 +2442,6 @@ mod tests {
                         match g.objects.get(&path) {
                             Some((data, etag)) => {
                                 Ok(build_resp(200, &[("ETag", etag.as_str())], data.clone()))
-                            }
-                            None => Ok(build_resp(404, &[], Vec::new())),
-                        }
-                    }
-                    "HEAD" => {
-                        g.head_calls += 1;
-                        match g.objects.get(&path) {
-                            Some((data, etag)) => {
-                                let len_s = data.len().to_string();
-                                Ok(build_resp(
-                                    200,
-                                    &[("Content-Length", len_s.as_str()), ("ETag", etag.as_str())],
-                                    Vec::new(),
-                                ))
                             }
                             None => Ok(build_resp(404, &[], Vec::new())),
                         }
@@ -2721,9 +2470,9 @@ mod tests {
         .with_max_retries(2);
         let store = S3ObjectStore::with_agent(cfg, agent).unwrap();
 
-        // 1. Small body (<= 1 MiB) landed on attempt 1 then timed out -> attempt 2 gets 412 -> GET-verified Ok!
+        // 1. Small body (<= 1 MiB, e.g. manifest.json) landed on attempt 1 then timed out -> GET-verified Ok!
         let small = b"small-pack-manifest-v1".to_vec();
-        let expected_small_etag = format!("\"{}\"", md5_hex(&small));
+        let expected_small_etag = mock_etag(&small);
         let etag = store
             .put_conditional("small-landed", small.clone(), None)
             .expect("should recover landed small write after timeout + 412");
@@ -2732,7 +2481,7 @@ mod tests {
 
         // 2. Immediate 412 on attempt 1 (retried == false) MUST still fail even if bytes are identical!
         assert!(matches!(
-            store.put_conditional("small-landed", small.clone(), None),
+            store.put_conditional("small-landed", small, None),
             Err(StoreError::PreconditionFailed(_))
         ));
 
@@ -2742,37 +2491,13 @@ mod tests {
             Err(StoreError::PreconditionFailed(_))
         ));
 
-        // 4. Large body (> 1 MiB) landed on attempt 1 -> attempt 2 gets 412 -> HEAD MD5-verified Ok with ZERO GETs!
+        // 4. Large body (> 1 MiB) surfaces PreconditionFailed without downloading body so PackStore probes next slot!
         let large: Vec<u8> = (0..(1024 * 1024 + 4096)).map(|i| (i % 251) as u8).collect();
-        let expected_large_etag = format!("\"{}\"", md5_hex(&large));
         let gets_before = state.lock().unwrap().get_calls;
-        let heads_before = state.lock().unwrap().head_calls;
-        let large_etag = store
-            .put_conditional("large-landed", large.clone(), None)
-            .expect("should recover landed large write via HEAD MD5 ETag");
-        assert_eq!(large_etag, expected_large_etag);
-        assert_eq!(
-            state.lock().unwrap().get_calls,
-            gets_before,
-            "large payload recovery must not download object body"
-        );
-        assert_eq!(state.lock().unwrap().head_calls, heads_before + 1);
-
-        // 5. Large file via `put_conditional_from_file` -> HEAD MD5-verified Ok with ZERO GETs!
-        let dir = tempfile::tempdir().unwrap();
-        let large_path = dir.path().join("pack.bin");
-        std::fs::write(&large_path, &large).unwrap();
-        let file_etag = store
-            .put_conditional_from_file("large-file-landed", &large_path, None)
-            .expect("should recover landed large file PUT via HEAD MD5 ETag");
-        assert_eq!(file_etag, expected_large_etag);
-        assert_eq!(state.lock().unwrap().get_calls, gets_before);
-        assert_eq!(state.lock().unwrap().head_calls, heads_before + 2);
-
-        // 6. Large body where another writer landed same-length different bytes -> MUST fail PreconditionFailed!
         assert!(matches!(
-            store.put_conditional("large-other-writer", large, None),
+            store.put_conditional("large-landed", large, None),
             Err(StoreError::PreconditionFailed(_))
         ));
+        assert_eq!(state.lock().unwrap().get_calls, gets_before);
     }
 }
