@@ -311,6 +311,8 @@ pub struct HealthMetrics {
     #[serde(default)]
     pub r2_bytes: u64,
     #[serde(default)]
+    pub sse_connected: bool,
+    #[serde(default)]
     pub degraded: bool,
     #[serde(default)]
     pub halted: bool,
@@ -343,6 +345,8 @@ pub struct HealthStatus {
     pub nvme_bytes: u64,
     #[serde(default)]
     pub r2_bytes: u64,
+    #[serde(default)]
+    pub sse_connected: bool,
 }
 
 /// Shared live state manager coordinating finalized snapshots, unfinalized
@@ -1060,6 +1064,7 @@ impl<B: FinalizedBackend> NodeState<B> {
             rss_bytes,
             nvme_bytes: m.nvme_bytes,
             r2_bytes: m.r2_bytes,
+            sse_connected: m.sse_connected,
         }
     }
 }

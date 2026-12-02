@@ -239,6 +239,7 @@ pub struct ChainApplyReport {
 pub struct PollReport {
     pub finality_advanced: bool,
     pub optimistic_changed: bool,
+    pub optimistic_slot_advanced: bool,
     pub reorged_blocks: usize,
     pub applied_blocks: usize,
     pub tip_number: u64,
@@ -282,6 +283,601 @@ pub trait BeaconSource: Send + Sync {
     fn fetch_head_gloas_envelope(&self) -> Result<Option<Bytes>, IngestError> {
         Ok(None)
     }
+
+    /// Non-blocking single-attempt fetch of a speculative Gloas envelope by `block_root`
+    /// (defaults to [`Self::fetch_gloas_envelope`] for mock sources).
+    fn fetch_speculative_gloas_envelope(
+        &self,
+        block_root: B256,
+    ) -> Result<Option<Bytes>, IngestError> {
+        self.fetch_gloas_envelope(block_root)
+    }
+}
+
+/// Beacon SSE topics requested on Gloas-capable endpoints (`execution_payload`
+/// fires the instant a builder's `ExecutionPayloadEnvelope` + BAL is imported).
+const SSE_TOPICS_GLOAS: &str =
+    "head,execution_payload,light_client_optimistic_update,light_client_finality_update";
+
+/// Fallback Beacon SSE topics for pre-Gloas endpoints that return HTTP 400 on
+/// unknown topic `execution_payload`.
+const SSE_TOPICS_BASE: &str =
+    "head,light_client_optimistic_update,light_client_finality_update";
+
+/// Default per-read idle timeout on Beacon SSE streams (~3.75 slots). Detects
+/// half-open TCP drops even when no RST/FIN arrives.
+const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Maximum wall-clock duration an open SSE stream may go without delivering a
+/// parsed beacon event (~4 slots), preventing keepalive-only (`:`) streams from
+/// holding the connection indefinitely without rotating to a healthy upstream.
+const DEFAULT_SSE_MAX_EVENT_IDLE: Duration = Duration::from_secs(48);
+
+/// Maximum bytes buffered for a single SSE line before tainting & draining the frame.
+const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+
+/// Maximum accumulated `data:` payload bytes accepted for a single SSE event.
+const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+
+/// Parsed event received from `/eth/v1/events`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BeaconSseEvent {
+    /// `event: head` — new canonical beacon block `(slot, beacon_block_root)`.
+    Head { slot: u64, block_root: B256 },
+    /// `event: execution_payload` — Gloas `ExecutionPayloadEnvelope` imported into hot DB.
+    ExecutionPayload {
+        slot: u64,
+        block_root: B256,
+        block_hash: B256,
+    },
+    /// `event: light_client_optimistic_update` — attested slot + normalized Beacon API JSON.
+    OptimisticUpdate { slot: u64, bytes: Bytes },
+    /// `event: light_client_finality_update` — finalized slot + normalized Beacon API JSON.
+    FinalityUpdate { slot: u64, bytes: Bytes },
+}
+
+/// Coalesced snapshot drained by [`Ingestor`] on each SSE wakeup.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SseBatch {
+    pub connected: bool,
+    pub latest_head: Option<(u64, B256)>,
+    pub latest_execution_payload: Option<(u64, B256, B256)>,
+    pub optimistic_update: Option<Bytes>,
+    pub finality_update: Option<Bytes>,
+}
+
+impl SseBatch {
+    pub fn has_events(&self) -> bool {
+        self.latest_head.is_some()
+            || self.latest_execution_payload.is_some()
+            || self.optimistic_update.is_some()
+            || self.finality_update.is_some()
+    }
+}
+
+#[derive(Debug, Default)]
+struct SseInbox {
+    batch: SseBatch,
+    opt_slot: u64,
+    fin_slot: u64,
+    woken: bool,
+}
+
+impl SseInbox {
+    fn has_companion_event(&self) -> bool {
+        self.batch.latest_execution_payload.is_some()
+            || self.batch.optimistic_update.is_some()
+            || self.batch.finality_update.is_some()
+    }
+}
+
+/// Bounded coalescing mailbox bridging the background Beacon SSE stream thread
+/// and [`Ingestor`].
+#[derive(Debug, Default)]
+pub struct BeaconSseMailbox {
+    inner: (Mutex<SseInbox>, Condvar),
+}
+
+impl BeaconSseMailbox {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Update live SSE connection state, waking [`Ingestor`] immediately on
+    /// disconnect so fast REST polling resumes without waiting out a 12s idle window.
+    pub fn set_connected(&self, connected: bool) {
+        let mut g = self.inner.0.lock();
+        if g.batch.connected != connected {
+            g.batch.connected = connected;
+            if !connected {
+                g.woken = true;
+            }
+            self.inner.1.notify_all();
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.inner.0.lock().batch.connected
+    }
+
+    /// Coalesce a newly parsed SSE event into the mailbox and wake [`Ingestor`].
+    ///
+    /// `Head` and `ExecutionPayload` use last-write-wins so an intra-batch reorg
+    /// to an earlier slot is honored; light-client updates keep the highest slot.
+    pub fn push(&self, event: BeaconSseEvent) {
+        let mut g = self.inner.0.lock();
+        match event {
+            BeaconSseEvent::Head { slot, block_root } => {
+                g.batch.latest_head = Some((slot, block_root));
+            }
+            BeaconSseEvent::ExecutionPayload { slot, block_root, block_hash } => {
+                g.batch.latest_execution_payload = Some((slot, block_root, block_hash));
+            }
+            BeaconSseEvent::OptimisticUpdate { slot, bytes } => {
+                if g.batch.optimistic_update.is_none() || slot >= g.opt_slot {
+                    g.opt_slot = slot;
+                    g.batch.optimistic_update = Some(bytes);
+                }
+            }
+            BeaconSseEvent::FinalityUpdate { slot, bytes } => {
+                if g.batch.finality_update.is_none() || slot >= g.fin_slot {
+                    g.fin_slot = slot;
+                    g.batch.finality_update = Some(bytes);
+                }
+            }
+        }
+        g.woken = true;
+        self.inner.1.notify_all();
+    }
+
+    /// Atomically drain all pending coalesced SSE events.
+    pub fn drain(&self) -> SseBatch {
+        let mut g = self.inner.0.lock();
+        g.woken = false;
+        g.opt_slot = 0;
+        g.fin_slot = 0;
+        SseBatch {
+            connected: g.batch.connected,
+            latest_head: g.batch.latest_head.take(),
+            latest_execution_payload: g.batch.latest_execution_payload.take(),
+            optimistic_update: g.batch.optimistic_update.take(),
+            finality_update: g.batch.finality_update.take(),
+        }
+    }
+
+    /// Wait up to `timeout` for an actionable SSE event (interruptible within
+    /// `<= 100 ms` on `shutdown`). If woken solely by `event: head`, briefly
+    /// coalesces up to `15 ms` so a companion `light_client_optimistic_update`
+    /// arriving in the next TCP segment is processed in the same cycle.
+    pub fn wait_for_wake(&self, timeout: Duration, shutdown: &AtomicBool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !shutdown.load(Ordering::Relaxed) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return self.inner.0.lock().woken;
+            }
+            let step = (deadline - now).min(Duration::from_millis(100));
+            let mut g = self.inner.0.lock();
+            if !g.woken {
+                let _ = self.inner.1.wait_for(&mut g, step);
+            }
+            if g.woken {
+                self.coalesce_companion_after_head(&mut g, shutdown);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn coalesce_companion_after_head(
+        &self,
+        g: &mut parking_lot::MutexGuard<'_, SseInbox>,
+        shutdown: &AtomicBool,
+    ) {
+        if g.batch.latest_head.is_none() || g.has_companion_event() {
+            return;
+        }
+        let until = std::time::Instant::now() + Duration::from_millis(15);
+        while !g.has_companion_event() && !shutdown.load(Ordering::Relaxed) {
+            let rem = until.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let _ = self.inner.1.wait_for(g, rem);
+        }
+    }
+}
+
+enum BoundedLine {
+    Eof,
+    Line,
+    Oversized,
+}
+
+/// Read a single `\n`-delimited SSE line into `out` capped at `max_bytes`.
+/// Per WHATWG SSE framing, an unterminated trailing line at EOF is discarded.
+/// Oversized lines drain up to `\n` without allocating and return `Oversized`.
+fn read_bounded_sse_line<R: std::io::BufRead + ?Sized>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    out.clear();
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            out.clear();
+            return Ok(BoundedLine::Eof);
+        }
+        if let Some(nl_pos) = buf.iter().position(|&b| b == b'\n') {
+            append_sse_chunk(out, &buf[..nl_pos], max_bytes, &mut oversized);
+            if !oversized && out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            reader.consume(nl_pos + 1);
+            return Ok(if oversized { BoundedLine::Oversized } else { BoundedLine::Line });
+        }
+        let len = buf.len();
+        append_sse_chunk(out, buf, max_bytes, &mut oversized);
+        reader.consume(len);
+    }
+}
+
+fn append_sse_chunk(out: &mut Vec<u8>, chunk: &[u8], max_bytes: usize, oversized: &mut bool) {
+    if *oversized {
+        return;
+    }
+    if out.len().saturating_add(chunk.len()) <= max_bytes {
+        out.extend_from_slice(chunk);
+    } else {
+        out.clear();
+        *oversized = true;
+    }
+}
+
+#[derive(Default)]
+struct SseFrameAcc {
+    event_type: String,
+    data_buf: Vec<u8>,
+    has_data: bool,
+    tainted: bool,
+}
+
+impl SseFrameAcc {
+    fn reset(&mut self) {
+        self.event_type.clear();
+        self.data_buf.clear();
+        self.has_data = false;
+        self.tainted = false;
+    }
+
+    fn taint(&mut self) {
+        self.tainted = true;
+        self.data_buf.clear();
+        self.has_data = false;
+    }
+
+    fn feed_line(&mut self, raw_line: &[u8]) -> Option<(String, Bytes)> {
+        let line = raw_line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw_line);
+        if line.is_empty() {
+            let out = if self.has_data && !self.tainted {
+                let ev = if self.event_type.is_empty() {
+                    "message".to_owned()
+                } else {
+                    std::mem::take(&mut self.event_type)
+                };
+                Some((ev, Bytes::from(std::mem::take(&mut self.data_buf))))
+            } else {
+                None
+            };
+            self.reset();
+            return out;
+        }
+        if line[0] == b':' || self.tainted {
+            return None;
+        }
+        let (field, val) = match line.iter().position(|&b| b == b':') {
+            Some(colon) => {
+                let rest = &line[colon + 1..];
+                (&line[..colon], rest.strip_prefix(b" ").unwrap_or(rest))
+            }
+            None => (line, &b""[..]),
+        };
+        match field {
+            b"event" => match std::str::from_utf8(val) {
+                Ok(s) if val.len() <= 128 => {
+                    self.event_type.clear();
+                    self.event_type.push_str(s);
+                }
+                _ => self.taint(),
+            },
+            b"data" => {
+                let extra = usize::from(self.has_data).saturating_add(val.len());
+                if self.data_buf.len().saturating_add(extra) > MAX_SSE_EVENT_BYTES {
+                    self.taint();
+                } else {
+                    if self.has_data {
+                        self.data_buf.push(b'\n');
+                    }
+                    self.data_buf.extend_from_slice(val);
+                    self.has_data = true;
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Read the next complete `(event_type, data)` frame from a `text/event-stream`
+/// reader, honoring comment heartbeats (`:`), multi-line `data:`, and strict
+/// per-line / per-event memory caps.
+pub fn read_next_sse_frame<R: std::io::BufRead + ?Sized>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+) -> std::io::Result<Option<(String, Bytes)>> {
+    read_next_sse_frame_until(reader, line_buf, None)
+}
+
+fn read_next_sse_frame_until<R: std::io::BufRead + ?Sized>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<Option<(String, Bytes)>> {
+    let mut acc = SseFrameAcc::default();
+    loop {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "beacon SSE stream exceeded max event idle timeout",
+            ));
+        }
+        match read_bounded_sse_line(reader, line_buf, MAX_SSE_LINE_BYTES)? {
+            BoundedLine::Eof => return Ok(None),
+            BoundedLine::Oversized => acc.taint(),
+            BoundedLine::Line => {
+                if let Some(frame) = acc.feed_line(line_buf) {
+                    return Ok(Some(frame));
+                }
+            }
+        }
+    }
+}
+
+fn parse_json_u64(v: &serde_json::Value) -> Option<u64> {
+    v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64())
+}
+
+fn parse_json_b256(v: &serde_json::Value) -> Option<B256> {
+    v.as_str()?.parse::<B256>().ok()
+}
+
+/// Normalize a Beacon SSE light-client update JSON payload so it always carries
+/// the top-level `{"data": ...}` envelope expected by [`ethlight_head`] and `/head/*`,
+/// returning `(slot, normalized_bytes)` and rejecting unparseable updates upfront.
+fn normalize_lc_sse_json(raw: Bytes, header_key: &str) -> Option<(u64, Bytes)> {
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let obj = v.as_object()?;
+    if let Some(inner) = obj.get("data") {
+        let slot = parse_json_u64(&inner[header_key]["beacon"]["slot"])?;
+        return Some((slot, raw));
+    }
+    if let Some(hdr) = obj.get(header_key) {
+        let slot = parse_json_u64(&hdr["beacon"]["slot"])?;
+        let wrapped = serde_json::json!({ "data": v });
+        let bytes = serde_json::to_vec(&wrapped).ok().map(Bytes::from)?;
+        return Some((slot, bytes));
+    }
+    None
+}
+
+/// Parse one `(event_type, data)` SSE frame into a typed [`BeaconSseEvent`].
+pub fn parse_beacon_sse_event(event_type: &str, data: Bytes) -> Option<BeaconSseEvent> {
+    match event_type {
+        "head" => {
+            let v: serde_json::Value = serde_json::from_slice(&data).ok()?;
+            let payload = v.get("data").unwrap_or(&v);
+            let slot = parse_json_u64(&payload["slot"])?;
+            let block_root = parse_json_b256(&payload["block"])?;
+            Some(BeaconSseEvent::Head { slot, block_root })
+        }
+        "execution_payload" => {
+            let v: serde_json::Value = serde_json::from_slice(&data).ok()?;
+            let payload = v.get("data").unwrap_or(&v);
+            let slot = parse_json_u64(&payload["slot"])?;
+            let block_root = parse_json_b256(&payload["block_root"])?;
+            let block_hash = parse_json_b256(&payload["block_hash"])?;
+            Some(BeaconSseEvent::ExecutionPayload { slot, block_root, block_hash })
+        }
+        "light_client_optimistic_update" => normalize_lc_sse_json(data, "attested_header")
+            .map(|(slot, bytes)| BeaconSseEvent::OptimisticUpdate { slot, bytes }),
+        "light_client_finality_update" => normalize_lc_sse_json(data, "finalized_header")
+            .map(|(slot, bytes)| BeaconSseEvent::FinalityUpdate { slot, bytes }),
+        _ => None,
+    }
+}
+
+/// Strip userinfo, path, and query parameters from a beacon URL so SSE logs
+/// show `scheme://host[:port]` without leaking embedded API keys.
+fn redact_beacon_origin(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "<beacon>".to_owned();
+    };
+    let after_userinfo = rest.rsplit_once('@').map_or(rest, |(_, r)| r);
+    let host_port = after_userinfo.split(['/', '?', '#']).next().unwrap_or("");
+    if host_port.is_empty() {
+        "<beacon>".to_owned()
+    } else {
+        format!("{scheme}://{host_port}")
+    }
+}
+
+fn is_event_stream_content_type(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else {
+        return false;
+    };
+    let media = ct.split(';').next().unwrap_or("").trim();
+    media.eq_ignore_ascii_case("text/event-stream")
+}
+
+fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
+    let deadline = std::time::Instant::now() + dur;
+    while !stop.load(Ordering::Relaxed) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+    }
+}
+
+/// Transport-agnostic multi-endpoint SSE connection manager.
+///
+/// `connect` attempts `GET sse_url`: if `(200..300)` + `text/event-stream`, it
+/// invokes `stream_fn(&mut buf_reader)` and returns `Some((status, true))`;
+/// otherwise returns `Some((status, is_sse))` or `None` on transport error.
+fn run_sse_loop<F>(
+    urls: &[String],
+    preferred_url: &AtomicUsize,
+    stop: &AtomicBool,
+    mailbox: &BeaconSseMailbox,
+    healthy_reconnect_pause: Duration,
+    max_event_idle: Duration,
+    mut connect: F,
+) where
+    F: FnMut(&str, &mut dyn FnMut(&mut dyn std::io::BufRead)) -> Option<(u16, bool)>,
+{
+    if urls.is_empty() || urls.iter().all(|u| u.is_empty()) {
+        return;
+    }
+    let mut no_exec_payload_topic = vec![false; urls.len()];
+    let mut start_idx = 0usize;
+    let mut sweep_failures = 0u32;
+    let mut line_buf = Vec::with_capacity(4096);
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut had_healthy_session = false;
+
+        for offset in 0..urls.len() {
+            if stop.load(Ordering::Relaxed) {
+                mailbox.set_connected(false);
+                return;
+            }
+            let idx = (start_idx + offset) % urls.len();
+            let base = &urls[idx];
+            if base.is_empty() {
+                continue;
+            }
+
+            let redacted = redact_beacon_origin(base);
+            let mut streamed = false;
+            let mut events_received = 0u64;
+            let mut connected_at = std::time::Instant::now();
+
+            for attempt_topics in 0..2 {
+                let topics = if no_exec_payload_topic[idx] {
+                    SSE_TOPICS_BASE
+                } else {
+                    SSE_TOPICS_GLOAS
+                };
+                let sse_url = format!("{base}/eth/v1/events?topics={topics}");
+                let gloas_active = !no_exec_payload_topic[idx];
+
+                let outcome = connect(&sse_url, &mut |reader| {
+                    streamed = true;
+                    connected_at = std::time::Instant::now();
+                    preferred_url.store(idx, Ordering::Relaxed);
+                    mailbox.set_connected(true);
+                    tracing::info!(
+                        endpoint = %redacted,
+                        gloas_payload_topic = gloas_active,
+                        "connected to beacon SSE stream"
+                    );
+                    let mut idle_deadline = std::time::Instant::now() + max_event_idle;
+                    while !stop.load(Ordering::Relaxed) {
+                        match read_next_sse_frame_until(reader, &mut line_buf, Some(idle_deadline))
+                        {
+                            Ok(Some((event_type, data))) => {
+                                if let Some(ev) = parse_beacon_sse_event(&event_type, data) {
+                                    events_received = events_received.saturating_add(1);
+                                    idle_deadline = std::time::Instant::now() + max_event_idle;
+                                    mailbox.push(ev);
+                                }
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                });
+
+                match outcome {
+                    Some((400, _)) if !no_exec_payload_topic[idx] && attempt_topics == 0 => {
+                        tracing::debug!(endpoint = %redacted, "beacon SSE returned 400 for Gloas topics; retrying with base topics");
+                        no_exec_payload_topic[idx] = true;
+                        continue;
+                    }
+                    Some((status, false)) => {
+                        tracing::debug!(endpoint = %redacted, status, "skipping beacon endpoint that rejected SSE stream");
+                        break;
+                    }
+                    None => {
+                        tracing::debug!(endpoint = %redacted, "beacon SSE connection attempt failed");
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+
+            if !streamed {
+                continue;
+            }
+
+            mailbox.set_connected(false);
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+
+            let uptime = connected_at.elapsed();
+            tracing::info!(
+                endpoint = %redacted,
+                events = events_received,
+                uptime_ms = uptime.as_millis() as u64,
+                "beacon SSE stream disconnected"
+            );
+
+            // Treat a session as healthy ONLY when it actually delivered >= 1 beacon event.
+            if events_received > 0 {
+                had_healthy_session = true;
+                start_idx = idx;
+                if uptime >= Duration::from_secs(5)
+                    || healthy_reconnect_pause < Duration::from_millis(50)
+                {
+                    sweep_failures = 0;
+                    sleep_interruptible(stop, healthy_reconnect_pause);
+                } else {
+                    let backoff_ms =
+                        500u64.saturating_mul(1u64 << sweep_failures.min(4)).min(8_000);
+                    sweep_failures = sweep_failures.saturating_add(1);
+                    sleep_interruptible(stop, Duration::from_millis(backoff_ms));
+                }
+                break;
+            }
+        }
+
+        if !had_healthy_session && !stop.load(Ordering::Relaxed) {
+            no_exec_payload_topic.fill(false);
+            let backoff_ms = 500u64.saturating_mul(1u64 << sweep_failures.min(4)).min(8_000);
+            tracing::warn!(
+                backoff_ms,
+                endpoints = urls.len(),
+                "no beacon endpoint provided an active SSE stream; falling back to REST polling and retrying"
+            );
+            sweep_failures = sweep_failures.saturating_add(1);
+            start_idx = (start_idx + 1) % urls.len();
+            sleep_interruptible(stop, Duration::from_millis(backoff_ms));
+        }
+    }
+    mailbox.set_connected(false);
 }
 
 /// Synchronous HTTP [`BeaconSource`] backed by `ureq = "3"`.
@@ -294,6 +890,7 @@ pub struct HttpBeaconSource {
     timeout: Duration,
     agent: ureq::Agent,
     fast_agent: ureq::Agent,
+    preferred_url: Arc<AtomicUsize>,
 }
 
 impl HttpBeaconSource {
@@ -319,7 +916,13 @@ impl HttpBeaconSource {
             .timeout_global(Some(Duration::from_secs(3).min(timeout)))
             .build()
             .into();
-        Self { base_urls, timeout, agent, fast_agent }
+        Self {
+            base_urls,
+            timeout,
+            agent,
+            fast_agent,
+            preferred_url: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     /// Create a new HTTP beacon client with a sensible 15-second timeout.
@@ -343,66 +946,74 @@ impl HttpBeaconSource {
         )
     }
 
-    /// Spawn a background SSE listener against `/eth/v1/events` on the primary
-    /// beacon URL so new blocks and optimistic updates wake the ingest loop immediately.
-    pub fn spawn_sse_wakeup(
+    /// Spawn a background Beacon SSE listener against `/eth/v1/events` across
+    /// configured `--beacon` endpoints, streaming `head`, `execution_payload`,
+    /// `light_client_optimistic_update`, and `light_client_finality_update`
+    /// directly into `mailbox`.
+    pub fn spawn_sse_listener(
         &self,
         stop: Arc<AtomicBool>,
-        wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        mailbox: Arc<BeaconSseMailbox>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        self.spawn_sse_listener_with_timeouts(
+            stop,
+            mailbox,
+            DEFAULT_SSE_READ_TIMEOUT,
+            DEFAULT_SSE_MAX_EVENT_IDLE,
+        )
+    }
+
+    fn spawn_sse_listener_with_timeouts(
+        &self,
+        stop: Arc<AtomicBool>,
+        mailbox: Arc<BeaconSseMailbox>,
+        read_timeout: Duration,
+        max_event_idle: Duration,
     ) -> std::io::Result<std::thread::JoinHandle<()>> {
         let urls = self.base_urls.clone();
+        let preferred_url = Arc::clone(&self.preferred_url);
         std::thread::Builder::new()
             .name("ethlight-beacon-sse".into())
             .spawn(move || {
-                use std::io::{BufRead, BufReader, Read};
                 let sse_agent: ureq::Agent = ureq::Agent::config_builder()
                     .http_status_as_error(false)
-                    .timeout_connect(Some(Duration::from_secs(10)))
+                    .timeout_connect(Some(
+                        Duration::from_secs(10).min(read_timeout.max(Duration::from_millis(200))),
+                    ))
+                    .timeout_recv_response(Some(
+                        Duration::from_secs(15).min(read_timeout.max(Duration::from_millis(200))),
+                    ))
+                    .timeout_per_read(Some(read_timeout))
                     .build()
                     .into();
-                let mut url_idx = 0usize;
-                while !stop.load(Ordering::Relaxed) {
-                    let base = &urls[url_idx % urls.len()];
-                    if base.is_empty() {
-                        break;
-                    }
-                    let sse_url =
-                        format!("{base}/eth/v1/events?topics=head,light_client_optimistic_update");
-                    if let Ok(mut res) = sse_agent
-                        .get(&sse_url)
-                        .header("Accept", "text/event-stream")
-                        .call()
-                    {
-                        if (200..300).contains(&res.status().as_u16()) {
-                            let mut reader = BufReader::new(res.body_mut().as_reader());
-                            let mut line = String::new();
-                            while !stop.load(Ordering::Relaxed) {
-                                line.clear();
-                                match (&mut reader).take(65_536).read_line(&mut line) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {
-                                        if let Some(ev) = line.strip_prefix("event:") {
-                                            let is_head = ev.trim() == "head";
-                                            let mut g = wake.0.lock();
-                                            g.0 = true;
-                                            if is_head {
-                                                g.1 = true;
-                                            }
-                                            wake.1.notify_all();
-                                        }
-                                    }
-                                }
-                            }
+
+                run_sse_loop(
+                    &urls,
+                    &preferred_url,
+                    &stop,
+                    &mailbox,
+                    Duration::from_millis(250),
+                    max_event_idle,
+                    |sse_url, stream_fn| {
+                        let mut res = sse_agent
+                            .get(sse_url)
+                            .header("Accept", "text/event-stream")
+                            .header("Cache-Control", "no-store")
+                            .call()
+                            .ok()?;
+                        let status = res.status().as_u16();
+                        let is_sse = is_event_stream_content_type(
+                            res.headers()
+                                .get("content-type")
+                                .and_then(|v| v.to_str().ok()),
+                        );
+                        if (200..300).contains(&status) && is_sse {
+                            let mut reader = std::io::BufReader::new(res.body_mut().as_reader());
+                            stream_fn(&mut reader);
                         }
-                    }
-                    url_idx = url_idx.wrapping_add(1);
-                    for _ in 0..20 {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                }
+                        Some((status, is_sse))
+                    },
+                );
             })
     }
 
@@ -424,14 +1035,21 @@ impl HttpBeaconSource {
     }
 
     /// Fast single-attempt GET (no retries or sleeps) for speculative head & HTTP miss resolvers.
+    /// Starts at `preferred_url` so SSE-triggered envelope fetches hit the active SSE upstream first.
     fn get_optional_bytes_fast(
         &self,
         path: &str,
         try_all_urls: bool,
     ) -> Result<Option<Bytes>, IngestError> {
-        let count = if try_all_urls { self.base_urls.len() } else { 1 };
+        let total = self.base_urls.len();
+        if total == 0 {
+            return Ok(None);
+        }
+        let count = if try_all_urls { total } else { 1 };
+        let start = self.preferred_url.load(Ordering::Relaxed) % total;
         let mut last_err: Option<IngestError> = None;
-        for base in self.base_urls.iter().take(count) {
+        for offset in 0..count {
+            let base = &self.base_urls[(start + offset) % total];
             let url = format!("{base}{path}");
             match self.fast_agent.get(&url).header("Accept", "application/json").call() {
                 Ok(mut res) => {
@@ -574,6 +1192,16 @@ impl BeaconSource for HttpBeaconSource {
 
     fn fetch_head_gloas_envelope(&self) -> Result<Option<Bytes>, IngestError> {
         self.get_optional_bytes_fast("/eth/v1/beacon/execution_payload_envelopes/head", false)
+    }
+
+    fn fetch_speculative_gloas_envelope(
+        &self,
+        block_root: B256,
+    ) -> Result<Option<Bytes>, IngestError> {
+        self.get_optional_bytes_fast(
+            &format!("/eth/v1/beacon/execution_payload_envelopes/{block_root:#x}"),
+            false,
+        )
     }
 
     fn fetch_parent_beacon_root(&self, block_root: B256) -> Result<Option<B256>, IngestError> {
@@ -1729,6 +2357,8 @@ pub struct Ingestor<S: ObjectStore, C: BeaconSource, H: HeadTracker = HeadState>
     last_head_tip_hash: Option<B256>,
     /// Bounded LRU of rejected speculative head hashes so invalid upstream tips are never re-applied.
     rejected_speculative_hashes: VecDeque<B256>,
+    /// True when the background Beacon SSE listener currently holds an active `text/event-stream`.
+    sse_connected: bool,
     /// Optional callback invoked synchronously whenever a newly verified `/head/finality` JSON is published.
     on_finality: Option<Box<dyn FnMut(&[u8]) + Send>>,
 }
@@ -1790,6 +2420,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             last_head_envelope_bytes: None,
             last_head_tip_hash: None,
             rejected_speculative_hashes: VecDeque::with_capacity(32),
+            sse_connected: false,
             on_finality: None,
         }
     }
@@ -2117,7 +2748,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         )))
     }
 
-    /// Execute one live beacon poll cycle:
+    /// Execute one full REST beacon poll cycle:
     /// 1. Fetch & verify finality + optimistic updates (syncing & populating
     ///    `/head/updates/<period>`) and cache `/head/finality` & `/head/optimistic`.
     /// 2. Sync execution chain to `head.selected()` — via backward walk for
@@ -2128,12 +2759,61 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
     ///    `pending_finalized_count >= config.packs.epoch_flush_blocks`.
     /// 5. Refresh `/healthz` metrics on `NodeState`.
     pub fn poll_once(&mut self, now_unix: Option<u64>) -> Result<PollReport, IngestError> {
-        let mut report = PollReport::default();
+        self.drive_cycle(CycleInput::full_rest_poll(), now_unix)
+            .map(|(report, _, _)| report)
+    }
 
-        // 1a. Fetch & verify finality update (pulling sync-committee period updates if needed).
-        // Skip redundant BLS re-verification when the response is byte-identical to the last verified bytes.
-        let finality_bytes = self.beacon.fetch_finality_update()?;
+    /// Execute one event-driven SSE ingest cycle using a drained [`SseBatch`],
+    /// consuming pushed `light_client_optimistic_update` / `light_client_finality_update`
+    /// payloads directly from memory and fetching Gloas `ExecutionPayloadEnvelope`s
+    /// by exact `beacon_block_root` without redundant REST light-client round-trips.
+    pub fn step_with_sse(
+        &mut self,
+        batch: SseBatch,
+        reconcile_optimistic_rest: bool,
+        reconcile_finality_rest: bool,
+        now_unix: Option<u64>,
+    ) -> Result<PollReport, IngestError> {
+        self.step_with_sse_inner(
+            batch,
+            reconcile_optimistic_rest,
+            reconcile_finality_rest,
+            now_unix,
+        )
+        .map(|(report, _, _)| report)
+    }
+
+    fn step_with_sse_inner(
+        &mut self,
+        batch: SseBatch,
+        reconcile_optimistic_rest: bool,
+        reconcile_finality_rest: bool,
+        now_unix: Option<u64>,
+    ) -> Result<(PollReport, bool, bool), IngestError> {
+        self.sse_connected = batch.connected;
+        let cold_start = !self.period_updates_backfilled;
+        let has_sse_events = batch.has_events();
+        let input = CycleInput {
+            cold_start,
+            has_sse_events,
+            poll_finality_rest: cold_start || reconcile_finality_rest,
+            poll_optimistic_rest: cold_start || reconcile_optimistic_rest,
+            poll_speculative_head_rest: cold_start || reconcile_optimistic_rest,
+            sse_finality: batch.finality_update,
+            sse_optimistic: batch.optimistic_update,
+            sse_tip_target: batch.latest_execution_payload,
+        };
+        self.drive_cycle(input, now_unix)
+    }
+
+    fn apply_finality_bytes(
+        &mut self,
+        finality_bytes: Bytes,
+        now_unix: Option<u64>,
+        report: &mut PollReport,
+    ) -> Result<(), IngestError> {
         if self.last_finality_bytes.as_ref() != Some(&finality_bytes) {
+            let prev_opt_slot = self.head.beacon_slot();
             self.sync_period_updates_for(&finality_bytes, now_unix)?;
             let fin_adv = self
                 .head
@@ -2141,22 +2821,99 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 .map_err(IngestError::Head)?;
             self.last_finality_bytes = Some(finality_bytes.clone());
             self.unpublished_finality = Some(finality_bytes);
-            report.finality_advanced = fin_adv.finalized_advanced;
+            report.finality_advanced |= fin_adv.finalized_advanced;
+            report.optimistic_slot_advanced |= self.head.beacon_slot() > prev_opt_slot;
         }
+        Ok(())
+    }
 
-        // 1b. Fetch & verify optimistic update (skipping redundant BLS re-verification on identical bytes).
-        let opt_bytes = self.beacon.fetch_optimistic_update()?;
+    fn apply_optimistic_bytes(
+        &mut self,
+        opt_bytes: Bytes,
+        now_unix: Option<u64>,
+        report: &mut PollReport,
+    ) -> Result<(), IngestError> {
         if self.last_optimistic_bytes.as_ref() != Some(&opt_bytes) {
             self.sync_period_updates_for(&opt_bytes, now_unix)?;
+            let prev_slot = self.head.beacon_slot();
             let opt_slot = parse_optimistic_attested_slot(&opt_bytes);
-            if opt_slot.is_none_or(|s| s >= self.head.beacon_slot()) {
+            if opt_slot.is_none_or(|s| s >= prev_slot) {
                 let opt_adv = self
                     .head
                     .apply_optimistic_update(&opt_bytes, now_unix)
                     .map_err(IngestError::Head)?;
                 self.last_optimistic_bytes = Some(opt_bytes.clone());
                 self.unpublished_optimistic = Some(opt_bytes);
-                report.optimistic_changed = opt_adv.el_changed;
+                report.optimistic_changed |= opt_adv.el_changed;
+                report.optimistic_slot_advanced |= self.head.beacon_slot() > prev_slot;
+            }
+        }
+        Ok(())
+    }
+
+    fn drive_cycle(
+        &mut self,
+        mut input: CycleInput,
+        now_unix: Option<u64>,
+    ) -> Result<(PollReport, bool, bool), IngestError> {
+        let mut report = PollReport::default();
+        let mut rest_fin_ok = false;
+        let mut rest_opt_ok = false;
+
+        // 1a. Apply SSE finality update first; reconcile via REST only if needed.
+        if let Some(sse_fin) = input.sse_finality.take() {
+            let fin_slot = parse_finalized_slot(&sse_fin);
+            if fin_slot.is_none_or(|s| s >= self.head.finalized().beacon_slot) {
+                if let Err(e) = self.apply_finality_bytes(sse_fin, now_unix, &mut report) {
+                    tracing::warn!(error = %e, "ignoring invalid SSE finality update; falling back to REST");
+                    input.poll_finality_rest = true;
+                } else if report.finality_advanced && !input.cold_start {
+                    input.poll_finality_rest = false;
+                }
+            }
+        }
+        if input.poll_finality_rest {
+            match self
+                .beacon
+                .fetch_finality_update()
+                .and_then(|b| self.apply_finality_bytes(b, now_unix, &mut report))
+            {
+                Ok(()) => rest_fin_ok = true,
+                Err(e) if !input.cold_start && input.has_sse_events => {
+                    tracing::warn!(error = %e, "REST finality reconcile failed; continuing with SSE batch");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // 1b. Apply SSE optimistic update; self-heal via REST if stale or if SSE tip
+        //     advanced > 2 slots ahead of our sync-committee head without advancing LC.
+        if let Some(sse_opt) = input.sse_optimistic.take() {
+            if let Err(e) = self.apply_optimistic_bytes(sse_opt, now_unix, &mut report) {
+                tracing::warn!(error = %e, "ignoring invalid SSE optimistic update; falling back to REST");
+                input.poll_optimistic_rest = true;
+            } else if report.optimistic_slot_advanced && !input.cold_start {
+                input.poll_optimistic_rest = false;
+            }
+        }
+        if !report.optimistic_slot_advanced && !input.poll_optimistic_rest {
+            if let Some((tip_slot, _, _)) = input.sse_tip_target {
+                if tip_slot > self.head.beacon_slot().saturating_add(2) {
+                    input.poll_optimistic_rest = true;
+                }
+            }
+        }
+        if input.poll_optimistic_rest {
+            match self
+                .beacon
+                .fetch_optimistic_update()
+                .and_then(|b| self.apply_optimistic_bytes(b, now_unix, &mut report))
+            {
+                Ok(()) => rest_opt_ok = true,
+                Err(e) if !input.cold_start && input.has_sse_events => {
+                    tracing::warn!(error = %e, "REST optimistic reconcile failed; continuing with SSE batch");
+                }
+                Err(e) => return Err(e),
             }
         }
 
@@ -2224,7 +2981,17 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
 
         // 4b. Best-effort speculative tip extension (runs AFTER finality & S3 flush
         //     so unsigned tip fetches can never delay finalized commits).
-        self.try_sync_speculative_head(now_unix, &mut report);
+        if let Some((target_slot, target_root, target_hash)) = input.sse_tip_target {
+            self.try_sync_speculative_target(
+                target_slot,
+                target_root,
+                target_hash,
+                now_unix,
+                &mut report,
+            );
+        } else if input.poll_speculative_head_rest {
+            self.try_sync_speculative_head(now_unix, &mut report);
+        }
 
         // 5. Refresh `/healthz` metrics.
         self.refresh_health_metrics();
@@ -2233,7 +3000,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         report.tip_hash = after.tip_hash;
         report.finalized_number = after.finalized_number;
         report.finalized_hash = after.finalized_hash;
-        Ok(report)
+        Ok((report, rest_fin_ok, rest_opt_ok))
     }
 
     /// Unified execution catch-up from `target` back to a known ancestor in `view`:
@@ -2732,109 +3499,131 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         shutdown: Arc<AtomicBool>,
         poll_interval: Duration,
     ) -> Result<(), IngestError> {
-        self.run_loop_with_wakeup(shutdown, poll_interval, None)
+        self.run_loop_with_sse(shutdown, poll_interval, None)
     }
 
-    /// Continuous ingest loop with optional SSE `Condvar` wakeup `(woken, is_head_event)`.
-    pub fn run_loop_with_wakeup(
+    /// Continuous event-driven ingest loop driven by [`BeaconSseMailbox`] with
+    /// automatic fallback to periodic REST polling when SSE is unavailable or stale.
+    pub fn run_loop_with_sse(
         &mut self,
         shutdown: Arc<AtomicBool>,
         poll_interval: Duration,
-        wake: Option<Arc<(Mutex<(bool, bool)>, Condvar)>>,
+        sse: Option<Arc<BeaconSseMailbox>>,
     ) -> Result<(), IngestError> {
-        let mut head_followup_pending = false;
+        let mut last_fin_progress: Option<std::time::Instant> = None;
+        let mut last_opt_progress: Option<std::time::Instant> = None;
+
         while !shutdown.load(Ordering::Relaxed) {
             let now_unix = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()
                 .map(|d| d.as_secs());
-            let mut applied_this_poll = 0usize;
-            match self.poll_once(now_unix) {
-                Ok(report) => {
-                    applied_this_poll = report.applied_blocks;
-                    if self.consecutive_transient_errors > 0 {
-                        self.consecutive_transient_errors = 0;
-                        self.state.update_health_metrics(|m| {
-                            m.degraded = false;
-                        });
+
+            let cycle_res = if let Some(ref mailbox) = sse {
+                let batch = mailbox.drain();
+                let fin_reconcile_dur = if batch.connected {
+                    Duration::from_secs(96).max(poll_interval)
+                } else {
+                    poll_interval
+                };
+                let opt_reconcile_dur = if batch.connected {
+                    Duration::from_secs(16).max(poll_interval)
+                } else {
+                    poll_interval
+                };
+                let reconcile_fin =
+                    last_fin_progress.is_none_or(|t| t.elapsed() >= fin_reconcile_dur);
+                let reconcile_opt =
+                    last_opt_progress.is_none_or(|t| t.elapsed() >= opt_reconcile_dur);
+                self.step_with_sse_inner(batch, reconcile_opt, reconcile_fin, now_unix)
+            } else {
+                self.drive_cycle(CycleInput::full_rest_poll(), now_unix)
+            };
+
+            let cycle_done_at = match cycle_res {
+                Ok((report, rest_fin_ok, rest_opt_ok)) => {
+                    let done_at = std::time::Instant::now();
+                    if rest_fin_ok || report.finality_advanced {
+                        last_fin_progress = Some(done_at);
                     }
+                    if rest_opt_ok || report.optimistic_slot_advanced {
+                        last_opt_progress = Some(done_at);
+                    }
+                    self.clear_degraded_if_needed();
                     tracing::debug!(
                         tip = report.tip_number,
                         finalized = report.finalized_number,
                         applied = report.applied_blocks,
                         reorged = report.reorged_blocks,
-                        "ingest poll completed"
+                        sse = self.sse_connected,
+                        "ingest cycle completed"
                     );
+                    done_at
                 }
                 Err(err) if err.is_fatal() => {
+                    self.sse_connected = false;
                     self.state.update_health_metrics(|m| {
                         m.halted = true;
+                        m.sse_connected = false;
                     });
                     tracing::error!(%err, "fatal ingest error; halting immediately");
                     return Err(err);
                 }
                 Err(err) => {
-                    self.consecutive_transient_errors =
-                        self.consecutive_transient_errors.saturating_add(1);
-                    if matches!(err, IngestError::Store(_)) {
-                        self.s3_errors = self.s3_errors.saturating_add(1);
-                    }
-                    if self.consecutive_transient_errors >= TRANSIENT_DEGRADED_THRESHOLD {
-                        self.state.update_health_metrics(|m| {
-                            m.degraded = true;
-                        });
-                    }
-                    self.refresh_health_metrics();
-                    tracing::warn!(
-                        %err,
-                        consecutive_errors = self.consecutive_transient_errors,
-                        "transient ingest error; retrying"
-                    );
+                    self.record_transient_error(&err);
+                    std::time::Instant::now()
                 }
-            }
-
-            let wait_dur = if head_followup_pending && applied_this_poll == 0 {
-                head_followup_pending = false;
-                Duration::from_millis(900).min(poll_interval)
-            } else {
-                head_followup_pending = false;
-                poll_interval
             };
 
-            if let Some(ref pair) = wake {
-                let mut remaining = wait_dur;
-                while !remaining.is_zero() && !shutdown.load(Ordering::Relaxed) {
-                    let step = remaining.min(Duration::from_millis(100));
-                    let mut g = pair.0.lock();
-                    if !g.0 {
-                        let _ = pair.1.wait_for(&mut g, step);
+            if let Some(ref mailbox) = sse {
+                let wait_dur = if mailbox.is_connected() && self.consecutive_transient_errors == 0 {
+                    poll_interval.max(Duration::from_secs(12))
+                } else {
+                    poll_interval
+                };
+                if mailbox.wait_for_wake(wait_dur, &shutdown) {
+                    // Zero added latency on normal slot wakeups; rate-floor only
+                    // back-to-back event bursts arriving < 150 ms after a cycle.
+                    let elapsed = cycle_done_at.elapsed();
+                    if elapsed < Duration::from_millis(150) {
+                        sleep_interruptible(&shutdown, Duration::from_millis(150) - elapsed);
                     }
-                    if g.0 {
-                        let is_head = g.1;
-                        *g = (false, false);
-                        drop(g);
-                        if is_head {
-                            head_followup_pending = true;
-                        }
-                        // Rate-floor SSE wakeups to at most ~4/sec even on bursty streams.
-                        std::thread::sleep(Duration::from_millis(250));
-                        break;
-                    }
-                    remaining = remaining.saturating_sub(step);
                 }
             } else {
-                let mut remaining = wait_dur;
-                while !remaining.is_zero() && !shutdown.load(Ordering::Relaxed) {
-                    let step = remaining.min(Duration::from_millis(50));
-                    std::thread::sleep(step);
-                    remaining = remaining.saturating_sub(step);
-                }
+                sleep_interruptible(&shutdown, poll_interval);
             }
         }
 
         // Graceful shutdown: flush any pending finalized blocks to S3.
         self.flush_pending_epoch()?;
         Ok(())
+    }
+
+    fn clear_degraded_if_needed(&mut self) {
+        if self.consecutive_transient_errors > 0 {
+            self.consecutive_transient_errors = 0;
+            self.state.update_health_metrics(|m| {
+                m.degraded = false;
+            });
+        }
+    }
+
+    fn record_transient_error(&mut self, err: &IngestError) {
+        self.consecutive_transient_errors = self.consecutive_transient_errors.saturating_add(1);
+        if matches!(err, IngestError::Store(_)) {
+            self.s3_errors = self.s3_errors.saturating_add(1);
+        }
+        if self.consecutive_transient_errors >= TRANSIENT_DEGRADED_THRESHOLD {
+            self.state.update_health_metrics(|m| {
+                m.degraded = true;
+            });
+        }
+        self.refresh_health_metrics();
+        tracing::warn!(
+            %err,
+            consecutive_errors = self.consecutive_transient_errors,
+            "transient ingest error; retrying"
+        );
     }
 
     /// Sync beacon sync-committee period updates if `update_json`'s `signature_slot`
@@ -2895,6 +3684,77 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         count
     }
 
+    /// Targeted speculative tip sync triggered by SSE `execution_payload`
+    /// carrying `(target_slot, target_beacon_root, expected_el_hash)`.
+    fn try_sync_speculative_target(
+        &mut self,
+        target_slot: u64,
+        target_beacon_root: B256,
+        expected_el_hash: B256,
+        now_unix: Option<u64>,
+        report: &mut PollReport,
+    ) {
+        let selected = self.head.selected();
+        if selected.embedded.is_some() {
+            return;
+        }
+        let view = self.state.snapshot();
+        if !is_known_in_view(&view, selected.el_hash) {
+            return;
+        }
+        let max_slot = selected
+            .beacon_slot
+            .saturating_add(MAX_SPECULATIVE_TIP_BLOCKS as u64);
+        if target_slot < selected.beacon_slot || target_slot > max_slot {
+            return;
+        }
+        if is_known_in_view(&view, expected_el_hash)
+            || self.rejected_speculative_hashes.contains(&expected_el_hash)
+        {
+            return;
+        }
+
+        let env_bytes = match self.beacon.fetch_speculative_gloas_envelope(target_beacon_root) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                tracing::debug!(slot = target_slot, root = %target_beacon_root, "speculative SSE envelope not found");
+                return;
+            }
+            Err(e) => {
+                tracing::debug!(slot = target_slot, root = %target_beacon_root, error = %e, "speculative SSE envelope fetch failed");
+                return;
+            }
+        };
+
+        let head_env = match verify_unanchored_gloas_envelope(&env_bytes) {
+            Ok(env) => env,
+            Err(e) => {
+                tracing::warn!(error = %e, "ignoring malformed speculative SSE envelope");
+                return;
+            }
+        };
+        if head_env.beacon_block_root != target_beacon_root
+            || head_env.header.hash != expected_el_hash
+        {
+            tracing::debug!(
+                expected_root = %target_beacon_root,
+                actual_root = %head_env.beacon_block_root,
+                expected_hash = %expected_el_hash,
+                actual_hash = %head_env.header.hash,
+                "ignoring speculative SSE envelope with mismatched root/hash"
+            );
+            return;
+        }
+        self.apply_speculative_envelope_to_view(
+            &view,
+            selected,
+            env_bytes,
+            head_env,
+            now_unix,
+            report,
+        );
+    }
+
     /// Best-effort speculative tip sync from `/eth/v1/beacon/execution_payload_envelopes/head`.
     ///
     /// - Never rolls back `self.head.selected().el_hash` or any finalized block.
@@ -2929,6 +3789,25 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 return;
             }
         };
+        self.apply_speculative_envelope_to_view(
+            &view,
+            selected,
+            head_bytes,
+            head_env,
+            now_unix,
+            report,
+        );
+    }
+
+    fn apply_speculative_envelope_to_view(
+        &mut self,
+        view: &ReadView,
+        selected: ExecutionRef,
+        head_bytes: Bytes,
+        head_env: VerifiedEnvelope,
+        now_unix: Option<u64>,
+        report: &mut PollReport,
+    ) {
         let head_hash = head_env.header.hash;
         if self.rejected_speculative_hashes.contains(&head_hash) {
             return;
@@ -2947,14 +3826,14 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 return;
             }
         }
-        if is_known_in_view(&view, head_hash) {
+        if is_known_in_view(view, head_hash) {
             self.last_head_envelope_bytes = Some(head_bytes);
             self.last_head_tip_hash = Some(view.tip_hash);
             return;
         }
 
         let mut chain_desc = vec![head_env];
-        while !is_known_in_view(&view, chain_desc.last().unwrap().header.parent_hash) {
+        while !is_known_in_view(view, chain_desc.last().unwrap().header.parent_hash) {
             if chain_desc.len() >= MAX_SPECULATIVE_TIP_BLOCKS {
                 tracing::debug!(
                     head_slot,
@@ -2987,7 +3866,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         }
 
         let ancestor = chain_desc.last().unwrap().header.parent_hash;
-        let Some(existing_above) = depth_above_selected(&view, ancestor, selected.el_hash) else {
+        let Some(existing_above) = depth_above_selected(view, ancestor, selected.el_hash) else {
             // `ancestor` would reorg away `selected.el_hash` — refuse!
             return;
         };
@@ -3080,6 +3959,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             m.s3_errors = s3_errors;
             m.nvme_bytes = nvme_bytes;
             m.r2_bytes = r2_bytes;
+            m.sse_connected = self.sse_connected;
         });
 
         self.state.set_latest_head(&LatestHead {
@@ -3231,14 +4111,46 @@ fn find_block_number_in_view(view: &ReadView, hash: B256) -> Option<u64> {
         .map(|l| l.number)
 }
 
+#[derive(Default)]
+struct CycleInput {
+    cold_start: bool,
+    has_sse_events: bool,
+    poll_finality_rest: bool,
+    poll_optimistic_rest: bool,
+    poll_speculative_head_rest: bool,
+    sse_finality: Option<Bytes>,
+    sse_optimistic: Option<Bytes>,
+    sse_tip_target: Option<(u64, B256, B256)>,
+}
+
+impl CycleInput {
+    fn full_rest_poll() -> Self {
+        Self {
+            cold_start: true,
+            has_sse_events: false,
+            poll_finality_rest: true,
+            poll_optimistic_rest: true,
+            poll_speculative_head_rest: true,
+            sse_finality: None,
+            sse_optimistic: None,
+            sse_tip_target: None,
+        }
+    }
+}
+
 fn parse_signature_slot(json: &[u8]) -> Option<u64> {
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
-    v["data"]["signature_slot"].as_str()?.parse().ok()
+    parse_json_u64(&v["data"]["signature_slot"])
 }
 
 fn parse_optimistic_attested_slot(json: &[u8]) -> Option<u64> {
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
-    v["data"]["attested_header"]["beacon"]["slot"].as_str()?.parse().ok()
+    parse_json_u64(&v["data"]["attested_header"]["beacon"]["slot"])
+}
+
+fn parse_finalized_slot(json: &[u8]) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    parse_json_u64(&v["data"]["finalized_header"]["beacon"]["slot"])
 }
 
 // ============================================================================
@@ -3634,6 +4546,10 @@ mod tests {
         slot_roots: HashMap<u64, B256>,
         period_updates: HashMap<u64, serde_json::Value>,
         transient_failures_left: usize,
+        finality_fetches: usize,
+        optimistic_fetches: usize,
+        head_envelope_fetches: usize,
+        envelope_fetches: usize,
     }
 
     #[derive(Clone, Default)]
@@ -3708,6 +4624,7 @@ mod tests {
 
         fn fetch_finality_update(&self) -> Result<Bytes, IngestError> {
             let mut g = self.inner.lock();
+            g.finality_fetches += 1;
             if g.transient_failures_left > 0 {
                 g.transient_failures_left -= 1;
                 return Err(IngestError::Beacon("simulated 502 bad gateway".into()));
@@ -3716,15 +4633,21 @@ mod tests {
         }
 
         fn fetch_optimistic_update(&self) -> Result<Bytes, IngestError> {
-            Ok(self.inner.lock().optimistic.clone())
+            let mut g = self.inner.lock();
+            g.optimistic_fetches += 1;
+            Ok(g.optimistic.clone())
         }
 
         fn fetch_gloas_envelope(&self, block_root: B256) -> Result<Option<Bytes>, IngestError> {
-            Ok(self.inner.lock().envelopes.get(&block_root).cloned())
+            let mut g = self.inner.lock();
+            g.envelope_fetches += 1;
+            Ok(g.envelopes.get(&block_root).cloned())
         }
 
         fn fetch_head_gloas_envelope(&self) -> Result<Option<Bytes>, IngestError> {
-            Ok(self.inner.lock().head_envelope.clone())
+            let mut g = self.inner.lock();
+            g.head_envelope_fetches += 1;
+            Ok(g.head_envelope.clone())
         }
 
         fn fetch_parent_beacon_root(&self, block_root: B256) -> Result<Option<B256>, IngestError> {
@@ -5766,5 +6689,509 @@ mod tests {
         assert_eq!(poll3.tip_number, 2);
         assert_eq!(poll3.tip_hash, h2);
         assert_eq!(poll3.reorged_blocks, 1);
+    }
+
+    #[test]
+    fn sse_parser_handles_heartbeats_crlf_multiline_and_oversized_taint() {
+        let r1 = B256::repeat_byte(0x71);
+        let r2 = B256::repeat_byte(0x72);
+        let h2 = B256::repeat_byte(0x82);
+
+        let mut stream = Vec::new();
+        // 1. UTF-8 BOM + heartbeat comment + CRLF head event.
+        stream.extend_from_slice(b"\xEF\xBB\xBF");
+        stream.extend_from_slice(
+            format!(
+                ": keepalive\r\nevent: head\r\ndata: {{\"slot\":\"11708145\",\"block\":\"{r1:#x}\"}}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        // 2. Oversized line (> MAX_SSE_LINE_BYTES) whose tail looks like an injected `event: head`
+        //    followed by another `data:` line in the same frame — whole frame must be discarded!
+        stream.extend_from_slice(b"event: head\ndata: ");
+        stream.extend(std::iter::repeat_n(b'a', MAX_SSE_LINE_BYTES + 128));
+        stream.extend_from_slice(
+            format!(
+                "\nevent: head\ndata: {{\"slot\":\"99999999\",\"block\":\"{r1:#x}\"}}\n\n"
+            )
+            .as_bytes(),
+        );
+        // 3. Multi-line `data:` on `execution_payload` + bare inner optimistic update normalization.
+        stream.extend_from_slice(
+            format!(
+                "event: execution_payload\ndata: {{\"slot\":\"11708146\",\ndata: \"block_root\":\"{r2:#x}\",\"block_hash\":\"{h2:#x}\"}}\n\n"
+            )
+            .as_bytes(),
+        );
+        stream.extend_from_slice(
+            b"event: light_client_optimistic_update\ndata: {\"attested_header\":{\"beacon\":{\"slot\":\"11708145\"}}}\n\n",
+        );
+        // 4. Incomplete frame at EOF without blank line must be discarded per WHATWG SSE spec.
+        stream.extend_from_slice(
+            format!("event: head\ndata: {{\"slot\":\"11708199\",\"block\":\"{r1:#x}\"}}\n").as_bytes(),
+        );
+
+        let mut reader = std::io::Cursor::new(stream);
+        let mut line_buf = Vec::new();
+
+        let (ev1, d1) = read_next_sse_frame(&mut reader, &mut line_buf).unwrap().unwrap();
+        assert_eq!(
+            parse_beacon_sse_event(&ev1, d1),
+            Some(BeaconSseEvent::Head { slot: 11_708_145, block_root: r1 })
+        );
+
+        let (ev2, d2) = read_next_sse_frame(&mut reader, &mut line_buf).unwrap().unwrap();
+        assert_eq!(
+            parse_beacon_sse_event(&ev2, d2),
+            Some(BeaconSseEvent::ExecutionPayload {
+                slot: 11_708_146,
+                block_root: r2,
+                block_hash: h2,
+            })
+        );
+
+        let (ev3, d3) = read_next_sse_frame(&mut reader, &mut line_buf).unwrap().unwrap();
+        match parse_beacon_sse_event(&ev3, d3) {
+            Some(BeaconSseEvent::OptimisticUpdate { slot, bytes }) => {
+                assert_eq!(slot, 11_708_145);
+                assert_eq!(parse_optimistic_attested_slot(&bytes), Some(11_708_145));
+            }
+            other => panic!("expected normalized OptimisticUpdate, got {other:?}"),
+        }
+
+        // Unparseable JSON is rejected upfront before touching mailbox.
+        assert!(parse_beacon_sse_event("light_client_optimistic_update", Bytes::from_static(b"{}")).is_none());
+        assert!(read_next_sse_frame(&mut reader, &mut line_buf).unwrap().is_none());
+        assert_eq!(
+            redact_beacon_origin("https://user:se/cret@my-beacon.example.com:5052/v1/API_KEY?token=abc"),
+            "https://my-beacon.example.com:5052"
+        );
+    }
+
+    #[test]
+    fn sse_mailbox_coalesces_reorgs_lc_slots_and_wakes_on_disconnect() {
+        let mailbox = BeaconSseMailbox::new();
+        let stop = AtomicBool::new(false);
+
+        let r10 = B256::repeat_byte(0x10);
+        let r11 = B256::repeat_byte(0x11);
+        let h10 = B256::repeat_byte(0xa0);
+        let h11 = B256::repeat_byte(0xa1);
+
+        mailbox.set_connected(true);
+        mailbox.push(BeaconSseEvent::Head { slot: 11, block_root: r11 });
+        // Intra-batch reorg to an earlier slot uses last-write-wins on head/payload.
+        mailbox.push(BeaconSseEvent::Head { slot: 10, block_root: r10 });
+        mailbox.push(BeaconSseEvent::ExecutionPayload {
+            slot: 11,
+            block_root: r11,
+            block_hash: h11,
+        });
+        mailbox.push(BeaconSseEvent::ExecutionPayload {
+            slot: 10,
+            block_root: r10,
+            block_hash: h10,
+        });
+        // Light-client updates keep highest attested slot.
+        mailbox.push(BeaconSseEvent::OptimisticUpdate {
+            slot: 11,
+            bytes: MockHeadTracker::encode_optimistic(11, r11, h11),
+        });
+        mailbox.push(BeaconSseEvent::OptimisticUpdate {
+            slot: 10,
+            bytes: MockHeadTracker::encode_optimistic(10, r10, h10),
+        });
+
+        let start = std::time::Instant::now();
+        assert!(mailbox.wait_for_wake(Duration::from_secs(5), &stop));
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        let batch = mailbox.drain();
+        assert!(batch.connected);
+        assert_eq!(batch.latest_head, Some((10, r10)));
+        assert_eq!(batch.latest_execution_payload, Some((10, r10, h10)));
+        assert_eq!(
+            parse_optimistic_attested_slot(batch.optimistic_update.as_ref().unwrap()),
+            Some(11)
+        );
+
+        // Transitioning `connected: true -> false` immediately wakes `wait_for_wake`.
+        mailbox.set_connected(false);
+        assert!(mailbox.wait_for_wake(Duration::from_millis(20), &stop));
+        assert!(!mailbox.drain().connected);
+    }
+
+    #[test]
+    fn sse_loop_failover_keepalive_only_rotation_400_fallback_and_stickiness() {
+        let urls = vec![
+            "https://no-sse.example.com".to_owned(),
+            "https://keepalive-only.example.com".to_owned(),
+            "https://pre-gloas.example.com".to_owned(),
+        ];
+        let preferred_url = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let mailbox = BeaconSseMailbox::new();
+
+        let r201 = B256::repeat_byte(0xc1);
+        let r202 = B256::repeat_byte(0xc2);
+        let mut reject_hits = 0usize;
+        let mut keepalive_hits = 0usize;
+        let mut fallback_400_hits = 0usize;
+        let mut sse_streams = 0usize;
+
+        struct EndlessComments;
+        impl std::io::Read for EndlessComments {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(5));
+                let line = b": keepalive\n";
+                let n = line.len().min(buf.len());
+                buf[..n].copy_from_slice(&line[..n]);
+                Ok(n)
+            }
+        }
+
+        run_sse_loop(
+            &urls,
+            &preferred_url,
+            &stop,
+            &mailbox,
+            Duration::from_millis(1),
+            Duration::from_millis(30),
+            |sse_url, stream_fn| {
+                if sse_url.starts_with("https://no-sse.example.com") {
+                    reject_hits += 1;
+                    return Some((200, false));
+                }
+                if sse_url.starts_with("https://keepalive-only.example.com") {
+                    if sse_url.contains("execution_payload") {
+                        keepalive_hits += 1;
+                        let mut reader = std::io::BufReader::new(EndlessComments);
+                        stream_fn(&mut reader);
+                    }
+                    return Some((200, true));
+                }
+                if sse_url.contains("execution_payload") {
+                    fallback_400_hits += 1;
+                    return Some((400, false));
+                }
+                sse_streams += 1;
+                let root = if sse_streams == 1 { r201 } else { r202 };
+                let slot = 200 + sse_streams as u64;
+                let payload = format!(
+                    "event: head\ndata: {{\"slot\":\"{slot}\",\"block\":\"{root:#x}\"}}\n\n"
+                );
+                let mut cur = std::io::Cursor::new(payload.into_bytes());
+                stream_fn(&mut cur);
+                if sse_streams >= 2 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                Some((200, true))
+            },
+        );
+
+        assert_eq!(reject_hits, 1, "should skip non-SSE endpoint");
+        assert_eq!(keepalive_hits, 1, "keepalive-only stream with 0 events must time out and rotate");
+        assert_eq!(fallback_400_hits, 1, "should cache 400 topic fallback per URL");
+        assert_eq!(sse_streams, 2);
+        assert_eq!(preferred_url.load(Ordering::Relaxed), 2);
+        let batch = mailbox.drain();
+        assert_eq!(batch.latest_head, Some((202, r202)));
+    }
+
+    #[test]
+    fn sse_listener_skips_json_reject_falls_back_on_400_topics_and_reconnects_on_timeout() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let Ok(probe_listener) = TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let Ok(probe_addr) = probe_listener.local_addr() else {
+            return;
+        };
+        if TcpStream::connect(probe_addr).is_err() {
+            // Networkless sandbox blocks 127.0.0.1 connect; `sse_loop_failover_*` covers logic in-memory.
+            return;
+        }
+        drop(probe_listener);
+
+        // Endpoint 0: mimics PublicNode returning HTTP 200 with `application/json` error body.
+        let reject_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let reject_addr = reject_listener.local_addr().unwrap();
+        let reject_hits = Arc::new(AtomicUsize::new(0));
+        let reject_hits_bg = Arc::clone(&reject_hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_r = Arc::clone(&stop);
+        let reject_thread = std::thread::spawn(move || {
+            let _ = reject_listener.set_nonblocking(true);
+            while !stop_r.load(Ordering::Relaxed) {
+                if let Ok((mut sock, _)) = reject_listener.accept() {
+                    let _ = sock.set_nonblocking(false);
+                    let mut req = [0u8; 1024];
+                    let _ = sock.read(&mut req);
+                    reject_hits_bg.fetch_add(1, Ordering::Relaxed);
+                    let body = br#"{"code":-32001,"message":"Method /eth/v1/events is not allowed"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.write_all(body);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let r201 = B256::repeat_byte(0xc1);
+        let r202 = B256::repeat_byte(0xc2);
+        let sse_listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sse_addr2 = sse_listener2.local_addr().unwrap();
+        let stop_s2 = Arc::clone(&stop);
+        let sse_accept_thread = std::thread::spawn(move || {
+            let mut stream_conn_num = 0usize;
+            let mut holders = Vec::new();
+            let _ = sse_listener2.set_nonblocking(true);
+            while !stop_s2.load(Ordering::Relaxed) {
+                let Ok((mut sock, _)) = sse_listener2.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = sock.set_nonblocking(false);
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                if req_str.contains("execution_payload") {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"message\":\"invalid topic\"}",
+                    );
+                    continue;
+                }
+                stream_conn_num += 1;
+                let slot_root = if stream_conn_num == 1 { (201u64, r201) } else { (202u64, r202) };
+                let stop_hold = Arc::clone(&stop_s2);
+                holders.push(std::thread::spawn(move || {
+                    let _ = sock.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\r\n",
+                    );
+                    let frame = format!(
+                        "event: head\ndata: {{\"slot\":\"{}\",\"block\":\"{:#x}\"}}\n\n",
+                        slot_root.0, slot_root.1
+                    );
+                    let _ = sock.write_all(frame.as_bytes());
+                    let _ = sock.flush();
+                    while !stop_hold.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }));
+            }
+            for h in holders {
+                let _ = h.join();
+            }
+        });
+
+        let urls = format!("http://{reject_addr},http://{sse_addr2}");
+        let source = HttpBeaconSource::new(urls, Duration::from_secs(3));
+        let mailbox = BeaconSseMailbox::new();
+        let handle = source
+            .spawn_sse_listener_with_timeouts(
+                Arc::clone(&stop),
+                Arc::clone(&mailbox),
+                Duration::from_millis(180),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+
+        assert!(mailbox.wait_for_wake(Duration::from_secs(3), &stop));
+        let b1 = mailbox.drain();
+        assert_eq!(b1.latest_head, Some((201, r201)));
+        assert_eq!(reject_hits.load(Ordering::Relaxed), 1);
+
+        // Disconnect wakes immediately (`connected == false`), then reconnect delivers slot 202.
+        let mut saw_disconnect_wake = false;
+        let mut got_b2 = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            assert!(mailbox.wait_for_wake(Duration::from_secs(2), &stop));
+            let b = mailbox.drain();
+            if !b.connected && b.latest_head.is_none() {
+                saw_disconnect_wake = true;
+            }
+            if b.latest_head.is_some() {
+                got_b2 = b.latest_head;
+                break;
+            }
+        }
+        assert!(saw_disconnect_wake, "read timeout disconnect should wake ingest loop");
+        assert_eq!(got_b2, Some((202, r202)));
+        assert_eq!(reject_hits.load(Ordering::Relaxed), 1);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = handle.join();
+        let _ = reject_thread.join();
+        let _ = sse_accept_thread.join();
+    }
+
+    #[test]
+    fn step_with_sse_ingests_payloads_resists_stale_lc_and_preserves_batch_on_rest_error() {
+        let dir = tempdir().unwrap();
+        let cfg = test_config(8);
+        let mem = Arc::new(MemObjectStore::new());
+        let packs = Arc::new(PackStore::new_sparse(Arc::clone(&mem), cfg.clone()));
+        let nvme = Arc::new(
+            NvmeTier::open(dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap(),
+        );
+        let backend = Arc::new(TieredBackend::new(nvme, packs));
+
+        let genesis_hash = B256::repeat_byte(0x01);
+        let genesis_beacon = B256::repeat_byte(0x10);
+        let state = Arc::new(NodeState::new(
+            Arc::clone(&backend),
+            cfg.clone(),
+            genesis_view(genesis_hash),
+        ));
+        let beacon = MockBeaconSource::default();
+        let fin_0 = MockHeadTracker::encode_finality(
+            100,
+            genesis_beacon,
+            genesis_hash,
+            100,
+            genesis_beacon,
+            genesis_hash,
+        );
+        let opt_0 = MockHeadTracker::encode_optimistic(100, genesis_beacon, genesis_hash);
+        beacon.set_heads(fin_0.clone(), opt_0.clone());
+
+        let head = MockHeadTracker::new(genesis_hash, 100, genesis_beacon);
+        let mut ingestor =
+            Ingestor::new(head, Arc::clone(&backend), Arc::clone(&state), beacon.clone(), cfg);
+
+        // Cold start syncs initial REST finality + optimistic once.
+        let cold = ingestor
+            .step_with_sse(SseBatch { connected: true, ..Default::default() }, true, true, None)
+            .unwrap();
+        assert_eq!(cold.tip_number, 0);
+        assert!(state.health_status().sse_connected);
+        assert_eq!(beacon.inner.lock().finality_fetches, 1);
+        assert_eq!(beacon.inner.lock().optimistic_fetches, 1);
+
+        // Build Block 1 (slot 101).
+        let alice = Address::repeat_byte(0xaa);
+        let mut ref_state = RefState::new();
+        let bal1 = vec![AccountChanges {
+            address: alice,
+            balance_changes: vec![BalanceChange::new(bai(1), U256::from(777))],
+            ..Default::default()
+        }];
+        let root1 = ref_state.apply(&bal1);
+        let b1 = B256::repeat_byte(0x21);
+        let (h1, j1, _) = build_gloas_envelope_json(
+            1,
+            genesis_hash,
+            root1,
+            101,
+            &encode_bal(&bal1),
+            b1,
+            genesis_beacon,
+        );
+        beacon.insert_envelope(b1, genesis_beacon, j1);
+
+        // 1. SSE `execution_payload` arrives EVEN WHILE periodic REST finality reconcile returns 502:
+        //    Must NOT discard the drained SSE batch (Block 1 still ingests cleanly)!
+        beacon.inject_transient_failures(1);
+        let head_env_before = beacon.inner.lock().head_envelope_fetches;
+        let step1 = ingestor
+            .step_with_sse(
+                SseBatch {
+                    connected: true,
+                    latest_execution_payload: Some((101, b1, h1)),
+                    ..Default::default()
+                },
+                false,
+                true, // periodic REST finality reconcile requested and fails with 502!
+                None,
+            )
+            .unwrap();
+        assert_eq!(step1.applied_blocks, 1);
+        assert_eq!(step1.tip_number, 1);
+        assert_eq!(step1.tip_hash, h1);
+        assert_eq!(beacon.inner.lock().finality_fetches, 2);
+        assert_eq!(beacon.inner.lock().optimistic_fetches, 1, "zero redundant REST optimistic GETs");
+        assert_eq!(beacon.inner.lock().head_envelope_fetches, head_env_before);
+        assert_eq!(beacon.inner.lock().envelope_fetches, 1);
+
+        // 2. Next slot (102) starts: SSE pushes fresh `light_client_optimistic_update` (slot 101):
+        //    Even if `reconcile_optimistic_rest == true` was due, advancing via SSE skips REST!
+        let b2 = B256::repeat_byte(0x22);
+        let opt_1 = MockHeadTracker::encode_optimistic(101, b1, h1);
+        let step2 = ingestor
+            .step_with_sse(
+                SseBatch {
+                    connected: true,
+                    latest_head: Some((102, b2)),
+                    optimistic_update: Some(opt_1.clone()),
+                    ..Default::default()
+                },
+                true,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(step2.optimistic_changed);
+        assert!(step2.optimistic_slot_advanced);
+        assert_eq!(state.health_status().committee_slot, 101);
+        assert_eq!(beacon.inner.lock().optimistic_fetches, 1, "advancing SSE optimistic skips REST");
+        assert_eq!(beacon.inner.lock().envelope_fetches, 1, "zero HTTP GETs when block already ingested");
+
+        // 3. Regression guard (P1): if SSE pushes a STALE optimistic update (`slot 100 < 101`)
+        //    when `reconcile_optimistic_rest == true`, it MUST NOT suppress REST reconcile!
+        let bal2 = vec![AccountChanges {
+            address: alice,
+            balance_changes: vec![BalanceChange::new(bai(1), U256::from(888))],
+            ..Default::default()
+        }];
+        let root2 = ref_state.apply(&bal2);
+        let (h2, j2, _) =
+            build_gloas_envelope_json(2, h1, root2, 102, &encode_bal(&bal2), b2, b1);
+        beacon.insert_envelope(b2, b1, j2);
+        let opt_2 = MockHeadTracker::encode_optimistic(102, b2, h2);
+        beacon.set_heads(fin_0, opt_2);
+
+        let stale_sse_opt = MockHeadTracker::encode_optimistic(100, genesis_beacon, genesis_hash);
+        let step3 = ingestor
+            .step_with_sse(
+                SseBatch {
+                    connected: true,
+                    optimistic_update: Some(stale_sse_opt),
+                    ..Default::default()
+                },
+                true,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(step3.optimistic_slot_advanced);
+        assert_eq!(step3.tip_number, 2);
+        assert_eq!(step3.tip_hash, h2);
+        assert_eq!(beacon.inner.lock().optimistic_fetches, 2, "stale SSE update must fall through to REST reconcile");
+
+        // 4. SSE pushes `light_client_finality_update` finalizing Block 2 with ZERO REST GETs!
+        let fin_2 = MockHeadTracker::encode_finality(102, b2, h2, 102, b2, h2);
+        let step4 = ingestor
+            .step_with_sse(
+                SseBatch {
+                    connected: true,
+                    finality_update: Some(fin_2.clone()),
+                    ..Default::default()
+                },
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+        assert!(step4.finality_advanced);
+        assert_eq!(ingestor.pending_finalized_hash(), Some(h2));
+        assert_eq!(state.head_files.read().finality.as_ref(), Some(&fin_2));
+        assert_eq!(beacon.inner.lock().finality_fetches, 2);
     }
 }

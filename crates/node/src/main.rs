@@ -5,7 +5,7 @@ use alloy_primitives::B256;
 use clap::{Parser, Subcommand};
 use ethlight::bootstrap::verify_snapshot;
 use ethlight::http::{spawn_http_with_config, HttpServerConfig};
-use ethlight::ingest::{BeaconSource, HttpBeaconSource, Ingestor};
+use ethlight::ingest::{BeaconSource, BeaconSseMailbox, HttpBeaconSource, Ingestor};
 use ethlight::nvme::NvmeTier;
 use ethlight::packs::PackStore;
 use ethlight::s3::{S3ClientConfig, S3ObjectStore};
@@ -716,14 +716,14 @@ fn run() -> Result<(), String> {
             register_shutdown_signals(&shutdown)?;
 
             let sse_stop = Arc::new(AtomicBool::new(false));
-            let sse_wake = Arc::new((parking_lot::Mutex::new((false, false)), parking_lot::Condvar::new()));
-            let sse_handle = match beacon_client.spawn_sse_wakeup(
+            let sse_mailbox = BeaconSseMailbox::new();
+            let sse_handle = match beacon_client.spawn_sse_listener(
                 Arc::clone(&sse_stop),
-                Arc::clone(&sse_wake),
+                Arc::clone(&sse_mailbox),
             ) {
                 Ok(h) => Some(h),
                 Err(e) => {
-                    tracing::warn!(error = %e, "failed spawning beacon SSE wakeup thread; falling back to polling");
+                    tracing::warn!(error = %e, "failed spawning beacon SSE listener thread; falling back to polling");
                     None
                 }
             };
@@ -741,10 +741,10 @@ fn run() -> Result<(), String> {
                             &mut last_cp_root,
                         );
                     });
-            let loop_res = ingestor.run_loop_with_wakeup(
+            let loop_res = ingestor.run_loop_with_sse(
                 Arc::clone(&shutdown),
                 Duration::from_secs(poll_secs.max(1)),
-                Some(sse_wake),
+                Some(sse_mailbox),
             );
 
             sse_stop.store(true, Ordering::Relaxed);
@@ -753,6 +753,7 @@ fn run() -> Result<(), String> {
             if let Err(ref e) = loop_res {
                 state.update_health_metrics(|m| {
                     m.halted = true;
+                    m.sse_connected = false;
                 });
                 tracing::error!(
                     error = %e,
