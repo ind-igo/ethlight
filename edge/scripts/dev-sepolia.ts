@@ -9,6 +9,11 @@ const server = Bun.serve({
   async fetch(req) {
     const { pathname, search } = new URL(req.url);
     if (pathname === "/") return new Response(Bun.file(at("../sepolia/index.html")));
+    if (pathname === "/evm.wasm") {
+      return new Response(Bun.file(at("../sepolia/evm.wasm")), {
+        headers: { "content-type": "application/wasm" },
+      });
+    }
     if (pathname === "/app.js") {
       const out = await Bun.build({ entrypoints: [at("../page/live.ts")], target: "browser" });
       if (!out.success) return new Response(out.logs.join("\n"), { status: 500 });

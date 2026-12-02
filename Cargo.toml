@@ -1,21 +1,38 @@
 [workspace]
 resolver = "3"
-members = ["crates/tile", "crates/read", "crates/head", "crates/node"]
+members = ["crates/tile", "crates/read", "crates/head", "crates/evm", "crates/rpc", "crates/node"]
 
 [workspace.package]
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-alloy-primitives = { version = "1.7", default-features = false, features = ["std", "rlp"] }
+alloy-consensus = { version = "2.6.1", default-features = false, features = ["std", "serde"] }
+alloy-eips = { version = "2.6.1", default-features = false, features = ["std", "serde", "k256"] }
+alloy-hardforks = { version = "0.4.11", default-features = false }
+alloy-json-rpc = { version = "2.6.1", default-features = false }
+alloy-primitives = { version = "1.7", default-features = false, features = ["std", "rlp", "serde", "map-foldhash"] }
 alloy-rlp = { version = "0.3.17", default-features = false, features = ["std"] }
-alloy-trie = { version = "0.9.9", default-features = false, features = ["std", "ethereum"] }
+alloy-rpc-types-eth = { version = "2.6.1", default-features = false, features = ["std", "serde"] }
+alloy-serde = { version = "2.6.1", default-features = false, features = ["std"] }
+alloy-sol-types = { version = "1.7.3", default-features = false, features = ["std"] }
+alloy-trie = { version = "0.9.9", default-features = false, features = ["std", "ethereum", "serde"] }
+evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false, features = ["std", "map-foldhash"] }
+evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false, features = ["std"] }
 
-# Optional `ethlight --features reth-export` patches (from reth v2.11.0):
+# Optional `ethlight --features reth-export` and `evm2` patches (from reth v2.11.0):
 [patch."https://github.com/alloy-rs/evm2"]
 evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
 [patch.crates-io]
 reth-codecs = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
 reth-codecs-derive = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
 reth-primitives-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
 reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }
+
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"

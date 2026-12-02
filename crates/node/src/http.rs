@@ -28,12 +28,14 @@ pub const CONTENT_TYPE_OCTET_STREAM: &str = "application/octet-stream";
 pub const CONTENT_TYPE_JSON: &str = "application/json";
 pub const CONTENT_TYPE_HTML: &str = "text/html; charset=utf-8";
 pub const CONTENT_TYPE_JS: &str = "text/javascript; charset=utf-8";
+pub const CONTENT_TYPE_WASM: &str = "application/wasm";
 
 pub const CORS_ALLOW_ORIGIN: &str = "*";
 pub const CORS_EXPOSE_HEADERS: &str = "Cache-Control, CF-Cache-Status";
 
 const SEPOLIA_INDEX_HTML: &[u8] = include_bytes!("../../../edge/sepolia/index.html");
 const SEPOLIA_APP_JS: &[u8] = include_bytes!("../../../edge/sepolia/app.js");
+const SEPOLIA_EVM_WASM: &[u8] = include_bytes!("../../../edge/sepolia/evm.wasm");
 
 /// Pure HTTP response returned by [`handle_request`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +102,20 @@ impl Response {
         }
     }
 
+    /// WebAssembly binary response (`200`) with explicit `Cache-Control`.
+    pub fn ok_wasm(body: Vec<u8>, cache_control: &'static str) -> Self {
+        Self {
+            status: 200,
+            headers: vec![
+                ("Cache-Control", cache_control),
+                ("Content-Type", CONTENT_TYPE_WASM),
+                ("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN),
+                ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
+            ],
+            body,
+        }
+    }
+
     /// Non-cacheable error response (`Cache-Control: no-store`).
     pub fn error(status: u16) -> Self {
         Self::error_with_cache(status, CACHE_NO_STORE)
@@ -148,6 +164,9 @@ pub fn handle_request<B: FinalizedBackend>(
     }
     if path == "/app.js" {
         return Response::ok_js(SEPOLIA_APP_JS.to_vec(), CACHE_APP_ASSET);
+    }
+    if path == "/evm.wasm" {
+        return Response::ok_wasm(SEPOLIA_EVM_WASM.to_vec(), CACHE_APP_ASSET);
     }
     if let Some(rest) = path.strip_prefix("/v1/") {
         return handle_v1(state, rest);
@@ -1115,6 +1134,11 @@ mod tests {
         assert_eq!(app_js.status, 200);
         assert_eq!(app_js.header("Content-Type"), Some(CONTENT_TYPE_JS));
         assert!(!app_js.body.is_empty());
+
+        let evm_wasm = handle_request(&state, "/evm.wasm", "");
+        assert_eq!(evm_wasm.status, 200);
+        assert_eq!(evm_wasm.header("Content-Type"), Some(CONTENT_TYPE_WASM));
+        assert!(evm_wasm.body.starts_with(b"\0asm"));
 
         let fin = handle_request(&state, "/head/finality.json", "");
         assert_eq!(fin.status, 200);

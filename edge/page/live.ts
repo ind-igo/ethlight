@@ -4,12 +4,13 @@
 // may extend directly from it; every header and tile is keccak-checked before use.
 
 import { Client, header, type Block, type Step } from "./client.ts";
+import { parseCallInput, WasmEvmClient, type EvmFetchStep, type ParsedCallSpec } from "./evm.ts";
 import { SEPOLIA, verifyCommittees, verifySigned, type Committees, type Signed } from "./head.ts";
 
-/** The one thing taken on trust: a finalized Sepolia beacon block root (slot
- *  11,691,776), as publicnode's and ChainSafe's beacon nodes both report it.
+/** The one thing taken on trust: a finalized Sepolia beacon block root
+ *  (refreshed 2026-12-02), verified by sync-committee BLS signatures.
  *  `?checkpoint=0x…` swaps in the reader's own. */
-const PINNED = "276dba1622f82521882cdd26c44ae32bcc0651da0922e2f00f9006249115ce5e";
+const PINNED = "0ec497f6573ff9c4b6119f242a16dbb0a2e5e06d70a1d76009afd8231148d263";
 const given = (new URLSearchParams(location.search).get("checkpoint") ?? "").replace(/^0x/, "").toLowerCase();
 // Only a well-formed root is used (it is also written into the page).
 const CHECKPOINT = /^[0-9a-f]{64}$/.test(given) ? given : PINNED;
@@ -165,7 +166,10 @@ async function follow(tipHash: string) {
         }
         const moved = tip?.hash !== accepted.hash;
         tip = accepted;
-        if (moved) void reread();
+        if (moved) {
+          void reread();
+          void recall();
+        }
         if (moved && bottom) flash($("number"));
       } else if (bottom && slotOf(bottom.timestamp) > floor) {
         const parent = await block(bottom.parent);
@@ -529,13 +533,13 @@ async function reread() {
     if (key !== reading || b !== tip) return;
     const ahead = aheadOfSigned(b);
     const blockNote =
-      sigError
-        ? `block ${fmt(b.number)} (node claim)`
+      sigError || !sigBlock
+        ? `block ${fmt(b.number)} (node claim — awaiting committee signature)`
         : ahead === 0
           ? `block ${fmt(b.number)} (signed by sync committee)`
-          : ahead !== undefined && sigBlock
+          : ahead !== undefined
             ? `newest block ${fmt(b.number)} (awaiting committee signature; signed through ${fmt(sigBlock.number)})`
-            : `block ${fmt(b.number)}`;
+            : `block ${fmt(b.number)} (node claim)`;
     const ms = Math.round(performance.now() - t);
     let value: string;
     let context: string;
@@ -604,6 +608,123 @@ function read(input: string) {
 
 // ---- Wiring ---------------------------------------------------------------------
 
+const CALL_PRESETS: { label: string; to: string; expr: string }[] = [
+  {
+    label: "USDC balance of vitalik.eth",
+    to: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+    expr: "balanceOf(address)(uint256:6 USDC) 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
+  },
+  {
+    label: "USDC token symbol",
+    to: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+    expr: "symbol()(string)",
+  },
+  {
+    label: "USDC total supply",
+    to: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
+    expr: "totalSupply()(uint256:6 USDC)",
+  },
+  {
+    label: "Wrapped ETH in WETH9",
+    to: "0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14",
+    expr: "totalSupply()(uint256:18 WETH)",
+  },
+];
+
+const evmClient = new WasmEvmClient(get);
+let activeCall: ParsedCallSpec | undefined;
+let lastCallOut: string | undefined;
+
+function renderCallWalk(b: Block, steps: EvmFetchStep[], gasUsed: number, reverted: boolean) {
+  const arrow = `<span class="hop-arrow" aria-hidden="true">→</span>`;
+  const anchor = `<span class="hop anchor"><span class="hop-top">block ${fmt(b.number)}</span><span class="hop-sub">${b.stateRoot.slice(0, 6)}…</span></span>`;
+  const hops = steps.map(
+    (s) =>
+      `<span class="hop ${s.source}" title="${esc(s.path)}"><span class="hop-top">${esc(s.label)}</span>` +
+      `<span class="hop-sub">${s.source === "local" ? "0 B" : kb(s.bytes)}</span></span>`,
+  );
+  const end = `<span class="hop result"><span class="hop-top">${reverted ? "reverted" : "evm ✓"}</span><span class="hop-sub">${fmt(gasUsed)} gas</span></span>`;
+  $("call-walk").innerHTML = `<div class="walk-row">${[anchor, ...hops, end].join(arrow)}</div>`;
+}
+
+async function recall() {
+  const spec = activeCall;
+  const b = tip;
+  if (!spec || !b) return;
+  const t = performance.now();
+  try {
+    const res = await evmClient.call(b.hash, { to: spec.to, data: spec.data }, spec.returnType);
+    if (spec !== activeCall || b !== tip) return;
+    const ms = Math.round(performance.now() - t);
+    const ahead = aheadOfSigned(b);
+    const blockNote =
+      sigError || !sigBlock
+        ? `block ${fmt(b.number)} (node claim — awaiting committee signature)`
+        : ahead === 0
+          ? `block ${fmt(b.number)} (signed by sync committee)`
+          : ahead !== undefined
+            ? `newest block ${fmt(b.number)} (awaiting committee signature; signed through ${fmt(sigBlock.number)})`
+            : `block ${fmt(b.number)} (node claim)`;
+
+    const el = $("call-value");
+    const explain = $("call-explain");
+    if (res.reverted) {
+      $("call-context").textContent = `Call to ${spec.to} reverted at ${blockNote}.`;
+      el.textContent = res.revertReason ?? res.haltReason ?? "Execution reverted";
+      explain.className = "fail";
+      explain.textContent = `Spent ${fmt(res.gasUsed)} gas before reverting (${fmt(ms)} ms). Raw data: ${res.outputHex}`;
+    } else {
+      const shown = res.decoded ?? res.outputHex;
+      $("call-context").textContent =
+        `${spec.signature ? `${spec.signature} on ` : "Call to "}${spec.to}, at ${blockNote}.` +
+        (res.decoded ? ` Raw hex: ${res.outputHex}` : "");
+      el.textContent = shown;
+      if (lastCallOut !== undefined && lastCallOut !== res.outputHex && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        el.classList.remove("flash");
+        void el.offsetWidth;
+        el.classList.add("flash");
+      }
+      lastCallOut = res.outputHex;
+      const net = res.steps.filter((s) => s.source !== "local");
+      const bytes = net.reduce((a, s) => a + s.bytes, 0);
+      explain.className = "";
+      explain.textContent = res.steps.length
+        ? `Executed locally in WebAssembly (${fmt(res.gasUsed)} gas, ${fmt(ms)} ms): checked ${plural(res.steps.length, "tile or bytecode file", "tiles and bytecode files")} (${kb(bytes)} fetched).`
+        : `All state tiles and bytecodes for this call were already verified in this browser's EVM cache — executed locally in ${fmt(ms)} ms (${fmt(res.gasUsed)} gas, 0 requests).`;
+    }
+    renderCallWalk(b, res.steps, res.gasUsed, res.reverted);
+  } catch (e) {
+    if (spec !== activeCall) return;
+    $("call-explain").className = "fail";
+    $("call-explain").textContent = `Call failed verification: ${(e as Error).message}`;
+    $("call-value").textContent = "Not shown";
+    $("call-walk").innerHTML = "";
+  }
+  renderVitals();
+}
+
+function runCall(toInput: string, exprInput: string) {
+  $("call-readout").hidden = false;
+  try {
+    activeCall = parseCallInput(toInput, exprInput);
+  } catch (e) {
+    activeCall = undefined;
+    $("call-context").textContent = "";
+    $("call-value").textContent = "";
+    $("call-walk").innerHTML = "";
+    $("call-explain").className = "fail";
+    $("call-explain").textContent = (e as Error).message;
+    return;
+  }
+  lastCallOut = undefined;
+  $("call-context").textContent = "";
+  $("call-value").textContent = "…";
+  $("call-explain").className = "";
+  $("call-explain").textContent = tip ? "Loading WebAssembly EVM and verifying state tiles." : "Waiting for the newest block first.";
+  $("call-walk").innerHTML = "";
+  void recall();
+}
+
 $("read-form").addEventListener("submit", (e) => {
   e.preventDefault();
   read($<HTMLInputElement>("key").value);
@@ -614,6 +735,20 @@ $("presets").addEventListener("click", (e) => {
   if (i === undefined) return;
   $<HTMLInputElement>("key").value = PRESETS[+i].key;
   read(PRESETS[+i].key);
+});
+
+$("call-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  runCall($<HTMLInputElement>("call-to").value, $<HTMLInputElement>("call-data").value);
+});
+$("call-presets").innerHTML = CALL_PRESETS.map((p, i) => `<button type="button" data-i="${i}">${p.label}</button>`).join("");
+$("call-presets").addEventListener("click", (e) => {
+  const i = (e.target as HTMLElement).dataset.i;
+  if (i === undefined) return;
+  const p = CALL_PRESETS[+i];
+  $<HTMLInputElement>("call-to").value = p.to;
+  $<HTMLInputElement>("call-data").value = p.expr;
+  runCall(p.to, p.expr);
 });
 
 const strip = $("strip");

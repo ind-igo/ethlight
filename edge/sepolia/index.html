@@ -130,25 +130,28 @@
   }
   button:hover:not(:disabled) { border-color: var(--ink); }
   button:disabled { opacity: 0.45; cursor: default; }
-  #read-form { display: flex; gap: 8px; margin: 20px 0 10px; }
-  #key {
+  #read-form, #call-form { display: flex; gap: 8px; margin: 20px 0 10px; }
+  #call-form { flex-wrap: wrap; }
+  #key, #call-to, #call-data {
     flex: 1; min-width: 0; font: 0.9rem var(--mono); color: var(--ink); background: var(--surface);
     border: 1px solid var(--rule); border-radius: 6px; padding: 9px 12px;
   }
-  #key::placeholder { color: var(--muted); opacity: 0.8; }
-  #read-form button { background: var(--ink); color: var(--ground); border-color: var(--ink); padding: 3px 20px; font-size: 1rem; }
-  #presets { display: flex; flex-wrap: wrap; gap: 5px; }
-  #presets button { font-size: 0.86rem; color: var(--muted); }
-  #presets button:hover { color: var(--ink); }
+  #call-to { flex: 0 1 26ch; min-width: 18ch; }
+  #call-data { flex: 1 1 30ch; }
+  #key::placeholder, #call-to::placeholder, #call-data::placeholder { color: var(--muted); opacity: 0.8; }
+  #read-form button, #call-form button { background: var(--ink); color: var(--ground); border-color: var(--ink); padding: 3px 20px; font-size: 1rem; }
+  #presets, #call-presets { display: flex; flex-wrap: wrap; gap: 5px; }
+  #presets button, #call-presets button { font-size: 0.86rem; color: var(--muted); }
+  #presets button:hover, #call-presets button:hover { color: var(--ink); }
   .readout { margin-top: 22px; padding: 18px 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
-  #read-context { font-size: 0.94rem; color: var(--muted); margin: 0 0 6px; overflow-wrap: anywhere; }
-  #read-value { font-size: 2.35rem; line-height: 1.1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; margin: 0; overflow-wrap: anywhere; }
-  #read-value.flash { animation: flash 900ms ease-out; }
-  #read-explain { margin: 10px 0 0; font-size: 0.98rem; color: var(--muted); line-height: 1.45; }
-  #read-explain.fail { color: var(--alarm); }
+  #read-context, #call-context { font-size: 0.94rem; color: var(--muted); margin: 0 0 6px; overflow-wrap: anywhere; }
+  #read-value, #call-value { font-size: 2.35rem; line-height: 1.1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; margin: 0; overflow-wrap: anywhere; }
+  #read-value.flash, #call-value.flash { animation: flash 900ms ease-out; }
+  #read-explain, #call-explain { margin: 10px 0 0; font-size: 0.98rem; color: var(--muted); line-height: 1.45; }
+  #read-explain.fail, #call-explain.fail { color: var(--alarm); }
 
   /* The path a read took, tile by tile (same chips as merkletile). */
-  #walk { margin-top: 16px; }
+  #walk, #call-walk { margin-top: 16px; }
   .walk-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
   .walk-row + .walk-row { margin-top: 7px; padding-left: 8px; }
   .hop-arrow { color: var(--muted); opacity: 0.55; font-size: 0.72rem; }
@@ -268,6 +271,28 @@
     </div>
   </section>
 
+  <section class="call">
+    <h2>Run a contract call in this browser</h2>
+    <p>A real Ethereum VM (<code>evm2</code> compiled to WebAssembly) executes view calls locally here. Whenever an opcode touches an account, bytecode, or storage slot it hasn't seen yet, the browser fetches and hashes that tile before letting execution continue.</p>
+    <form id="call-form">
+      <input id="call-to" name="to" autocomplete="off" spellcheck="false" aria-label="Contract address" placeholder="0x contract address">
+      <input id="call-data" name="data" autocomplete="off" spellcheck="false" aria-label="Function signature or 0x calldata" placeholder="symbol()(string) or 0x calldata">
+      <button type="submit">Call</button>
+    </form>
+    <div id="call-presets" role="group" aria-label="Contract call examples"></div>
+    <div class="readout" id="call-readout" hidden>
+      <p id="call-context"></p>
+      <p id="call-value"></p>
+      <p id="call-explain" role="status"></p>
+      <div id="call-walk"></div>
+      <div class="sources">
+        <span><i class="swatch local"></i>Already in this browser</span>
+        <span><i class="swatch edge"></i>CDN cache</span>
+        <span><i class="swatch origin"></i>The node itself</span>
+      </div>
+    </div>
+  </section>
+
   <section class="node">
     <h2>The node behind this page</h2>
     <p>One small process holds Sepolia's live state in a few gigabytes of memory, with a bucket of object storage behind it and a small disk cache in front. Everything it serves is named by its hash, so the CDN can keep answers forever and repeat readers never reach it.</p>
@@ -300,11 +325,12 @@
       <li><a id="api-tile"><code>/v1/a/&lt;path&gt;/&lt;node hash&gt;</code></a><span>A tile of the account trie: one node and the nodes just under it.</span></li>
       <li><code>/v1/s/&lt;keccak(address)&gt;/&lt;path&gt;/&lt;node hash&gt;</code><span>A tile of one contract's storage.</span></li>
       <li><code>/v1/c/&lt;code hash&gt;</code><span>A contract's bytecode.</span></li>
+      <li><a href="/evm.wasm"><code>/evm.wasm</code></a><span>The verified WebAssembly EVM used above; for local JSON-RPC on port 8545, run <code>ethlight-rpc</code>.</span></li>
     </ul>
   </section>
 
   <footer>ethlight is an experiment running on Sepolia. For a recorded mainnet walk-through of the tile format, see <a href="https://merkletile.indigo.foo">merkletile</a>.</footer>
 </div>
-<script type="module" src="/app.js?v=2"></script>
+<script type="module" src="/app.js?v=3"></script>
 </body>
 </html>

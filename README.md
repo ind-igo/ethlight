@@ -21,6 +21,8 @@ Design: [docs/design.md](docs/design.md), [docs/origin.md](docs/origin.md), and 
 |---|---|
 | `crates/tile` | Tile build, edge check, and reads through tiles |
 | `crates/head` | Verified execution heads from beacon light-client updates and Gloas envelopes |
+| `crates/evm` | `ethlight-evm`: sans-I/O verified EVM (`evm2`) and EIP-1186 proof engine over tiles (native + WASM) |
+| `crates/rpc` | `ethlight-rpc`: local verified Ethereum JSON-RPC server (`eth_call`, `eth_estimateGas`, `eth_getProof`, …) |
 | `crates/node` | `ethlight`: execution-free state origin and tiered NVMe + S3 storage engine |
 | `crates/read` | `ethlight-read`: cold reads over HTTP, with what each one cost |
-| `edge/` | Browser light-client UIs (`ethlight-sepolia.indigo.foo` live origin, `merkletile.indigo.foo` explainer) + IaC |
+| `edge/` | Browser light-client UIs (`ethlight-sepolia.indigo.foo` live origin + WASM `eth_call`, `merkletile.indigo.foo` explainer) + IaC |

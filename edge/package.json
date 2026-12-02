@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "page": "bun build page/main.ts --outfile public/app.js --minify --target browser",
+    "wasm:evm": "cargo build --target wasm32-unknown-unknown --profile wasm -p ethlight-evm && cp ../target/wasm32-unknown-unknown/wasm/ethlight_evm.wasm sepolia/evm.wasm",
     "page:sepolia": "bun build page/live.ts --outfile sepolia/app.js --minify --target browser",
     "dev:sepolia": "bun scripts/dev-sepolia.ts",
     "deploy": "bun run page && alchemy deploy",
