@@ -15,12 +15,14 @@ use crate::trie_util::nibbles_prefix_u32;
 use alloy_primitives::{keccak256, Bytes, B256, KECCAK256_EMPTY};
 use alloy_trie::Nibbles;
 use ethlight_tile::{Ref, Source, SourceError};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Errors returned by [`NodeState`] mutation operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,10 +286,16 @@ pub struct HeadCache {
     pub updates: Option<Bytes>,
     /// Latest verified finality update JSON.
     pub finality: Option<Bytes>,
+    /// Monotonic sequence incremented whenever `finality` changes.
+    pub finality_seq: u64,
     /// Latest verified optimistic update JSON.
     pub optimistic: Option<Bytes>,
+    /// Monotonic sequence incremented whenever `optimistic` changes.
+    pub optimistic_seq: u64,
     /// Latest ingested execution head JSON (`/head/latest.json`, short TTL).
     pub latest: Option<Bytes>,
+    /// Monotonic sequence incremented whenever `latest` changes.
+    pub latest_seq: u64,
     /// Optional NVMe persistence directory (`<nvme_dir>/head`) for immutable bootstraps & period updates.
     pub head_dir: Option<PathBuf>,
 }
@@ -363,8 +371,43 @@ pub struct NodeState<B: FinalizedBackend> {
     pub head_files: RwLock<HeadCache>,
     /// Optional resolver for `/head/bootstrap/<cp>` and `/head/updates/<period>` cache misses.
     head_resolver: RwLock<Option<Arc<dyn HeadMissResolver>>>,
+    /// Monotonic generation + condvar waking `/head/events` SSE subscribers on head updates or shutdown.
+    head_events: (Mutex<u64>, Condvar),
+    /// Active `/head/events` SSE subscriber count (bounded by HTTP server cap).
+    sse_subscribers: AtomicUsize,
+    /// Per-client-IP active `/head/events` SSE subscriber counts.
+    sse_ips: Mutex<HashMap<String, usize>>,
     /// Live health metrics updated by ingest/storage components.
     health_metrics: RwLock<HealthMetrics>,
+}
+
+/// Reason an incoming `/head/events` SSE subscription was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseAcquireError {
+    GlobalCap,
+    PerIpCap,
+}
+
+/// RAII token tracking one active `/head/events` SSE subscriber on [`NodeState`].
+pub struct SseSubscriberGuard<B: FinalizedBackend> {
+    state: Arc<NodeState<B>>,
+    ip_key: String,
+}
+
+impl<B: FinalizedBackend> Drop for SseSubscriberGuard<B> {
+    fn drop(&mut self) {
+        let mut ips = self.state.sse_ips.lock();
+        if !self.ip_key.is_empty() {
+            if let Some(c) = ips.get_mut(&self.ip_key) {
+                if *c <= 1 {
+                    ips.remove(&self.ip_key);
+                } else {
+                    *c -= 1;
+                }
+            }
+        }
+        self.state.sse_subscribers.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl<B: FinalizedBackend> NodeState<B> {
@@ -376,6 +419,9 @@ impl<B: FinalizedBackend> NodeState<B> {
             write_lock: Mutex::new(()),
             head_files: RwLock::new(HeadCache::default()),
             head_resolver: RwLock::new(None),
+            head_events: (Mutex::new(0), Condvar::new()),
+            sse_subscribers: AtomicUsize::new(0),
+            sse_ips: Mutex::new(HashMap::new()),
             health_metrics: RwLock::new(HealthMetrics::default()),
         }
     }
@@ -1004,21 +1050,122 @@ impl<B: FinalizedBackend> NodeState<B> {
         self.head_files.write().updates = Some(body);
     }
 
-    /// Update `/head/finality` payload.
-    pub fn set_finality_update(&self, body: Bytes) {
-        self.head_files.write().finality = Some(body);
-    }
-
-    /// Update `/head/optimistic` payload.
-    pub fn set_optimistic_update(&self, body: Bytes) {
-        self.head_files.write().optimistic = Some(body);
-    }
-
-    /// Update `/head/latest` payload.
-    pub fn set_latest_head(&self, head: &LatestHead) {
-        if let Ok(vec) = serde_json::to_vec(head) {
-            self.head_files.write().latest = Some(Bytes::from(vec));
+    fn update_head_slot(slot: &mut Option<Bytes>, seq: &mut u64, next: Bytes) -> bool {
+        if slot.as_ref() == Some(&next) {
+            return false;
         }
+        *slot = Some(next);
+        *seq = seq.wrapping_add(1);
+        true
+    }
+
+    /// Update `/head/finality` payload and notify `/head/events` subscribers if changed.
+    pub fn set_finality_update(&self, body: Bytes) {
+        let changed = {
+            let mut h = self.head_files.write();
+            let HeadCache { finality, finality_seq, .. } = &mut *h;
+            Self::update_head_slot(finality, finality_seq, body)
+        };
+        if changed {
+            self.bump_head_event_gen();
+        }
+    }
+
+    /// Update `/head/optimistic` payload and notify `/head/events` subscribers if changed.
+    pub fn set_optimistic_update(&self, body: Bytes) {
+        let changed = {
+            let mut h = self.head_files.write();
+            let HeadCache { optimistic, optimistic_seq, .. } = &mut *h;
+            Self::update_head_slot(optimistic, optimistic_seq, body)
+        };
+        if changed {
+            self.bump_head_event_gen();
+        }
+    }
+
+    /// Update `/head/latest` payload and notify `/head/events` subscribers if changed.
+    pub fn set_latest_head(&self, head: &LatestHead) {
+        let Ok(vec) = serde_json::to_vec(head) else {
+            return;
+        };
+        let changed = {
+            let mut h = self.head_files.write();
+            let HeadCache { latest, latest_seq, .. } = &mut *h;
+            Self::update_head_slot(latest, latest_seq, Bytes::from(vec))
+        };
+        if changed {
+            self.bump_head_event_gen();
+        }
+    }
+
+    fn bump_head_event_gen(&self) {
+        let mut g = self.head_events.0.lock();
+        *g = g.wrapping_add(1);
+        self.head_events.1.notify_all();
+    }
+
+    /// Wake all `/head/events` subscribers immediately (e.g. on HTTP server shutdown).
+    pub fn wake_head_events(&self) {
+        let _g = self.head_events.0.lock();
+        self.head_events.1.notify_all();
+    }
+
+    /// Current `/head/events` broadcast generation.
+    pub fn head_event_gen(&self) -> u64 {
+        *self.head_events.0.lock()
+    }
+
+    /// Block until `head_event_gen() != last_gen`, `stop` is set, or `timeout` elapses.
+    pub fn wait_head_event(
+        &self,
+        last_gen: u64,
+        timeout: Duration,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> u64 {
+        let mut g = self.head_events.0.lock();
+        if *g == last_gen && !stop.load(Ordering::Acquire) {
+            let _ = self.head_events.1.wait_for(&mut g, timeout);
+        }
+        *g
+    }
+
+    /// Acquire a bounded `/head/events` subscriber slot (`None` when `>= max`).
+    pub fn try_acquire_sse_subscriber(
+        self: &Arc<Self>,
+        max: usize,
+    ) -> Option<SseSubscriberGuard<B>> {
+        self.try_acquire_sse_subscriber_for_ip(max, max, "").ok()
+    }
+
+    /// Acquire a `/head/events` subscriber slot enforcing both global (`max_total`)
+    /// and per-client-IP (`max_per_ip`) concurrency limits.
+    pub fn try_acquire_sse_subscriber_for_ip(
+        self: &Arc<Self>,
+        max_total: usize,
+        max_per_ip: usize,
+        ip_key: &str,
+    ) -> Result<SseSubscriberGuard<B>, SseAcquireError> {
+        let mut ips = self.sse_ips.lock();
+        let cur_total = self.sse_subscribers.load(Ordering::Relaxed);
+        if cur_total >= max_total {
+            return Err(SseAcquireError::GlobalCap);
+        }
+        if !ip_key.is_empty() {
+            let cur_ip = ips.get(ip_key).copied().unwrap_or(0);
+            if cur_ip >= max_per_ip {
+                return Err(SseAcquireError::PerIpCap);
+            }
+            *ips.entry(ip_key.to_owned()).or_insert(0) += 1;
+        }
+        self.sse_subscribers.fetch_add(1, Ordering::Relaxed);
+        Ok(SseSubscriberGuard {
+            state: Arc::clone(self),
+            ip_key: ip_key.to_owned(),
+        })
+    }
+
+    pub fn active_sse_subscribers(&self) -> usize {
+        self.sse_subscribers.load(Ordering::Relaxed)
     }
 
     /// Mutate runtime health metrics (slot, lag, pinned count, S3 stats).

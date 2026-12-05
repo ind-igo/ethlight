@@ -219,6 +219,17 @@ let lastOpt = "";
 let lastFin = "";
 let retryAt = 0;
 let syncing = false;
+let syncQueued = false;
+let restQueued = false;
+let sseSource: EventSource | undefined;
+let sseConnected = false;
+let lastSseAt = 0;
+let sseRetryAt = 0;
+let badSseRestAt = 0;
+const pendingSse: { fin?: string; opt?: string; latest?: string } = {};
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
 
 const bytes = async (path: string) => {
   const res = await fetch(path, { signal: patience() });
@@ -228,7 +239,6 @@ const bytes = async (path: string) => {
 
 async function loadCommittees(): Promise<Committees> {
   const boot = await bytes(`/head/bootstrap/${CHECKPOINT}`);
-  const dec = new TextDecoder();
   const bootSlot = Number((JSON.parse(dec.decode(boot)) as { data: { header: { beacon: { slot: string } } } }).data.header.beacon.slot);
   const first = Math.floor(bootSlot / 8192);
   const cur = Math.floor(slotOf(nowSecs()) / 8192);
@@ -241,66 +251,176 @@ async function loadCommittees(): Promise<Committees> {
     const slot = Number((JSON.parse(text) as { data?: { attested_header?: { beacon?: { slot?: string } } } })?.data?.attested_header?.beacon?.slot ?? -1);
     if (Math.floor(slot / 8192) === cur) parts.push(text);
   }
-  return verifyCommittees(SEPOLIA, CHECKPOINT, boot, new TextEncoder().encode(`[${parts.join(",")}]`));
+  return verifyCommittees(SEPOLIA, CHECKPOINT, boot, enc.encode(`[${parts.join(",")}]`));
 }
 
-async function sync() {
-  if (document.hidden || syncing) return;
-  syncing = true;
+function applySignedPayloads(
+  comms: Committees,
+  optText: string | undefined,
+  optBytes: Uint8Array | undefined,
+  finText: string | undefined,
+  finBytes: Uint8Array | undefined,
+) {
+  if (optText && optBytes && optText !== lastOpt) {
+    const t = performance.now();
+    const next = verifySigned(comms, optBytes, "optimistic");
+    // A cache or stream replay may hand back an older update; never step backwards.
+    if (!signedTip || next.slot >= signedTip.slot) (signedTip = next), (sigMs = performance.now() - t);
+    lastOpt = optText;
+  }
+  if (finText && finBytes && finText !== lastFin) {
+    const next = verifySigned(comms, finBytes, "finality");
+    if (!signedFin || next.slot >= signedFin.slot) signedFin = next;
+    lastFin = finText;
+  }
+}
+
+function parseLatestJson(raw: string | undefined): LatestHeadJson | undefined {
+  if (!raw) return undefined;
   try {
-    const dec = new TextDecoder();
-    const latestTask = bytes("/head/latest.json")
-      .then((b) => JSON.parse(dec.decode(b)) as LatestHeadJson)
-      .catch(() => undefined);
-
-    if (nowSecs() >= retryAt) {
-      try {
-        if (!committees) {
-          committees = await loadCommittees();
-        }
-        const [opt, fin] = await Promise.all([bytes("/head/optimistic.json"), bytes("/head/finality.json")]);
-        const optText = dec.decode(opt);
-        if (optText !== lastOpt) {
-          const t = performance.now();
-          const next = verifySigned(committees, opt, "optimistic");
-          // A cache may hand back an older update; never step backwards.
-          if (!signedTip || next.slot >= signedTip.slot) (signedTip = next), (sigMs = performance.now() - t);
-          lastOpt = optText;
-        }
-        const finText = dec.decode(fin);
-        if (finText !== lastFin) {
-          const next = verifySigned(committees, fin, "finality");
-          if (!signedFin || next.slot >= signedFin.slot) signedFin = next;
-          lastFin = finText;
-        }
-        sigError = "";
-      } catch (e) {
-        sigError = (e as Error).message;
-        if (/no sync committee/.test(sigError)) {
-          committees = undefined;
-          retryAt = nowSecs() + 12;
-        } else {
-          retryAt = nowSecs() + 60;
-        }
-      }
+    const parsed = JSON.parse(raw) as Partial<LatestHeadJson>;
+    if (typeof parsed?.hash === "string" && typeof parsed?.number === "number") {
+      return parsed as LatestHeadJson;
     }
+  } catch {
+    // ignore malformed JSON
+  }
+  return undefined;
+}
 
-    const nextLatest = await latestTask;
-    if (nextLatest) latestHead = nextLatest;
+async function verifyHeadStep(
+  doRest: boolean,
+  sseOpt: string | undefined,
+  sseFin: string | undefined,
+) {
+  if ((!doRest && !sseOpt && !sseFin) || nowSecs() < retryAt) return;
+  try {
+    if (!committees) committees = await loadCommittees();
+    if (doRest) {
+      const [opt, fin] = await Promise.all([bytes("/head/optimistic.json"), bytes("/head/finality.json")]);
+      applySignedPayloads(committees, dec.decode(opt), opt, dec.decode(fin), fin);
+    } else {
+      applySignedPayloads(
+        committees,
+        sseOpt,
+        sseOpt ? enc.encode(sseOpt) : undefined,
+        sseFin,
+        sseFin ? enc.encode(sseFin) : undefined,
+      );
+    }
+    sigError = "";
+  } catch (e) {
+    const msg = (e as Error).message;
+    if (!doRest) {
+      if (/no sync committee/.test(msg)) committees = undefined;
+      if (nowSecs() >= badSseRestAt) {
+        badSseRestAt = nowSecs() + 10;
+        restQueued = true;
+      }
+      return;
+    }
+    sigError = msg;
+    if (/no sync committee/.test(sigError)) {
+      committees = undefined;
+      retryAt = nowSecs() + 12;
+    } else {
+      retryAt = nowSecs() + 60;
+    }
+  }
+}
 
-    if (signedTip && sigBlock?.hash !== signedTip.hash) sigBlock = await block(signedTip.hash).catch(() => undefined);
-    if (signedFin && finBlock?.hash !== signedFin.hash) finBlock = await block(signedFin.hash).catch(() => undefined);
+async function runSyncStep(doRest: boolean) {
+  const sseFin = pendingSse.fin;
+  const sseOpt = pendingSse.opt;
+  const sseLat = pendingSse.latest;
+  pendingSse.fin = undefined;
+  pendingSse.opt = undefined;
+  pendingSse.latest = undefined;
 
-    const latestHash = latestHead?.hash.replace(/^0x/, "") ?? health?.tip_hash.replace(/^0x/, "");
-    const targetHash = sigError
+  const latestTask = doRest
+    ? bytes("/head/latest.json")
+        .then((b) => parseLatestJson(dec.decode(b)))
+        .catch(() => undefined)
+    : Promise.resolve(parseLatestJson(sseLat));
+
+  await verifyHeadStep(doRest, sseOpt, sseFin);
+
+  const nextLatest = await latestTask;
+  if (nextLatest) {
+    const prevHash = latestHead?.hash.replace(/^0x/, "");
+    const prevStillLinked = prevHash ? aheadOfSigned(headers.get(prevHash)) !== undefined : false;
+    if (!latestHead || nextLatest.number >= latestHead.number || !prevStillLinked) {
+      latestHead = nextLatest;
+    }
+  }
+
+  if (signedTip && sigBlock?.hash !== signedTip.hash) sigBlock = await block(signedTip.hash).catch(() => undefined);
+  if (signedFin && finBlock?.hash !== signedFin.hash) finBlock = await block(signedFin.hash).catch(() => undefined);
+
+  const latestHash = latestHead?.hash.replace(/^0x/, "") ?? health?.tip_hash.replace(/^0x/, "");
+  const targetHash = sigError
+    ? latestHash
+    : latestHash && sigBlock && (!latestHead || latestHead.number >= sigBlock.number)
       ? latestHash
-      : latestHash && sigBlock && (!latestHead || latestHead.number >= sigBlock.number)
-        ? latestHash
-        : signedTip?.hash;
-    if (targetHash) void follow(targetHash);
-    render();
+      : signedTip?.hash;
+  if (targetHash) void follow(targetHash);
+  render();
+}
+
+async function sync(fetchRest = true) {
+  if (document.hidden) return;
+  if (syncing) {
+    if (fetchRest) restQueued = true;
+    else syncQueued = true;
+    return;
+  }
+  syncing = true;
+  let nextRest = fetchRest;
+  try {
+    while (nextRest || restQueued || syncQueued || pendingSse.fin || pendingSse.opt || pendingSse.latest) {
+      syncQueued = false;
+      const doRest = nextRest || restQueued;
+      nextRest = false;
+      restQueued = false;
+      await runSyncStep(doRest);
+    }
   } finally {
     syncing = false;
+  }
+}
+
+const SSE_TOPIC_KEYS = { finality: "fin", optimistic: "opt", latest: "latest" } as const;
+
+function connectHeadEvents() {
+  if (document.hidden) {
+    sseSource?.close();
+    sseSource = undefined;
+    sseConnected = false;
+    return;
+  }
+  if (sseSource || typeof EventSource === "undefined") return;
+  const es = new EventSource("/head/events");
+  sseSource = es;
+  es.onopen = () => {
+    sseConnected = true;
+    lastSseAt = nowSecs();
+    sseRetryAt = 0;
+  };
+  es.onerror = () => {
+    sseConnected = false;
+    if (es.readyState === EventSource.CLOSED) {
+      es.close();
+      if (sseSource === es) sseSource = undefined;
+      sseRetryAt = nowSecs() + 10;
+    }
+  };
+  for (const [topic, slot] of Object.entries(SSE_TOPIC_KEYS) as [keyof typeof SSE_TOPIC_KEYS, "fin" | "opt" | "latest"][]) {
+    es.addEventListener(topic, (e) => {
+      sseConnected = true;
+      lastSseAt = nowSecs();
+      pendingSse[slot] = (e as MessageEvent<string>).data;
+      void sync(false);
+    });
   }
 }
 
@@ -767,11 +887,18 @@ $("trust-checkpoint").innerHTML =
   `A single finalized Sepolia block root, <code>${short(CHECKPOINT)}</code>, fixed in this page's source. Add <code>?checkpoint=0x…</code> to the address to use one you trust instead. ` +
   `From it the browser follows the sync committee's BLS signatures, and checks that any newer tip headers chain directly onto the latest signed block.`;
 
-document.addEventListener("visibilitychange", () => void poll().then(sync));
-setInterval(() => void sync(), 3000);
+document.addEventListener("visibilitychange", () => {
+  connectHeadEvents();
+  if (!document.hidden) void poll().then(() => sync(true));
+});
+setInterval(() => {
+  if (!document.hidden && !sseSource && nowSecs() >= sseRetryAt) connectHeadEvents();
+  if (!sseConnected || nowSecs() - lastSseAt >= 20) void sync(true);
+}, 3000);
 setInterval(() => void poll(), 12_000);
 setInterval(() => {
   renderHead();
   renderStrip();
 }, 1000);
-void poll().then(sync);
+connectHeadEvents();
+void poll().then(() => sync(true));

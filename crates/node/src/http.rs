@@ -23,12 +23,27 @@ pub const CACHE_LATEST: &str = "public, max-age=2, stale-while-revalidate=6";
 pub const CACHE_APP_ASSET: &str = "public, max-age=60, stale-while-revalidate=300";
 pub const CACHE_NEGATIVE: &str = "public, max-age=60";
 pub const CACHE_NO_STORE: &str = "no-store";
+pub const CACHE_SSE: &str = "no-store, no-cache, must-revalidate";
 
 pub const CONTENT_TYPE_OCTET_STREAM: &str = "application/octet-stream";
 pub const CONTENT_TYPE_JSON: &str = "application/json";
 pub const CONTENT_TYPE_HTML: &str = "text/html; charset=utf-8";
 pub const CONTENT_TYPE_JS: &str = "text/javascript; charset=utf-8";
 pub const CONTENT_TYPE_WASM: &str = "application/wasm";
+pub const CONTENT_TYPE_SSE: &str = "text/event-stream; charset=utf-8";
+
+/// Maximum concurrent `/head/events` SSE subscribers served per origin process.
+pub const MAX_SSE_SUBSCRIBERS: usize = 512;
+
+/// Maximum concurrent `/head/events` SSE subscribers allowed from one client IP.
+pub const MAX_SSE_PER_IP: usize = 8;
+
+/// Idle interval between `: keepalive` comments on `/head/events`.
+const SSE_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Maximum lifetime of a single `/head/events` stream before clean chunked EOF
+/// (clients auto-reconnect via `retry: 2000`; checked between periodic writes).
+const MAX_SSE_STREAM_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub const CORS_ALLOW_ORIGIN: &str = "*";
 pub const CORS_EXPOSE_HEADERS: &str = "Cache-Control, CF-Cache-Status";
@@ -299,6 +314,22 @@ fn handle_head<B: FinalizedBackend>(state: &NodeState<B>, rest: &str, query: &st
             Some(b) => Response::ok_json(b.to_vec(), CACHE_LATEST),
             None => Response::error(404),
         },
+        ["events"] => {
+            let mut body = Vec::from(&b": connected\nretry: 2000\n\n"[..]);
+            let mut cursors = (0, 0, 0);
+            append_pending_head_sse_events(state, &mut cursors, &mut body);
+            Response {
+                status: 200,
+                headers: vec![
+                    ("Cache-Control", CACHE_SSE),
+                    ("Content-Type", CONTENT_TYPE_SSE),
+                    ("X-Accel-Buffering", "no"),
+                    ("Access-Control-Allow-Origin", CORS_ALLOW_ORIGIN),
+                    ("Access-Control-Expose-Headers", CORS_EXPOSE_HEADERS),
+                ],
+                body,
+            }
+        }
         _ => Response::error(400),
     }
 }
@@ -368,11 +399,144 @@ fn parse_nibbles(s: &str) -> Result<Nibbles, u16> {
     Ok(Nibbles::from_nibbles(nibs?))
 }
 
+/// Format one SSE event (`event: <name>\ndata: ...\n\n`), splitting multi-line
+/// payloads onto separate `data: ` lines so embedded newlines cannot break framing.
+fn append_sse_event(out: &mut Vec<u8>, event: &str, data: &[u8]) {
+    out.extend_from_slice(b"event: ");
+    out.extend_from_slice(event.as_bytes());
+    out.push(b'\n');
+    for raw_line in data.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out.push(b'\n');
+}
+
+/// Snapshot any newly updated `finality`, `optimistic`, and `latest` payloads
+/// from `state.head_files` since `cursors` and append them as SSE frames.
+fn append_pending_head_sse_events<B: FinalizedBackend>(
+    state: &NodeState<B>,
+    cursors: &mut (u64, u64, u64),
+    out: &mut Vec<u8>,
+) {
+    let (fin, opt, lat) = {
+        let h = state.head_files.read();
+        let fin = if h.finality_seq != cursors.0 {
+            cursors.0 = h.finality_seq;
+            h.finality.clone()
+        } else {
+            None
+        };
+        let opt = if h.optimistic_seq != cursors.1 {
+            cursors.1 = h.optimistic_seq;
+            h.optimistic.clone()
+        } else {
+            None
+        };
+        let lat = if h.latest_seq != cursors.2 {
+            cursors.2 = h.latest_seq;
+            h.latest.clone()
+        } else {
+            None
+        };
+        (fin, opt, lat)
+    };
+    if let Some(b) = fin {
+        append_sse_event(out, "finality", &b);
+    }
+    if let Some(b) = opt {
+        append_sse_event(out, "optimistic", &b);
+    }
+    if let Some(b) = lat {
+        append_sse_event(out, "latest", &b);
+    }
+}
+
+fn write_http_chunk(w: &mut dyn io::Write, payload: &[u8]) -> io::Result<()> {
+    if payload.is_empty() {
+        return Ok(());
+    }
+    write!(w, "{:X}\r\n", payload.len())?;
+    w.write_all(payload)?;
+    w.write_all(b"\r\n")?;
+    w.flush()
+}
+
+/// Stream live `/head/events` (`finality`, `optimistic`, `latest`) over HTTP/1.1
+/// chunked transfer encoding until client disconnect, server shutdown, or max lifetime.
+///
+/// Note: `tiny_http::Request::into_writer()` wraps the underlying socket in an opaque
+/// `Box<dyn Write + Send>` without exposing `RawFd` for `SO_SNDTIMEO`; `MAX_SSE_PER_IP`
+/// (`8`) + `256 KiB` thread stacks isolate any single zero-window peer to `<= 2 MiB` RAM
+/// and `0` HTTP worker threads.
+pub(crate) fn serve_head_events_stream<B: FinalizedBackend>(
+    mut writer: Box<dyn io::Write + Send + 'static>,
+    state: Arc<NodeState<B>>,
+    stop: Arc<AtomicBool>,
+    _guard: crate::state::SseSubscriberGuard<B>,
+    keepalive_interval: std::time::Duration,
+    max_lifetime: std::time::Duration,
+) {
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: {CONTENT_TYPE_SSE}\r\n\
+         Cache-Control: {CACHE_SSE}\r\n\
+         Transfer-Encoding: chunked\r\n\
+         X-Accel-Buffering: no\r\n\
+         Access-Control-Allow-Origin: {CORS_ALLOW_ORIGIN}\r\n\
+         Access-Control-Expose-Headers: {CORS_EXPOSE_HEADERS}\r\n\
+         Connection: close\r\n\r\n"
+    );
+
+    if writer.write_all(headers.as_bytes()).is_err() {
+        return;
+    }
+
+    let started = std::time::Instant::now();
+    let mut cursors = (0u64, 0u64, 0u64);
+    let mut buf = Vec::with_capacity(4096);
+    buf.extend_from_slice(b": connected\nretry: 2000\n\n");
+    let mut last_gen = state.head_event_gen();
+    append_pending_head_sse_events(&state, &mut cursors, &mut buf);
+    if write_http_chunk(&mut *writer, &buf).is_err() {
+        return;
+    }
+
+    while !stop.load(Ordering::Acquire) && started.elapsed() < max_lifetime {
+        let rem_life = max_lifetime.saturating_sub(started.elapsed());
+        let wait = keepalive_interval.min(rem_life);
+        if wait.is_zero() {
+            break;
+        }
+        let next_gen = state.wait_head_event(last_gen, wait, &stop);
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        buf.clear();
+        if next_gen != last_gen {
+            last_gen = next_gen;
+            append_pending_head_sse_events(&state, &mut cursors, &mut buf);
+        }
+        if buf.is_empty() {
+            buf.extend_from_slice(b": keepalive\n\n");
+        }
+        if write_http_chunk(&mut *writer, &buf).is_err() {
+            return;
+        }
+    }
+
+    let _ = writer.write_all(b"0\r\n\r\n");
+    let _ = writer.flush();
+}
+
 /// Handle to a running background HTTP server spawned by [`spawn_http`].
 pub struct HttpServerHandle {
     addr: SocketAddr,
     server: Arc<tiny_http::Server>,
     stop: Arc<AtomicBool>,
+    wake_sse: Box<dyn FnOnce() + Send>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -382,9 +546,10 @@ impl HttpServerHandle {
         self.addr
     }
 
-    /// Signal all worker threads to stop, wake every blocked worker, and join them.
+    /// Signal all worker threads to stop, wake every blocked worker and SSE stream, and join HTTP workers.
     pub fn shutdown(self) {
         self.stop.store(true, Ordering::Release);
+        (self.wake_sse)();
         for _ in 0..self.workers.len() {
             self.server.unblock();
         }
@@ -413,6 +578,21 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn is_request_authorized<'a>(
+    url: &str,
+    origin_secret_header: impl IntoIterator<Item = &'a str>,
+    expected_secret: Option<&str>,
+) -> bool {
+    let path = url.split_once('?').map_or(url, |(p, _)| p);
+    match expected_secret {
+        None => true,
+        Some(_) if path == "/healthz" => true,
+        Some(expected) => origin_secret_header
+            .into_iter()
+            .any(|v| constant_time_eq(v.as_bytes(), expected.as_bytes())),
+    }
+}
+
 /// Dispatch one `tiny_http` method + raw URL (with optional `?query`) against
 /// [`NodeState`] with `catch_unwind` panic isolation and optional `X-Origin-Secret`
 /// enforcement (leaving `/healthz` accessible for health probes).
@@ -423,15 +603,7 @@ fn dispatch_http_authorized<'a, B: FinalizedBackend>(
     origin_secret_header: impl IntoIterator<Item = &'a str>,
     expected_secret: Option<&str>,
 ) -> Response {
-    let path = url.split_once('?').map_or(url, |(p, _)| p);
-    let authorized = match expected_secret {
-        None => true,
-        Some(_) if path == "/healthz" => true,
-        Some(expected) => origin_secret_header
-            .into_iter()
-            .any(|v| constant_time_eq(v.as_bytes(), expected.as_bytes())),
-    };
-    if authorized {
+    if is_request_authorized(url, origin_secret_header, expected_secret) {
         dispatch_http(state, method, url)
     } else {
         Response::error(403)
@@ -494,42 +666,122 @@ pub fn spawn_http_with_config<B: FinalizedBackend + 'static>(
     let secret = Arc::new(http_cfg.origin_secret);
     let mut workers = Vec::with_capacity(worker_count);
 
+    let wake_state = Arc::clone(&state);
+    let wake_sse: Box<dyn FnOnce() + Send> = Box::new(move || wake_state.wake_head_events());
+
     for _ in 0..worker_count {
         let server = Arc::clone(&server);
         let state = Arc::clone(&state);
         let stop = Arc::clone(&stop);
         let secret = Arc::clone(&secret);
         workers.push(thread::spawn(move || {
-            loop {
-                if stop.load(Ordering::Acquire) {
+            while !stop.load(Ordering::Acquire) {
+                let Ok(req) = server.recv() else {
                     break;
-                }
-                let req = match server.recv() {
-                    Ok(req) => req,
-                    Err(_) => break,
                 };
-                let header_vals = req
-                    .headers()
-                    .iter()
-                    .filter(|h| h.field.equiv("X-Origin-Secret"))
-                    .map(|h| h.value.as_str());
-                let r = dispatch_http_authorized(
-                    &state,
-                    req.method(),
-                    req.url(),
-                    header_vals,
-                    secret.as_deref(),
-                );
-                let mut res = tiny_http::Response::from_data(r.body).with_status_code(r.status);
-                for (k, v) in r.headers {
-                    res.add_header(tiny_http::Header::from_bytes(k, v).expect("static header"));
-                }
-                let _ = req.respond(res);
+                handle_worker_request(req, &state, &stop, secret.as_deref());
             }
         }));
     }
 
-    Ok(HttpServerHandle { addr: bound_addr, server, stop, workers })
+    Ok(HttpServerHandle { addr: bound_addr, server, stop, wake_sse, workers })
+}
+
+fn extract_sse_client_ip(req: &tiny_http::Request) -> String {
+    if let Some(cf_ip) = req
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("CF-Connecting-IP"))
+        .map(|h| h.value.as_str().trim())
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+    {
+        return cf_ip.to_owned();
+    }
+    req.remote_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default()
+}
+
+fn handle_worker_request<B: FinalizedBackend + 'static>(
+    req: tiny_http::Request,
+    state: &Arc<NodeState<B>>,
+    stop: &Arc<AtomicBool>,
+    expected_secret: Option<&str>,
+) {
+    let is_chunked_sse = {
+        let path = req.url().split_once('?').map_or(req.url(), |(p, _)| p);
+        *req.method() == tiny_http::Method::Get
+            && path == "/head/events"
+            && *req.http_version() >= tiny_http::HTTPVersion(1, 1)
+    };
+    if is_chunked_sse {
+        let authorized = is_request_authorized(
+            req.url(),
+            req.headers()
+                .iter()
+                .filter(|h| h.field.equiv("X-Origin-Secret"))
+                .map(|h| h.value.as_str()),
+            expected_secret,
+        );
+        if !authorized {
+            respond_plain(req, Response::error(403));
+            return;
+        }
+        let ip_key = extract_sse_client_ip(&req);
+        let guard = match state.try_acquire_sse_subscriber_for_ip(
+            MAX_SSE_SUBSCRIBERS,
+            MAX_SSE_PER_IP,
+            &ip_key,
+        ) {
+            Ok(g) => g,
+            Err(crate::state::SseAcquireError::PerIpCap) => {
+                respond_plain(req, Response::error(429));
+                return;
+            }
+            Err(crate::state::SseAcquireError::GlobalCap) => {
+                respond_plain(req, Response::error(503));
+                return;
+            }
+        };
+        let writer = req.into_writer();
+        let sub_state = Arc::clone(state);
+        let sub_stop = Arc::clone(stop);
+        if let Err(e) = thread::Builder::new()
+            .name("ethlight-sse-sub".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                serve_head_events_stream(
+                    writer,
+                    sub_state,
+                    sub_stop,
+                    guard,
+                    SSE_KEEPALIVE_INTERVAL,
+                    MAX_SSE_STREAM_LIFETIME,
+                );
+            })
+        {
+            tracing::warn!(error = %e, "failed to spawn /head/events SSE thread");
+        }
+        return;
+    }
+
+    let r = {
+        let header_vals = req
+            .headers()
+            .iter()
+            .filter(|h| h.field.equiv("X-Origin-Secret"))
+            .map(|h| h.value.as_str());
+        dispatch_http_authorized(state, req.method(), req.url(), header_vals, expected_secret)
+    };
+    respond_plain(req, r);
+}
+
+fn respond_plain(req: tiny_http::Request, r: Response) {
+    let mut res = tiny_http::Response::from_data(r.body).with_status_code(r.status);
+    for (k, v) in r.headers {
+        res.add_header(tiny_http::Header::from_bytes(k, v).expect("static header"));
+    }
+    let _ = req.respond(res);
 }
 
 #[cfg(test)]
@@ -1159,6 +1411,193 @@ mod tests {
         let upd = handle_request(&state, "/head/updates.json", "period=1&count=1");
         assert_eq!(upd.status, 200);
         assert_eq!(upd.body, br#"{"update":1}"#);
+    }
+
+    #[test]
+    fn head_events_snapshot_dedup_streaming_keepalive_and_subscriber_cap() {
+        let (state, _, _, _, _, _, _) = make_fixture();
+        state.set_finality_update(Bytes::from_static(b"{\n  \"finalized\": 1\n}"));
+        state.set_optimistic_update(Bytes::from_static(br#"{"optimistic":1}"#));
+        let h1 = crate::state::LatestHead {
+            slot: 105,
+            number: 42,
+            hash: B256::repeat_byte(0xab),
+            parent_hash: B256::repeat_byte(0xaa),
+            state_root: B256::repeat_byte(0xcc),
+            timestamp: 1_700_000_000,
+            committee_slot: 103,
+            committee_hash: B256::repeat_byte(0xa9),
+        };
+        state.set_latest_head(&h1);
+        let gen_before = state.head_event_gen();
+
+        // Identical updates must NOT bump `head_event_gen`.
+        state.set_finality_update(Bytes::from_static(b"{\n  \"finalized\": 1\n}"));
+        state.set_optimistic_update(Bytes::from_static(br#"{"optimistic":1}"#));
+        state.set_latest_head(&h1);
+        assert_eq!(state.head_event_gen(), gen_before);
+
+        // Snapshot route & multi-line `data:` framing check.
+        let snap = handle_request(&state, "/head/events", "");
+        assert_eq!(snap.status, 200);
+        assert_eq!(snap.header("Content-Type"), Some(CONTENT_TYPE_SSE));
+        assert_eq!(snap.header("Cache-Control"), Some(CACHE_SSE));
+        assert_eq!(snap.header("X-Accel-Buffering"), Some("no"));
+        let snap_str = String::from_utf8(snap.body).unwrap();
+        assert!(snap_str.contains(": connected\nretry: 2000\n\n"));
+        assert!(snap_str.contains("event: finality\ndata: {\ndata:   \"finalized\": 1\ndata: }\n\n"));
+        assert!(snap_str.contains("event: optimistic\ndata: {\"optimistic\":1}\n\n"));
+        assert!(snap_str.contains("event: latest\ndata: {\"slot\":105,"));
+
+        // Global + per-IP subscriber cap check (`max_total = 3`, `max_per_ip = 2`).
+        let g1 = state
+            .try_acquire_sse_subscriber_for_ip(3, 2, "203.0.113.5")
+            .expect("slot 1");
+        let g2 = state
+            .try_acquire_sse_subscriber_for_ip(3, 2, "203.0.113.5")
+            .expect("slot 2");
+        assert_eq!(
+            state.try_acquire_sse_subscriber_for_ip(3, 2, "203.0.113.5").err(),
+            Some(crate::state::SseAcquireError::PerIpCap)
+        );
+        let g3 = state
+            .try_acquire_sse_subscriber_for_ip(3, 2, "198.51.100.9")
+            .expect("other IP slot");
+        assert_eq!(
+            state.try_acquire_sse_subscriber_for_ip(3, 2, "198.51.100.10").err(),
+            Some(crate::state::SseAcquireError::GlobalCap)
+        );
+        assert_eq!(state.active_sse_subscribers(), 3);
+        drop(g1);
+        drop(g2);
+        drop(g3);
+        assert_eq!(state.active_sse_subscribers(), 0);
+
+        // In-memory streaming writer check (initial snapshot -> keepalive -> live push -> shutdown).
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<parking_lot::Mutex<Vec<u8>>>);
+        impl io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = SharedBuf::default();
+        let sink_read = sink.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let state_bg = Arc::clone(&state);
+        let guard = state.try_acquire_sse_subscriber(MAX_SSE_SUBSCRIBERS).unwrap();
+        let th = thread::spawn(move || {
+            serve_head_events_stream(
+                Box::new(sink),
+                state_bg,
+                stop_bg,
+                guard,
+                std::time::Duration::from_millis(40),
+                std::time::Duration::from_secs(5),
+            );
+        });
+
+        // Wait for keepalive chunk, then push block 43, then stop cleanly.
+        thread::sleep(std::time::Duration::from_millis(90));
+        let mut h2 = h1;
+        h2.number = 43;
+        h2.slot = 106;
+        state.set_latest_head(&h2);
+        thread::sleep(std::time::Duration::from_millis(30));
+        stop.store(true, Ordering::Release);
+        state.wake_head_events();
+        th.join().unwrap();
+        assert_eq!(state.active_sse_subscribers(), 0);
+
+        let raw_wire = String::from_utf8(sink_read.0.lock().clone()).unwrap();
+        assert!(raw_wire.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(raw_wire.contains("Transfer-Encoding: chunked\r\n"));
+        assert!(raw_wire.contains(": keepalive\n\n"));
+        assert!(raw_wire.contains("\"number\":43"));
+        assert!(raw_wire.ends_with("0\r\n\r\n"));
+    }
+
+    #[test]
+    fn live_tcp_head_events_streams_updates_without_blocking_http_workers() {
+        use std::io::BufReader;
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let Ok(probe) = TcpListener::bind("127.0.0.1:0") else {
+            return;
+        };
+        let Ok(probe_addr) = probe.local_addr() else {
+            return;
+        };
+        if TcpStream::connect(probe_addr).is_err() {
+            return;
+        }
+        drop(probe);
+
+        let (state, _, _, _, _, _, _) = make_fixture();
+        state.set_optimistic_update(Bytes::from_static(br#"{"opt":10}"#));
+
+        // Spawn HTTP server with ONLY 1 worker thread: if `/head/events` blocked the worker,
+        // subsequent `/healthz` requests would hang!
+        let handle = spawn_http("127.0.0.1:0".parse().unwrap(), 1, Arc::clone(&state)).unwrap();
+        let bound = handle.addr();
+
+        let sse_agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_per_read(Some(Duration::from_secs(3)))
+            .build()
+            .into();
+        let mut sse_res = sse_agent
+            .get(&format!("http://{bound}/head/events"))
+            .call()
+            .unwrap();
+        assert_eq!(sse_res.status().as_u16(), 200);
+        let mut reader = BufReader::new(sse_res.body_mut().as_reader());
+        let mut line_buf = Vec::new();
+
+        // 1. Read initial pushed `optimistic` snapshot from chunked SSE stream.
+        let (ev1, d1) = crate::ingest::read_next_sse_frame(&mut reader, &mut line_buf)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev1, "optimistic");
+        assert_eq!(&d1[..], br#"{"opt":10}"#);
+
+        // 2. While SSE stream remains open on our 1-worker server, `/healthz` MUST still respond!
+        let rest_agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .into();
+        let hz = rest_agent
+            .get(&format!("http://{bound}/healthz"))
+            .call()
+            .unwrap();
+        assert_eq!(hz.status().as_u16(), 200);
+
+        // 3. Mutate `latest` on `NodeState` and read the live pushed event immediately!
+        state.set_latest_head(&crate::state::LatestHead {
+            slot: 200,
+            number: 99,
+            hash: B256::repeat_byte(0x77),
+            parent_hash: B256::repeat_byte(0x76),
+            state_root: B256::repeat_byte(0x88),
+            timestamp: 1_700_000_120,
+            committee_slot: 199,
+            committee_hash: B256::repeat_byte(0x75),
+        });
+        let (ev2, d2) = crate::ingest::read_next_sse_frame(&mut reader, &mut line_buf)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev2, "latest");
+        let pushed: crate::state::LatestHead = serde_json::from_slice(&d2).unwrap();
+        assert_eq!(pushed.number, 99);
+
+        handle.shutdown();
     }
 
     #[test]

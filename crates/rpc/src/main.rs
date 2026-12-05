@@ -8,7 +8,10 @@
 mod client;
 mod server;
 
-use crate::client::{HttpOriginTransport, RpcEngineConfig, VerifiedRpcEngine};
+use crate::client::{
+    spawn_origin_sse_listener, HttpOriginTransport, OriginSseMailbox, RpcEngineConfig,
+    VerifiedRpcEngine,
+};
 use crate::server::spawn_rpc_server;
 use alloy_primitives::B256;
 use clap::Parser;
@@ -18,7 +21,6 @@ use signal_hook::flag;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -131,14 +133,44 @@ fn main() {
     let _ = flag::register(SIGTERM, Arc::clone(&stop));
 
     let poll_dur = Duration::from_millis(cli.poll_interval_ms.max(250));
+    let sse_mailbox = OriginSseMailbox::new();
+    let sse_handle = match spawn_origin_sse_listener(
+        cli.origin.clone(),
+        Arc::clone(&stop),
+        Arc::clone(&sse_mailbox),
+    ) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            warn!(error = %e, "failed spawning /head/events SSE listener; falling back to polling");
+            None
+        }
+    };
+
     let mut last_logged_latest = engine.head_snapshot().map(|h| h.latest_number).unwrap_or(0);
+    let mut last_rest_reconcile = std::time::Instant::now();
+    let mut last_bad_sse_rest: Option<std::time::Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
-        thread::sleep(poll_dur);
+        let wait_dur = if sse_mailbox.is_connected() {
+            Duration::from_secs(30).max(poll_dur)
+        } else {
+            poll_dur
+        };
+        sse_mailbox.wait_for_wake(wait_dur, &stop);
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        match engine.sync_once() {
+
+        let batch = sse_mailbox.drain();
+        let res = reconcile_head_batch(
+            &engine,
+            &batch,
+            poll_dur,
+            &mut last_rest_reconcile,
+            &mut last_bad_sse_rest,
+        );
+
+        match res {
             Ok(snap) => {
                 if snap.latest_number != last_logged_latest {
                     info!(
@@ -146,17 +178,53 @@ fn main() {
                         safe = snap.safe_number,
                         finalized = snap.finalized_number,
                         participants = snap.participants,
+                        sse = batch.connected,
                         "head advanced"
                     );
                     last_logged_latest = snap.latest_number;
                 }
             }
-            Err(e) => warn!(error = %e, "head sync poll failed; retaining last verified head"),
+            Err(e) => warn!(error = %e, "head sync failed; retaining last verified head"),
         }
     }
 
     info!("shutting down ethlight-rpc...");
+    sse_mailbox.wake();
+    drop(sse_handle);
     server.shutdown();
+}
+
+fn reconcile_head_batch<T: client::OriginTransport>(
+    engine: &VerifiedRpcEngine<T>,
+    batch: &client::OriginSseBatch,
+    poll_dur: Duration,
+    last_rest_reconcile: &mut std::time::Instant,
+    last_bad_sse_rest: &mut Option<std::time::Instant>,
+) -> Result<client::HeadSnapshot, String> {
+    if !batch.has_events() {
+        *last_rest_reconcile = std::time::Instant::now();
+        return engine.sync_once();
+    }
+    let need_rest = (!batch.connected && last_rest_reconcile.elapsed() >= poll_dur)
+        || last_rest_reconcile.elapsed() >= Duration::from_secs(30);
+    match engine.apply_head_payloads(
+        batch.finality.as_deref(),
+        batch.optimistic.as_deref(),
+        batch.latest.as_deref(),
+    ) {
+        Ok(snap) if !need_rest => Ok(snap),
+        Ok(snap) => {
+            *last_rest_reconcile = std::time::Instant::now();
+            engine.sync_once().or(Ok(snap))
+        }
+        Err(e) if last_bad_sse_rest.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) => {
+            warn!(error = %e, "ignoring invalid SSE head payload; reconciling via REST");
+            *last_bad_sse_rest = Some(std::time::Instant::now());
+            *last_rest_reconcile = std::time::Instant::now();
+            engine.sync_once()
+        }
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -492,5 +560,121 @@ mod tests {
             &proof.account_proof,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn origin_sse_frame_parser_and_mailbox_coalesce_and_wake() {
+        use crate::client::{read_sse_frame, OriginSseMailbox};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let raw = concat!(
+            ": connected\n",
+            "retry: 2000\n\n",
+            "event: optimistic\n",
+            "data: {\"opt\":1}\n\n",
+            "event: latest\n",
+            "data: {\"number\":50}\n\n",
+            "event: latest\n",
+            "data: {\"number\":51}\n\n",
+        );
+        let mut cursor = std::io::Cursor::new(raw.as_bytes());
+        let mut line_buf = Vec::new();
+        let mailbox = OriginSseMailbox::new();
+        mailbox.set_connected(true);
+
+        while let Some((ev, data)) = read_sse_frame(&mut cursor, &mut line_buf).unwrap() {
+            mailbox.push(&ev, data);
+        }
+
+        let stop = AtomicBool::new(false);
+        assert!(mailbox.wait_for_wake(Duration::from_millis(20), &stop));
+        let batch = mailbox.drain();
+        assert!(batch.connected);
+        assert_eq!(batch.optimistic.as_deref(), Some(&br#"{"opt":1}"#[..]));
+        assert_eq!(batch.latest.as_deref(), Some(&br#"{"number":51}"#[..]));
+
+        mailbox.set_connected(false);
+        assert!(mailbox.wait_for_wake(Duration::from_millis(20), &stop));
+        assert!(!mailbox.drain().connected);
+    }
+
+    #[test]
+    fn latest_tip_selection_prevents_stale_cdn_regression_and_follows_reorgs() {
+        use crate::client::OriginLatestJson;
+
+        let mk_hdr = |num: u64, ts: u64, parent: B256| -> (B256, Vec<u8>) {
+            let hdr = Header {
+                number: num,
+                timestamp: ts,
+                parent_hash: parent,
+                gas_limit: 30_000_000,
+                gas_used: 100_000,
+                ..Default::default()
+            };
+            let mut rlp = Vec::new();
+            hdr.encode(&mut rlp);
+            (keccak256(&rlp), rlp)
+        };
+
+        let (h100a, rlp100a) = mk_hdr(100, 1_700_000_000, B256::repeat_byte(0x09));
+        let (h101a, rlp101a) = mk_hdr(101, 1_700_000_012, h100a);
+        let (h100b, rlp100b) = mk_hdr(100, 1_700_000_001, B256::repeat_byte(0x09));
+
+        let mut headers = HashMap::new();
+        headers.insert(h100a, rlp100a);
+        headers.insert(h101a, rlp101a);
+        headers.insert(h100b, rlp100b);
+
+        let origin = MockHttpOrigin {
+            headers,
+            acct: MapSource(HashMap::new()),
+            stor: HashMap::new(),
+            codes: HashMap::new(),
+        };
+        let mut cfg = RpcEngineConfig::for_network(Network::Sepolia, None);
+        cfg.enforce_wall_clock = false;
+        let engine = VerifiedRpcEngine::new(cfg, origin);
+
+        let lat_101a = OriginLatestJson {
+            slot: 201,
+            number: 101,
+            hash: h101a,
+            parent_hash: h100a,
+            state_root: EMPTY_ROOT_HASH,
+            timestamp: 1_700_000_012,
+            committee_slot: 200,
+            committee_hash: h100a,
+        };
+        let stale_100a = OriginLatestJson {
+            slot: 200,
+            number: 100,
+            hash: h100a,
+            parent_hash: B256::repeat_byte(0x09),
+            state_root: EMPTY_ROOT_HASH,
+            timestamp: 1_700_000_000,
+            committee_slot: 200,
+            committee_hash: h100a,
+        };
+
+        // 1. SSE advances tip to 101a (extending safe 100a).
+        assert_eq!(
+            engine.select_verified_latest_tip(Some(lat_101a), h100a, 100, 1_700_000_000, None),
+            (h101a, 101)
+        );
+        // 2. Subsequent stale CDN `latest.json` (100a) or missing `latest.json` (`None`) MUST NOT regress 101a!
+        assert_eq!(
+            engine.select_verified_latest_tip(Some(stale_100a), h100a, 100, 1_700_000_000, None),
+            (h101a, 101)
+        );
+        assert_eq!(
+            engine.select_verified_latest_tip(None, h100a, 100, 1_700_000_000, None),
+            (h101a, 101)
+        );
+        // 3. Reorg moving `safe_hash` to `100b` invalidates `101a` immediately and lands on `100b`.
+        assert_eq!(
+            engine.select_verified_latest_tip(None, h100b, 100, 1_700_000_001, None),
+            (h100b, 100)
+        );
     }
 }

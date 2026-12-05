@@ -4,9 +4,11 @@
 use alloy_primitives::{fixed_bytes, Bytes, B256};
 use ethlight_evm::{EvmError, FetchNeed, Step, VerifiedBlock, VerifiedStore};
 use ethlight_head::{HeadState, Network};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default pinned Sepolia beacon block root (refreshed 2026-12-02; same checkpoint as `edge/page/live.ts`).
@@ -192,6 +194,329 @@ impl From<EvmError> for ClientError {
     }
 }
 
+/// Coalesced head payloads pushed by an origin's `/head/events` SSE stream.
+#[derive(Debug, Default, Clone)]
+pub struct OriginSseBatch {
+    pub connected: bool,
+    pub finality: Option<Vec<u8>>,
+    pub optimistic: Option<Vec<u8>>,
+    pub latest: Option<Vec<u8>>,
+}
+
+impl OriginSseBatch {
+    pub fn has_events(&self) -> bool {
+        self.finality.is_some() || self.optimistic.is_some() || self.latest.is_some()
+    }
+}
+
+#[derive(Debug, Default)]
+struct OriginSseInbox {
+    batch: OriginSseBatch,
+    woken: bool,
+}
+
+/// Thread-safe latest-wins mailbox bridging `/head/events` SSE to `ethlight-rpc`.
+#[derive(Debug, Default)]
+pub struct OriginSseMailbox {
+    inner: (Mutex<OriginSseInbox>, Condvar),
+}
+
+impl OriginSseMailbox {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn set_connected(&self, connected: bool) {
+        let mut g = self.inner.0.lock();
+        if g.batch.connected != connected {
+            g.batch.connected = connected;
+            if !connected {
+                g.woken = true;
+            }
+            self.inner.1.notify_all();
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.inner.0.lock().batch.connected
+    }
+
+    pub fn push(&self, event_type: &str, data: Vec<u8>) -> bool {
+        let mut g = self.inner.0.lock();
+        match event_type {
+            "finality" => g.batch.finality = Some(data),
+            "optimistic" => g.batch.optimistic = Some(data),
+            "latest" => g.batch.latest = Some(data),
+            _ => return false,
+        }
+        g.woken = true;
+        self.inner.1.notify_all();
+        true
+    }
+
+    pub fn drain(&self) -> OriginSseBatch {
+        let mut g = self.inner.0.lock();
+        g.woken = false;
+        OriginSseBatch {
+            connected: g.batch.connected,
+            finality: g.batch.finality.take(),
+            optimistic: g.batch.optimistic.take(),
+            latest: g.batch.latest.take(),
+        }
+    }
+
+    pub fn wake(&self) {
+        let mut g = self.inner.0.lock();
+        g.woken = true;
+        self.inner.1.notify_all();
+    }
+
+    pub fn wait_for_wake(&self, timeout: Duration, stop: &AtomicBool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !stop.load(Ordering::Relaxed) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return self.inner.0.lock().woken;
+            }
+            let step = (deadline - now).min(Duration::from_millis(100));
+            let mut g = self.inner.0.lock();
+            if !g.woken {
+                let _ = self.inner.1.wait_for(&mut g, step);
+            }
+            if g.woken {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundedSseLine {
+    Eof,
+    Complete,
+    Oversized,
+}
+
+fn read_bounded_sse_line<R: std::io::BufRead + ?Sized>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+) -> std::io::Result<BoundedSseLine> {
+    line_buf.clear();
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            return Ok(BoundedSseLine::Eof);
+        }
+        let nl = buf.iter().position(|&b| b == b'\n');
+        let chunk_len = nl.unwrap_or(buf.len());
+        if !oversized {
+            if line_buf.len().saturating_add(chunk_len) <= MAX_SSE_LINE_BYTES {
+                line_buf.extend_from_slice(&buf[..chunk_len]);
+            } else {
+                line_buf.clear();
+                oversized = true;
+            }
+        }
+        if nl.is_some() {
+            reader.consume(chunk_len + 1);
+            if !oversized && line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+            return Ok(if oversized {
+                BoundedSseLine::Oversized
+            } else {
+                BoundedSseLine::Complete
+            });
+        }
+        reader.consume(chunk_len);
+    }
+}
+
+#[derive(Default)]
+struct SseFrameAcc {
+    event_type: String,
+    data_buf: Vec<u8>,
+    has_data: bool,
+    tainted: bool,
+}
+
+impl SseFrameAcc {
+    fn taint(&mut self) {
+        self.tainted = true;
+        self.data_buf.clear();
+        self.has_data = false;
+    }
+
+    fn reset(&mut self) {
+        self.event_type.clear();
+        self.data_buf.clear();
+        self.has_data = false;
+        self.tainted = false;
+    }
+
+    fn feed_line(&mut self, raw_line: &[u8]) -> Option<(String, Vec<u8>)> {
+        let line = raw_line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw_line);
+        if line.is_empty() {
+            if self.has_data && !self.tainted {
+                let ev = if self.event_type.is_empty() {
+                    "message".to_owned()
+                } else {
+                    std::mem::take(&mut self.event_type)
+                };
+                let data = std::mem::take(&mut self.data_buf);
+                self.reset();
+                return Some((ev, data));
+            }
+            self.reset();
+            return None;
+        }
+        if line[0] == b':' || self.tainted {
+            return None;
+        }
+        let (field, val) = match line.iter().position(|&b| b == b':') {
+            Some(c) => (&line[..c], line[c + 1..].strip_prefix(b" ").unwrap_or(&line[c + 1..])),
+            None => (line, &b""[..]),
+        };
+        match field {
+            b"event" => match std::str::from_utf8(val) {
+                Ok(s) if val.len() <= 64 => {
+                    self.event_type.clear();
+                    self.event_type.push_str(s);
+                }
+                _ => self.taint(),
+            },
+            b"data" => {
+                let extra = usize::from(self.has_data).saturating_add(val.len());
+                if self.data_buf.len().saturating_add(extra) > MAX_SSE_EVENT_BYTES {
+                    self.taint();
+                } else {
+                    if self.has_data {
+                        self.data_buf.push(b'\n');
+                    }
+                    self.data_buf.extend_from_slice(val);
+                    self.has_data = true;
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Read the next complete `(event_type, data)` SSE frame with bounded per-line (256 KiB)
+/// and per-event (1 MiB) memory caps.
+pub fn read_sse_frame<R: std::io::BufRead + ?Sized>(
+    reader: &mut R,
+    line_buf: &mut Vec<u8>,
+) -> std::io::Result<Option<(String, Vec<u8>)>> {
+    let mut acc = SseFrameAcc::default();
+    loop {
+        match read_bounded_sse_line(reader, line_buf)? {
+            BoundedSseLine::Eof => return Ok(None),
+            BoundedSseLine::Oversized => acc.taint(),
+            BoundedSseLine::Complete => {
+                if let Some(frame) = acc.feed_line(line_buf) {
+                    return Ok(Some(frame));
+                }
+            }
+        }
+    }
+}
+
+fn connect_origin_sse_once(
+    agent: &ureq::Agent,
+    sse_url: &str,
+    stop: &AtomicBool,
+    mailbox: &OriginSseMailbox,
+    line_buf: &mut Vec<u8>,
+) -> bool {
+    let Ok(mut res) = agent
+        .get(sse_url)
+        .header("Accept", "text/event-stream")
+        .header("Cache-Control", "no-store")
+        .call()
+    else {
+        return false;
+    };
+    let status = res.status().as_u16();
+    let is_sse = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"));
+    if !(200..300).contains(&status) || !is_sse {
+        return false;
+    }
+
+    mailbox.set_connected(true);
+    let connected_at = std::time::Instant::now();
+    let mut events = 0u64;
+    let mut reader = std::io::BufReader::new(res.body_mut().as_reader());
+    while !stop.load(Ordering::Relaxed) {
+        let Ok(Some((ev, data))) = read_sse_frame(&mut reader, line_buf) else {
+            break;
+        };
+        events += u64::from(mailbox.push(&ev, data));
+    }
+    mailbox.set_connected(false);
+    events > 0 && connected_at.elapsed() >= Duration::from_secs(5)
+}
+
+/// Spawn a background listener on `{origin}/head/events` pushing `finality`,
+/// `optimistic`, and `latest` JSON frames into `mailbox` (automatically falling
+/// back cleanly if the origin is a static bucket without `/head/events`).
+pub fn spawn_origin_sse_listener(
+    origin_base_url: impl Into<String>,
+    stop: Arc<AtomicBool>,
+    mailbox: Arc<OriginSseMailbox>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let base = origin_base_url.into().trim_end_matches('/').to_string();
+    std::thread::Builder::new()
+        .name("ethlight-rpc-sse".into())
+        .spawn(move || {
+            if base.is_empty() {
+                return;
+            }
+            let sse_url = format!("{base}/head/events");
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_connect(Some(Duration::from_secs(10)))
+                .timeout_recv_response(Some(Duration::from_secs(15)))
+                .timeout_per_read(Some(Duration::from_secs(45)))
+                .build()
+                .into();
+            let mut failures = 0u32;
+            let mut line_buf = Vec::with_capacity(4096);
+
+            while !stop.load(Ordering::Relaxed) {
+                let healthy =
+                    connect_origin_sse_once(&agent, &sse_url, &stop, &mailbox, &mut line_buf);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let backoff_ms = if healthy {
+                    failures = 0;
+                    250
+                } else {
+                    let ms = 1_000u64.saturating_mul(1u64 << failures.min(4)).min(16_000);
+                    failures = failures.saturating_add(1);
+                    ms
+                };
+                let until = std::time::Instant::now() + Duration::from_millis(backoff_ms);
+                while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            mailbox.set_connected(false);
+        })
+}
+
 /// Thread-safe verified light-client engine backing `ethlight-rpc`.
 pub struct VerifiedRpcEngine<T: OriginTransport> {
     pub cfg: RpcEngineConfig,
@@ -201,6 +526,7 @@ pub struct VerifiedRpcEngine<T: OriginTransport> {
     tracker: Mutex<Option<HeadState>>,
     last_opt_bytes: Mutex<Vec<u8>>,
     last_fin_bytes: Mutex<Vec<u8>>,
+    last_latest: Mutex<Option<OriginLatestJson>>,
 }
 
 impl<T: OriginTransport> VerifiedRpcEngine<T> {
@@ -213,6 +539,7 @@ impl<T: OriginTransport> VerifiedRpcEngine<T> {
             tracker: Mutex::new(None),
             last_opt_bytes: Mutex::new(Vec::new()),
             last_fin_bytes: Mutex::new(Vec::new()),
+            last_latest: Mutex::new(None),
         }
     }
 
@@ -253,8 +580,26 @@ impl<T: OriginTransport> VerifiedRpcEngine<T> {
         )
     }
 
-    /// Bootstrap (on first call) and synchronize finalized, safe, and `0`-slot latest heads.
+    /// Bootstrap (on first call) and synchronize finalized, safe, and `0`-slot latest heads via REST.
     pub fn sync_once(&self) -> Result<HeadSnapshot, String> {
+        let fin = self.transport.get_bytes("/head/finality.json")?;
+        let opt = self.transport.get_bytes("/head/optimistic.json")?;
+        let lat = if self.cfg.strict_head {
+            None
+        } else {
+            self.transport.get_bytes("/head/latest.json").ok().flatten()
+        };
+        self.apply_head_payloads(fin.as_deref(), opt.as_deref(), lat.as_deref())
+    }
+
+    /// Cryptographically verify and apply pushed or polled `finality.json`, `optimistic.json`,
+    /// and/or `latest.json` payloads without redundant REST `/head/*` fetches.
+    pub fn apply_head_payloads(
+        &self,
+        fin_bytes: Option<&[u8]>,
+        opt_bytes: Option<&[u8]>,
+        latest_bytes: Option<&[u8]>,
+    ) -> Result<HeadSnapshot, String> {
         let now = self.now_unix();
         let mut tracker_guard = self.tracker.lock();
 
@@ -284,15 +629,15 @@ impl<T: OriginTransport> VerifiedRpcEngine<T> {
             }
         }
 
-        if let Some(fin_bytes) = self.transport.get_bytes("/head/finality.json")? {
+        if let Some(fin_raw) = fin_bytes {
             let mut last_fin = self.last_fin_bytes.lock();
-            if *last_fin != fin_bytes {
-                match hs.apply_finality_update(&fin_bytes, now) {
-                    Ok(_) => *last_fin = fin_bytes,
+            if last_fin.as_slice() != fin_raw {
+                match hs.apply_finality_update(fin_raw, now) {
+                    Ok(_) => *last_fin = fin_raw.to_vec(),
                     Err(e) if e.contains("sync committee") => {
                         self.advance_periods(hs, now)?;
-                        hs.apply_finality_update(&fin_bytes, now)?;
-                        *last_fin = fin_bytes;
+                        hs.apply_finality_update(fin_raw, now)?;
+                        *last_fin = fin_raw.to_vec();
                     }
                     Err(e) if e.contains("regresses") => {}
                     Err(e) => return Err(e),
@@ -300,15 +645,15 @@ impl<T: OriginTransport> VerifiedRpcEngine<T> {
             }
         }
 
-        if let Some(opt_bytes) = self.transport.get_bytes("/head/optimistic.json")? {
+        if let Some(opt_raw) = opt_bytes {
             let mut last_opt = self.last_opt_bytes.lock();
-            if *last_opt != opt_bytes {
-                match hs.apply_optimistic_update(&opt_bytes, now) {
-                    Ok(_) => *last_opt = opt_bytes,
+            if last_opt.as_slice() != opt_raw {
+                match hs.apply_optimistic_update(opt_raw, now) {
+                    Ok(_) => *last_opt = opt_raw.to_vec(),
                     Err(e) if e.contains("sync committee") => {
                         self.advance_periods(hs, now)?;
-                        hs.apply_optimistic_update(&opt_bytes, now)?;
-                        *last_opt = opt_bytes;
+                        hs.apply_optimistic_update(opt_raw, now)?;
+                        *last_opt = opt_raw.to_vec();
                     }
                     Err(e) if e.contains("regresses") => {}
                     Err(e) => return Err(e),
@@ -330,13 +675,15 @@ impl<T: OriginTransport> VerifiedRpcEngine<T> {
         let (latest_hash, latest_number) = if self.cfg.strict_head {
             (safe_hash, safe_hdr.header.number)
         } else {
-            self.resolve_verified_latest_tip(
+            let incoming = latest_bytes
+                .and_then(|raw| serde_json::from_slice::<OriginLatestJson>(raw).ok());
+            self.select_verified_latest_tip(
+                incoming,
                 safe_hash,
                 safe_hdr.header.number,
                 safe_hdr.header.timestamp,
                 now,
             )
-            .unwrap_or((safe_hash, safe_hdr.header.number))
         };
 
         let snap = HeadSnapshot {
@@ -351,6 +698,40 @@ impl<T: OriginTransport> VerifiedRpcEngine<T> {
         };
         *self.heads.write() = Some(snap);
         Ok(snap)
+    }
+
+    /// Select the highest verified `0`-slot latest tip chaining directly onto `safe_hash`,
+    /// ensuring a CDN-cached `/head/latest.json` cannot regress an SSE-advanced tip while
+    /// still following reorgs immediately if the cached tip no longer links to `safe_hash`.
+    pub(crate) fn select_verified_latest_tip(
+        &self,
+        incoming: Option<OriginLatestJson>,
+        safe_hash: B256,
+        safe_number: u64,
+        safe_timestamp: u64,
+        now: Option<u64>,
+    ) -> (B256, u64) {
+        let prev = self.last_latest.lock().clone();
+        let candidates: Vec<OriginLatestJson> = match (incoming, prev) {
+            (Some(inc), Some(p)) if inc.number < p.number => vec![p, inc],
+            (Some(inc), Some(p)) => vec![inc, p],
+            (Some(c), None) | (None, Some(c)) => vec![c],
+            (None, None) => Vec::new(),
+        };
+        for cand in candidates {
+            if let Some(tip) = self.try_chain_latest_to_safe(
+                &cand,
+                safe_hash,
+                safe_number,
+                safe_timestamp,
+                now,
+            ) {
+                *self.last_latest.lock() = Some(cand);
+                return tip;
+            }
+        }
+        *self.last_latest.lock() = None;
+        (safe_hash, safe_number)
     }
 
     fn advance_periods(&self, hs: &mut HeadState, now: Option<u64>) -> Result<(), String> {
@@ -401,67 +782,54 @@ impl<T: OriginTransport> VerifiedRpcEngine<T> {
         Ok(())
     }
 
-    /// Fetch `/head/latest.json` and verify a parent-hash chain of `<= MAX_TIP_EXTENSION`
-    /// execution headers connecting `latest.hash` directly back to `safe_hash`.
-    fn resolve_verified_latest_tip(
+    /// Verify a parent-hash chain of `<= MAX_TIP_EXTENSION` execution headers
+    /// connecting `latest.hash` directly back to `safe_hash`.
+    fn try_chain_latest_to_safe(
         &self,
+        latest: &OriginLatestJson,
         safe_hash: B256,
         safe_number: u64,
         safe_timestamp: u64,
         now: Option<u64>,
-    ) -> Result<(B256, u64), String> {
-        let Some(raw) = self.transport.get_bytes("/head/latest.json")? else {
-            return Ok((safe_hash, safe_number));
-        };
-        let latest: OriginLatestJson =
-            serde_json::from_slice(&raw).map_err(|e| format!("latest.json: {e}"))?;
-        if latest.hash == safe_hash || latest.number <= safe_number {
-            return Ok((safe_hash, safe_number));
+    ) -> Option<(B256, u64)> {
+        if latest.hash == safe_hash {
+            return Some((safe_hash, safe_number));
         }
-        if latest.number - safe_number > MAX_TIP_EXTENSION as u64 {
-            return Ok((safe_hash, safe_number));
+        if latest.number <= safe_number || latest.number - safe_number > MAX_TIP_EXTENSION as u64 {
+            return None;
         }
 
-        // Walk parent_hash links from `latest.hash` down to `safe_hash`, verifying each header hash.
         let mut chain = Vec::with_capacity(MAX_TIP_EXTENSION);
         let mut cur_hash = latest.hash;
         for _ in 0..MAX_TIP_EXTENSION {
             if cur_hash == safe_hash {
                 break;
             }
-            let blk = self.ensure_header(cur_hash).map_err(|e| format!("{e:?}"))?;
+            let blk = self.ensure_header(cur_hash).ok()?;
             cur_hash = blk.header.parent_hash;
             chain.push(blk);
         }
-        if cur_hash != safe_hash {
-            // Transient skew (e.g. optimistic.json advanced or reorged): stay on `safe_hash`.
-            return Ok((safe_hash, safe_number));
+        if cur_hash != safe_hash || chain.is_empty() {
+            return None;
         }
 
-        // Verify consecutive block numbers, gas_used <= gas_limit, strictly increasing timestamps,
-        // and future wall-clock bound directly on the hash-verified RLP headers!
         let mut prev_num = safe_number;
         let mut prev_ts = safe_timestamp;
         for blk in chain.iter().rev() {
-            if blk.header.number != prev_num + 1 {
-                return Err("non-consecutive block number on latest tip chain".into());
+            if blk.header.number != prev_num + 1
+                || blk.header.timestamp <= prev_ts
+                || blk.header.gas_used > blk.header.gas_limit
+            {
+                return None;
             }
-            if blk.header.timestamp <= prev_ts {
-                return Err("non-increasing header timestamp on latest tip chain".into());
-            }
-            if blk.header.gas_used > blk.header.gas_limit {
-                return Err("header gas_used exceeds gas_limit on latest tip chain".into());
-            }
-            if let Some(now_s) = now {
-                if blk.header.timestamp > now_s.saturating_add(24) {
-                    return Err("latest header timestamp is in the future".into());
-                }
+            if now.is_some_and(|now_s| blk.header.timestamp > now_s.saturating_add(24)) {
+                return None;
             }
             prev_num = blk.header.number;
             prev_ts = blk.header.timestamp;
         }
         let tip = &chain[0];
-        Ok((tip.hash, tip.header.number))
+        Some((tip.hash, tip.header.number))
     }
 
     /// Ensure `block_hash`'s header is verified and cached in `self.store`, returning it directly.

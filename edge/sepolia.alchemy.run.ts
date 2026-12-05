@@ -83,7 +83,7 @@ export default Alchemy.Stack(
         },
         {
           description: "Cache /head/* light-client responses respecting origin Cache-Control",
-          expression: `(http.host eq "${ETHLIGHT_HOST}" and starts_with(http.request.uri.path, "/head/"))`,
+          expression: `(http.host eq "${ETHLIGHT_HOST}" and starts_with(http.request.uri.path, "/head/") and http.request.uri.path ne "/head/events")`,
           action: "set_cache_settings",
           actionParameters: {
             cache: true,
