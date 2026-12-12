@@ -1,0 +1,17 @@
+# AGENTS.md
+
+## Deploying the Sepolia origin
+
+Everything live is declared in `edge/sepolia.alchemy.run.ts`: the Cloudflare tunnel, DNS record,
+cache rules and R2 bucket, and the Kubernetes workloads on fafo-0. It must only be changed through
+Alchemy, with one command run from a developer machine:
+
+    edge/scripts/deploy-sepolia.sh
+
+- Never change the live deployment with `kubectl apply`/`edit`/`set`/`patch`/`scale`, the
+  Cloudflare dashboard or the `cf` CLI. Change the stack file and deploy. Read-only commands are
+  fine. Hand-applied resources are a bug: Alchemy loses track of them.
+- The script deploys the committed `HEAD`, so commit first.
+- fafo-0 is on a private tailnet. Do not connect CI or any other outside service to it.
+- fafo-0 has 7.7 GB of RAM, no swap and other workloads: cap the memory of anything you run there.
+- The bucket and tunnel are still named `ethlight-bal-sepolia` (an R2 bucket cannot be renamed).

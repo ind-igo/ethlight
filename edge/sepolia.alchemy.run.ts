@@ -13,7 +13,8 @@
 //       `ethlight` + `cloudflared` sidecar sharing localhost, hostPath NVMe state at
 //       `/home/indigo/state/ethlight-sepolia`, S3 creds from pre-created Secret `ethlight-s3`)
 //
-// Deploy: `KUBECONFIG=... bun alchemy deploy -c sepolia.alchemy.run.ts`
+// Deploy: `scripts/deploy-sepolia.sh` (builds the image on fafo-0, then `alchemy deploy`).
+// Never change the live deployment any other way; see AGENTS.md.
 import * as Alchemy from "alchemy";
 import * as Output from "alchemy/Output";
 import * as Cloudflare from "@alchemy.run/cloudflare";
@@ -27,8 +28,13 @@ const ETHLIGHT_HOST = `ethlight-sepolia.${ZONE}`;
 
 const K8S_NAMESPACE = "ethlight";
 const SEPOLIA_APP = "ethlight-sepolia";
-const SEPOLIA_IMAGE = "localhost/ethlight:sepolia";
-const SEPOLIA_BUCKET = process.env.ETHLIGHT_S3_BUCKET ?? "ethlight-sepolia";
+// The deploy script tags each image with its commit, so a new build changes the Deployment
+// and rolls the pod.
+const SEPOLIA_IMAGE = `localhost/ethlight:${process.env.ETHLIGHT_IMAGE_TAG ?? "sepolia"}`;
+// The bucket and tunnel were created before the `ethlight-bal` -> `ethlight` rename and keep
+// their names: an R2 bucket cannot be renamed.
+const LEGACY_NAME = "ethlight-bal-sepolia";
+const SEPOLIA_BUCKET = process.env.ETHLIGHT_S3_BUCKET ?? LEGACY_NAME;
 const CLOUDFLARED_IMAGE = "cloudflare/cloudflared:2026.11.2";
 
 export default Alchemy.Stack(
@@ -47,7 +53,7 @@ export default Alchemy.Stack(
 
     // Zero-open-port Cloudflare Tunnel terminating TLS at Cloudflare Edge -> pod localhost:8546.
     const tunnel = yield* Cloudflare.Tunnel.Tunnel("SepoliaTunnel", {
-      name: "ethlight-sepolia",
+      name: LEGACY_NAME,
       ingress: [
         { hostname: ETHLIGHT_HOST, service: "http://127.0.0.1:8546" },
         { service: "http_status:404" },
