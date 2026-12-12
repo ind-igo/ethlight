@@ -1487,6 +1487,18 @@ pub struct MaterializedEpoch {
     pub overwritten_finalized_nodes: Vec<(B256, Bytes)>,
 }
 
+/// glibc keeps freed heap pages, so without this RSS stays at each flush's high-water mark.
+fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: `malloc_trim` takes no pointers and is safe to call at any time.
+        unsafe { malloc_trim(0) };
+    }
+}
+
 /// Coalesced per-trie path delta across blocks `F+1..=F+k`.
 #[derive(Default)]
 struct FoldedTrieDelta {
@@ -3441,6 +3453,46 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
     fn flush_pending_epoch_inner(
         &mut self,
     ) -> Result<Option<(EpochFlushReport, Option<RebalanceReport>)>, IngestError> {
+        let out = self.commit_pending_epoch()?;
+        if out.is_some() {
+            self.log_memory_after_flush();
+        }
+        Ok(out)
+    }
+
+    /// Hand the flush's freed working memory back to the kernel, then log what the node still
+    /// holds in RAM, part by part.
+    fn log_memory_after_flush(&self) {
+        let rss_before_trim = crate::state::current_rss_bytes();
+        release_freed_memory();
+        let rss = crate::state::current_rss_bytes();
+        let view = self.state.snapshot();
+        let finalized = &view.finalized;
+        let layer_bytes = |l: &Arc<BlockLayer>| {
+            l.nodes.values().chain(l.bytecodes.values()).map(|b| b.len()).sum::<usize>()
+                + l.raw_bal.len()
+                + l.raw_header.len()
+        };
+        tracing::info!(
+            rss_mib = rss >> 20,
+            trimmed_mib = rss_before_trim.saturating_sub(rss) >> 20,
+            retention_nodes = view.retention.len(),
+            retention_mib = view.retention.values().map(|(_, b)| b.len()).sum::<usize>() >> 20,
+            recent_immutables_mib =
+                view.recent_immutables.values().map(|(_, b)| b.len()).sum::<usize>() >> 20,
+            unfinalized_blocks = view.unfinalized.len(),
+            unfinalized_mib = view.unfinalized.iter().map(layer_bytes).sum::<usize>() >> 20,
+            upper_account_nodes = finalized.upper_account.len(),
+            upper_storage_nodes = finalized.upper_storage.values().map(|m| m.len()).sum::<usize>(),
+            storage_overlay = finalized.storage_overlay.len(),
+            immutables_overlay = finalized.immutables_overlay.len(),
+            "memory after flush"
+        );
+    }
+
+    fn commit_pending_epoch(
+        &mut self,
+    ) -> Result<Option<(EpochFlushReport, Option<RebalanceReport>)>, IngestError> {
         let Some(target_hash) = self.pending_finalized_hash else {
             return Ok(None);
         };
@@ -3470,6 +3522,18 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             "flushing finalized epoch"
         );
         let mat = materialize_epoch_layers(&layers, &view, &self.backend, &self.config)?;
+        // How much of the state one epoch rewrites: sizes the flush's working memory and the
+        // churn of each finalized structure.
+        tracing::info!(
+            subtrees = mat.batch.subtrees.len(),
+            subtrees_mib = mat.batch.subtrees.iter().map(|(_, b)| b.len()).sum::<usize>() >> 20,
+            upper_account_updates = mat.batch.upper_account_updates.len(),
+            upper_storage_updates = mat.batch.upper_storage_updates.len(),
+            immutables = mat.batch.immutables.len(),
+            overwritten_nodes = mat.overwritten_finalized_nodes.len(),
+            rss_mib = crate::state::current_rss_bytes() >> 20,
+            "epoch materialized"
+        );
 
         // 1. Authoritative S3 pack + CAS manifest commit (with idempotency check in
         //    case a previous attempt already committed this exact target_hash).
