@@ -14,7 +14,7 @@ git archive HEAD | ssh $HOST "mkdir -p $DIR && tar -xm -C $DIR"
 
 # The build is memory-capped so it cannot starve the running node or the rest of the host.
 ssh $HOST "cd $DIR &&
-  systemd-run --user --scope -q -p MemoryMax=2G -p MemorySwapMax=0 \
+  systemd-run --user --scope -q -p MemoryMax=1G -p MemorySwapMax=0 \
     nice ~/.cargo/bin/cargo build --release -p ethlight -j 2 &&
   podman build -q -t localhost/ethlight:$TAG . &&
   podman save localhost/ethlight:$TAG | sudo k3s ctr images import -"
