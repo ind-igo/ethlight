@@ -15,6 +15,7 @@ use crate::config::{OriginConfig, S3Config};
 use crate::disk_index::{
     cleanup_unreferenced_files, encode_contract_meta_bytes, encode_immutable_key,
     encode_pack_ptr_bytes, encode_storage_key, load_active_meta, load_upper_cache,
+    read_exact_at_file,
     save_active_meta, save_upper_cache, ActiveIndexMeta, DiskIndexBundle, ExternalSorter,
     ImmutablePtrDisk, SortedTableWriter, StoragePtrDisk, DEFAULT_FENCEPOST_STRIDE,
     DEFAULT_SORTER_MEM_BYTES,
@@ -172,12 +173,14 @@ impl DecodedPack {
     }
 }
 
-/// Builder for encoding an immutable `ELPK` v1 pack file.
-pub struct PackBuilder {
+/// Builder for encoding an immutable `ELPK` v1 pack file into `W`: a `Vec<u8>` in memory, or a
+/// file so the pack never has to fit in RAM.
+pub struct PackBuilder<W: Write = Vec<u8>> {
     kind: PackKind,
-    epoch_block: u64,
     zstd_level: i32,
-    buf: Vec<u8>,
+    sink: W,
+    /// Bytes written to `sink` so far (the next blob's offset).
+    len: u64,
     entries: Vec<PackFooterEntry>,
     contract_meta_updates: Vec<(B256, Option<ContractMeta>)>,
     upper_account_updates: Vec<(Nibbles, Option<Bytes>)>,
@@ -185,24 +188,55 @@ pub struct PackBuilder {
     payload_bytes: u64,
 }
 
+fn pack_io_err(e: std::io::Error) -> StoreError {
+    StoreError::Backend(format!("write pack: {e}"))
+}
+
 impl PackBuilder {
     pub fn new(kind: PackKind, epoch_block: u64, zstd_level: i32) -> Self {
-        let mut buf = Vec::with_capacity(PACK_HEADER_LEN);
-        buf.extend_from_slice(&PACK_MAGIC);
-        buf.extend_from_slice(&PACK_VERSION.to_le_bytes());
-        buf.extend_from_slice(&(kind as u16).to_le_bytes());
-        buf.extend_from_slice(&epoch_block.to_le_bytes());
-        Self {
+        Self::with_sink(Vec::new(), kind, epoch_block, zstd_level)
+            .expect("writing to a Vec cannot fail")
+    }
+}
+
+impl PackBuilder<BufWriter<File>> {
+    /// Build the pack in a new file at `path`.
+    pub fn create(
+        path: &Path,
+        kind: PackKind,
+        epoch_block: u64,
+        zstd_level: i32,
+    ) -> Result<Self, StoreError> {
+        let file = File::create(path)
+            .map_err(|e| StoreError::Backend(format!("create {}: {e}", path.display())))?;
+        Self::with_sink(BufWriter::new(file), kind, epoch_block, zstd_level)
+    }
+}
+
+impl<W: Write> PackBuilder<W> {
+    fn with_sink(
+        mut sink: W,
+        kind: PackKind,
+        epoch_block: u64,
+        zstd_level: i32,
+    ) -> Result<Self, StoreError> {
+        let mut header = [0u8; PACK_HEADER_LEN];
+        header[0..4].copy_from_slice(&PACK_MAGIC);
+        header[4..6].copy_from_slice(&PACK_VERSION.to_le_bytes());
+        header[6..8].copy_from_slice(&(kind as u16).to_le_bytes());
+        header[8..16].copy_from_slice(&epoch_block.to_le_bytes());
+        sink.write_all(&header).map_err(pack_io_err)?;
+        Ok(Self {
             kind,
-            epoch_block,
             zstd_level,
-            buf,
+            sink,
+            len: PACK_HEADER_LEN as u64,
             entries: Vec::new(),
             contract_meta_updates: Vec::new(),
             upper_account_updates: Vec::new(),
             upper_storage_updates: Vec::new(),
             payload_bytes: 0,
-        }
+        })
     }
 
     /// Append a non-empty blob and return its `(offset, len)` inside the pack.
@@ -213,7 +247,7 @@ impl PackBuilder {
                 "cannot push empty blob into pack (len=0 is reserved for tombstones)".into(),
             ));
         }
-        let offset_u64 = self.buf.len() as u64;
+        let offset_u64 = self.len;
         let len_u64 = blob.len() as u64;
         let end_u64 = offset_u64
             .checked_add(len_u64)
@@ -225,7 +259,8 @@ impl PackBuilder {
         }
         let offset = offset_u64 as u32;
         let len = len_u64 as u32;
-        self.buf.extend_from_slice(blob);
+        self.sink.write_all(blob).map_err(pack_io_err)?;
+        self.len = end_u64;
         self.entries.push(PackFooterEntry { key, offset, len });
         self.payload_bytes += len_u64;
         Ok((offset, len))
@@ -300,8 +335,8 @@ impl PackBuilder {
 
     /// Finalize the pack by appending the zstd-compressed footer and 48-byte BLAKE3 trailer.
     ///
-    /// Returns `(pack_bytes, payload_bytes, entries)`.
-    pub fn finish(mut self) -> Result<(Vec<u8>, u64, Vec<PackFooterEntry>), StoreError> {
+    /// Returns `(sink, payload_bytes, entries)`; the sink is flushed and holds the whole pack.
+    pub fn finish(mut self) -> Result<(W, u64, Vec<PackFooterEntry>), StoreError> {
         let footer_raw = encode_footer_raw(
             &self.entries,
             &self.contract_meta_updates,
@@ -311,22 +346,20 @@ impl PackBuilder {
         let footer_zstd = zstd::stream::encode_all(Cursor::new(footer_raw), self.zstd_level)
             .map_err(|e| StoreError::Backend(format!("zstd encode pack footer: {e}")))?;
 
-        let footer_offset = self.buf.len() as u64;
+        let footer_offset = self.len;
         let footer_len = u32::try_from(footer_zstd.len())
             .map_err(|_| StoreError::Backend("compressed pack footer exceeds u32::MAX".into()))?;
         let blake3_footer = *blake3::hash(&footer_zstd).as_bytes();
 
-        self.buf.extend_from_slice(&footer_zstd);
         // 48-byte trailer: [footer_offset: u64][footer_len: u32][reserved: u32][blake3_footer: 32 B]
-        self.buf.extend_from_slice(&footer_offset.to_le_bytes());
-        self.buf.extend_from_slice(&footer_len.to_le_bytes());
-        self.buf.extend_from_slice(&0u32.to_le_bytes());
-        self.buf.extend_from_slice(&blake3_footer);
-
-        // Self-check invariant in debug builds.
-        debug_assert_eq!(self.buf.len() as u64, footer_offset + footer_len as u64 + PACK_TRAILER_LEN as u64);
-        let _ = self.epoch_block;
-        Ok((self.buf, self.payload_bytes, self.entries))
+        let mut trailer = [0u8; PACK_TRAILER_LEN];
+        trailer[0..8].copy_from_slice(&footer_offset.to_le_bytes());
+        trailer[8..12].copy_from_slice(&footer_len.to_le_bytes());
+        trailer[16..48].copy_from_slice(&blake3_footer);
+        self.sink.write_all(&footer_zstd).map_err(pack_io_err)?;
+        self.sink.write_all(&trailer).map_err(pack_io_err)?;
+        self.sink.flush().map_err(pack_io_err)?;
+        Ok((self.sink, self.payload_bytes, self.entries))
     }
 }
 
@@ -460,6 +493,25 @@ pub fn read_pack_footer_remote<S: ObjectStore + ?Sized>(
     let footer_zstd = store.get_range(&key, trailer.footer_offset, trailer.footer_len as u64)?;
     let footer = decode_pack_footer(&header, &trailer, &footer_zstd)?;
     Ok((header, footer, trailer))
+}
+
+/// Read and validate the header and footer of a pack file on local disk.
+fn read_pack_footer_file(file: &File) -> Result<(PackHeader, PackFooter), StoreError> {
+    let io = |e: std::io::Error| StoreError::Backend(format!("read pack file: {e}"));
+    let total_len = file.metadata().map_err(io)?.len();
+    if total_len < (PACK_HEADER_LEN + PACK_TRAILER_LEN) as u64 {
+        return Err(StoreError::Backend(format!("pack file truncated ({total_len} bytes)")));
+    }
+    let mut header_bytes = [0u8; PACK_HEADER_LEN];
+    read_exact_at_file(file, &mut header_bytes, 0).map_err(io)?;
+    let header = decode_pack_header(&header_bytes)?;
+    let mut trailer_bytes = [0u8; PACK_TRAILER_LEN];
+    read_exact_at_file(file, &mut trailer_bytes, total_len - PACK_TRAILER_LEN as u64).map_err(io)?;
+    let trailer = decode_pack_trailer(&trailer_bytes, total_len)?;
+    let mut footer_zstd = vec![0u8; trailer.footer_len as usize];
+    read_exact_at_file(file, &mut footer_zstd, trailer.footer_offset).map_err(io)?;
+    let footer = decode_pack_footer(&header, &trailer, &footer_zstd)?;
+    Ok((header, footer))
 }
 
 fn validate_entry_key(pack_kind: PackKind, key: &PackEntryKey) -> Result<(), StoreError> {
@@ -2449,21 +2501,43 @@ impl<S: ObjectStore> PackStore<S> {
         // O(1) COW snapshot clone for staging this epoch's committed state.
         let mut next_snap = (*prev_snapshot).clone();
 
-        // Step 1: Generational GC — stream each live candidate pack once and relocate surviving entries.
-        let mut gc_relocated_subtrees: Vec<(SubtreeKey, PackPtr, Vec<u8>)> = Vec::new();
+        // The new mutable pack is built in a temp file, so neither it nor the packs being
+        // collected have to fit in RAM. Stale `tmp_` files are removed at startup.
+        let tmp_dir = self.idx_dir.clone().unwrap_or_else(std::env::temp_dir);
+        let mutable_tmp = TempFileGuard::new(next_ckpt_temp_path(&tmp_dir, "pack"));
+        let mut builder = PackBuilder::create(
+            mutable_tmp.path(),
+            PackKind::Mutable,
+            batch.finalized_number,
+            self.config.packs.zstd_level,
+        )?;
+        // `(key, old pointer if relocated by GC, offset, len)` of every blob in the new pack.
+        let mut written_ptrs: Vec<(SubtreeKey, Option<PackPtr>, u32, u32)> =
+            Vec::with_capacity(subtree_writes.len());
+        for (sk, blob) in subtree_writes {
+            let (offset, len) = builder.push_blob(PackEntryKey::Subtree(sk), blob)?;
+            written_ptrs.push((sk, None, offset, len));
+        }
+
+        // Step 1: Generational GC — download each live candidate pack to disk and copy its
+        // surviving entries into the new pack.
         let mut gc_rewritten_packs: Vec<u32> = Vec::new();
         let mut gc_relocated_entries: usize = 0;
+        let mut buf = Vec::new();
 
         for (gc_pack_id, gc_live_bytes) in gc_candidates {
             if gc_live_bytes > 0 {
-                let pack_obj = self.store.get_object(&pack_key(gc_pack_id))?;
-                let decoded = decode_pack(pack_obj.bytes)?;
-                if decoded.header.kind != PackKind::Mutable {
+                let gc_tmp = TempFileGuard::new(next_ckpt_temp_path(&tmp_dir, "gc"));
+                self.store.get_object_to_file(&pack_key(gc_pack_id), gc_tmp.path())?;
+                let file = File::open(gc_tmp.path())
+                    .map_err(|e| StoreError::Backend(format!("open GC pack {gc_pack_id}: {e}")))?;
+                let (header, footer) = read_pack_footer_file(&file)?;
+                if header.kind != PackKind::Mutable {
                     return Err(StoreError::Backend(format!(
                         "GC candidate pack {gc_pack_id} is not mutable"
                     )));
                 }
-                for entry in &decoded.footer.entries {
+                for entry in &footer.entries {
                     if let PackEntryKey::Subtree(sk) = entry.key {
                         if mutated_keys.contains(&sk) || entry.is_tombstone() {
                             continue;
@@ -2473,12 +2547,13 @@ impl<S: ObjectStore> PackStore<S> {
                             && cur.offset == entry.offset
                             && cur.len == entry.len
                         {
-                            let slice = decoded.entry_slice(entry).ok_or_else(|| {
-                                StoreError::Backend(format!(
-                                    "GC entry out of bounds in pack {gc_pack_id}"
-                                ))
-                            })?;
-                            gc_relocated_subtrees.push((sk, cur, slice.to_vec()));
+                            buf.resize(entry.len as usize, 0);
+                            read_exact_at_file(&file, &mut buf, entry.offset as u64).map_err(
+                                |e| StoreError::Backend(format!("read GC pack {gc_pack_id}: {e}")),
+                            )?;
+                            let (offset, len) =
+                                builder.push_blob(PackEntryKey::Subtree(sk), &buf)?;
+                            written_ptrs.push((sk, Some(cur), offset, len));
                             gc_relocated_entries += 1;
                         }
                     }
@@ -2512,33 +2587,16 @@ impl<S: ObjectStore> PackStore<S> {
             upper_stor_map.iter().map(|(&k, v)| (k, v.clone())),
         );
 
-        // Step 2: Build & upload mutable pack (if non-empty) using If-None-Match: *
+        // Step 2: Finish & upload the mutable pack (if non-empty) using If-None-Match: *
         // so a fenced/zombie writer can NEVER overwrite a live writer's committed pack.
         let mut mutable_pack_id: Option<u32> = None;
-        let mut gc_relocated: Vec<(SubtreeKey, PackPtr, PackPtr)> =
-            Vec::with_capacity(gc_relocated_subtrees.len());
-        if !subtree_writes.is_empty()
-            || !gc_relocated_subtrees.is_empty()
+        let mut gc_relocated: Vec<(SubtreeKey, PackPtr, PackPtr)> = Vec::new();
+        if !written_ptrs.is_empty()
             || !effective_deletes.is_empty()
             || !meta_updates_map.is_empty()
             || !upper_acct_map.is_empty()
             || !upper_stor_map.is_empty()
         {
-            let mut builder = PackBuilder::new(
-                PackKind::Mutable,
-                batch.finalized_number,
-                self.config.packs.zstd_level,
-            );
-            let mut written_ptrs: Vec<(SubtreeKey, Option<PackPtr>, u32, u32)> =
-                Vec::with_capacity(subtree_writes.len() + gc_relocated_subtrees.len());
-            for (sk, blob) in subtree_writes {
-                let (offset, len) = builder.push_blob(PackEntryKey::Subtree(sk), blob)?;
-                written_ptrs.push((sk, None, offset, len));
-            }
-            for (sk, old_ptr, blob) in gc_relocated_subtrees {
-                let (offset, len) = builder.push_blob(PackEntryKey::Subtree(sk), &blob)?;
-                written_ptrs.push((sk, Some(old_ptr), offset, len));
-            }
             for sk in effective_deletes {
                 builder.push_tombstone(PackEntryKey::Subtree(sk))?;
                 next_snap.set_subtree_ptr(sk, PackPtr::EMPTY);
@@ -2559,8 +2617,9 @@ impl<S: ObjectStore> PackStore<S> {
                 builder.push_upper_storage(key, val)?;
             }
 
-            let (pack_bytes, payload_bytes, _entries) = builder.finish()?;
-            let pid = self.put_pack_unique(&mut next_pack_id, pack_bytes, prev_etag.as_deref())?;
+            let (_, payload_bytes, _entries) = builder.finish()?;
+            let pid =
+                self.put_pack_unique(&mut next_pack_id, mutable_tmp.path(), prev_etag.as_deref())?;
             for (sk, old_ptr_opt, offset, len) in written_ptrs {
                 let new_ptr = PackPtr { pack_id: pid, offset, len };
                 next_snap.set_subtree_ptr(sk, new_ptr);
@@ -2580,15 +2639,18 @@ impl<S: ObjectStore> PackStore<S> {
             staged_packs_since_ckpt.push(pid);
             mutable_pack_id = Some(pid);
         }
+        drop(mutable_tmp); // free the disk before the checkpoint writes its own temp file
 
         // Step 3: Build & upload immutable pack (if new immutables exist) using If-None-Match: *.
         let mut immutable_pack_id: Option<u32> = None;
         if !new_immutables.is_empty() {
-            let mut builder = PackBuilder::new(
+            let immutable_tmp = TempFileGuard::new(next_ckpt_temp_path(&tmp_dir, "pack"));
+            let mut builder = PackBuilder::create(
+                immutable_tmp.path(),
                 PackKind::Immutable,
                 batch.finalized_number,
                 self.config.packs.zstd_level,
-            );
+            )?;
             let mut written_imm: Vec<((ImmutableKind, B256), u32, u32)> = Vec::new();
             for (kind, hash, raw) in new_immutables {
                 let compressed = zstd::stream::encode_all(
@@ -2601,8 +2663,12 @@ impl<S: ObjectStore> PackStore<S> {
                 written_imm.push(((kind, hash), offset, len));
             }
 
-            let (pack_bytes, payload_bytes, _entries) = builder.finish()?;
-            let pid = self.put_pack_unique(&mut next_pack_id, pack_bytes, prev_etag.as_deref())?;
+            let (_, payload_bytes, _entries) = builder.finish()?;
+            let pid = self.put_pack_unique(
+                &mut next_pack_id,
+                immutable_tmp.path(),
+                prev_etag.as_deref(),
+            )?;
             for ((kind, hash), offset, len) in written_imm {
                 next_snap.set_immutable_ptr(kind, hash, PackPtr { pack_id: pid, offset, len });
             }
@@ -2940,7 +3006,7 @@ impl<S: ObjectStore> PackStore<S> {
     fn put_pack_unique(
         &self,
         next_pack_id: &mut u32,
-        pack_bytes: Vec<u8>,
+        pack_file: &Path,
         prev_etag: Option<&str>,
     ) -> Result<u32, StoreError> {
         for _ in 0..64 {
@@ -2948,7 +3014,7 @@ impl<S: ObjectStore> PackStore<S> {
             let after_pid = pid
                 .checked_add(1)
                 .ok_or_else(|| StoreError::Backend("pack_id u32 overflow".into()))?;
-            match self.store.put_conditional(&pack_key(pid), pack_bytes.clone(), None) {
+            match self.store.put_conditional_from_file(&pack_key(pid), pack_file, None) {
                 Ok(_) => {
                     *next_pack_id = after_pid;
                     self.bump_pack_id_hint(after_pid);
@@ -3640,6 +3706,65 @@ mod tests {
         mem.put_object(&last_key, raw_pack).unwrap();
         let err = PackStore::recover_sparse(mem, cfg).err().expect("must fail on corrupt footer");
         assert!(err.to_string().contains("BLAKE3"), "got {err}");
+    }
+
+    #[test]
+    fn pack_built_in_a_file_matches_pack_built_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.pack");
+        let mut mem = PackBuilder::new(PackKind::Mutable, 7, 1);
+        let mut file = PackBuilder::create(&path, PackKind::Mutable, 7, 1).unwrap();
+        for i in 0..3u32 {
+            let blob = make_subtree_zstd(&format!("blob-{i}"));
+            let at = mem.push_blob(PackEntryKey::Subtree(SubtreeKey::Account(i)), &blob).unwrap();
+            assert_eq!(file.push_blob(PackEntryKey::Subtree(SubtreeKey::Account(i)), &blob).unwrap(), at);
+        }
+        mem.push_tombstone(PackEntryKey::Subtree(SubtreeKey::Account(9))).unwrap();
+        file.push_tombstone(PackEntryKey::Subtree(SubtreeKey::Account(9))).unwrap();
+        let (bytes, payload, _) = mem.finish().unwrap();
+        assert_eq!(file.finish().unwrap().1, payload);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        // The on-disk footer reader agrees with the in-memory decoder.
+        let (header, footer) = read_pack_footer_file(&File::open(&path).unwrap()).unwrap();
+        let decoded = decode_pack(bytes).unwrap();
+        assert_eq!(header, decoded.header);
+        assert_eq!(footer.entries, decoded.footer.entries);
+    }
+
+    #[test]
+    fn gc_streams_live_entries_of_mixed_sizes_and_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem = Arc::new(MemObjectStore::new());
+        let mut cfg = test_config();
+        cfg.packs.checkpoint_every_epochs = 1; // every pack is checkpointed, so GC-eligible
+        let store = PackStore::new_with_index_dir(mem, cfg, Some(dir.path()));
+        let key = SubtreeKey::Account;
+        // Longer tags give bigger blobs, so the three survivors differ in length.
+        let blob = |i: u32| make_subtree_zstd(&(0..=i * 9).map(|j| j.to_string()).collect::<String>());
+        assert!(blob(0).len() < blob(1).len() && blob(1).len() < blob(2).len());
+        let flush = |finalized_number, subtrees| {
+            store.flush_epoch(EpochBatch { finalized_number, subtrees, ..Default::default() }).unwrap()
+        };
+
+        // Pack 1 holds 10 subtrees; overwriting the 7 largest leaves it well under 50% live,
+        // so the same flush collects it.
+        let p1 = flush(64, (0..10).map(|i| (key(i), blob(i))).collect()).mutable_pack_id.unwrap();
+        let rep = flush(128, (3..10).map(|i| (key(i), make_subtree_zstd("new"))).collect());
+        assert_eq!(rep.gc_rewritten_packs, vec![p1]);
+        assert_eq!(rep.gc_relocated_entries, 3);
+
+        // Each survivor moved to the new pack with its exact bytes.
+        for i in 0..3 {
+            let ptr = store.subtree_ptr(&key(i));
+            assert_eq!(Some(ptr.pack_id), rep.mutable_pack_id);
+            assert_eq!(store.get_range_by_ptr(ptr).unwrap(), blob(i));
+        }
+        let leftovers = fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("tmp_"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 
     #[test]
