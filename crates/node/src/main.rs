@@ -408,12 +408,14 @@ fn register_shutdown_signals(shutdown: &Arc<AtomicBool>) -> Result<(), String> {
 }
 
 fn run() -> Result<(), String> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // `ETHLIGHT_LOG_FORMAT=json` emits one JSON object per line for log collectors.
+    if std::env::var("ETHLIGHT_LOG_FORMAT").is_ok_and(|v| v == "json") {
+        tracing_subscriber::fmt().json().with_env_filter(filter).init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
 
     let cli = Cli::parse();
     match cli.cmd {

@@ -80,6 +80,12 @@ const CATCHUP_FETCH_WORKERS: usize = 2;
 /// Number of authenticated envelopes fetched & verified in parallel per replay window.
 const CATCHUP_REPLAY_BATCH: usize = 16;
 
+/// Log catch-up scan progress each time the backward scan crosses a multiple of this many slots.
+const CATCHUP_PROGRESS_LOG_SLOTS: u64 = 512;
+
+/// Log catch-up replay progress every this many applied blocks (a multiple of `CATCHUP_REPLAY_BATCH`).
+const CATCHUP_PROGRESS_LOG_BLOCKS: usize = 256;
+
 /// Compressed size trigger to split a `D0` contract even if `approx_leaves` is
 /// below `TARGET_STORAGE_LEAVES_PER_BUCKET`.
 const D0_RESPLIT_ZSTD_BYTES: usize = 64 * 1024;
@@ -3077,6 +3083,8 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             cur_beacon_root = next_beacon_root;
         }
 
+        // This path can run for a long time: publish the real lag before starting.
+        self.refresh_health_metrics();
         let fin_el_hash = self.head.finalized().el_hash;
         tracing::info!(
             target_slot = target.beacon_slot,
@@ -3092,6 +3100,12 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             .collect();
         let (anchor, chain_asc) = self.authenticate_catchup_chain(view, target, seed_desc)?;
         let finalized_idx = chain_asc.iter().position(|m| m.el_hash == fin_el_hash);
+        tracing::info!(
+            blocks = chain_asc.len(),
+            anchor = %anchor,
+            finalized_in_chain = finalized_idx.is_some(),
+            "catch-up chain authenticated; replaying"
+        );
 
         let mut out = ForwardCatchupReport::default();
         if anchor != view.tip_hash {
@@ -3123,6 +3137,14 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 global_idx += 1;
             }
             self.refresh_health_metrics();
+            if global_idx % CATCHUP_PROGRESS_LOG_BLOCKS == 0 {
+                tracing::info!(
+                    applied = global_idx,
+                    total = chain_asc.len(),
+                    rss_mib = crate::state::current_rss_bytes() >> 20,
+                    "catch-up replay progress"
+                );
+            }
         }
 
         let final_view = self.state.snapshot();
@@ -3299,6 +3321,14 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 let batch_hi = scan_ceiling - 1;
                 let batch_lo = batch_hi.saturating_sub(FORWARD_CATCHUP_CHUNK_SLOTS - 1);
                 scanned_below = batch_lo;
+                if batch_lo / CATCHUP_PROGRESS_LOG_SLOTS != scan_ceiling / CATCHUP_PROGRESS_LOG_SLOTS {
+                    tracing::info!(
+                        scanned_down_to_slot = batch_lo,
+                        target_slot = target.beacon_slot,
+                        blocks_found = chain_desc.len(),
+                        "catch-up scan progress"
+                    );
+                }
                 by_el_hash.retain(|_, m| m.slot < last_slot);
                 for meta in self.prefetch_light_meta_slots(batch_lo, batch_hi)? {
                     by_el_hash.insert(meta.el_hash, meta);
@@ -3432,6 +3462,13 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             return Ok(None);
         }
 
+        // Logged before the work so a crash mid-flush leaves the step in the log.
+        tracing::info!(
+            blocks = layers.len(),
+            from_finalized = view.finalized_number,
+            rss_mib = crate::state::current_rss_bytes() >> 20,
+            "flushing finalized epoch"
+        );
         let mat = materialize_epoch_layers(&layers, &view, &self.backend, &self.config)?;
 
         // 1. Authoritative S3 pack + CAS manifest commit (with idempotency check in
@@ -3493,6 +3530,15 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             })?;
         self.pending_finalized_hash = None;
         self.pending_finalized_count = 0;
+        tracing::info!(
+            finalized = mat.target_number,
+            manifest_seq = flush_report.manifest_seq,
+            checkpoint_seq = ?flush_report.checkpoint_seq,
+            gc_packs = flush_report.gc_rewritten_packs.len(),
+            gc_relocated_entries = flush_report.gc_relocated_entries,
+            rss_mib = crate::state::current_rss_bytes() >> 20,
+            "finalized epoch committed"
+        );
 
         // 3. Pareto NVMe rebalancing against the committed snapshot (best-effort;
         //    NVMe is a rebuildable cache so rebalance errors never fail a committed epoch).
@@ -3949,6 +3995,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
 
         let tip_slot = tip_hdr_slot.unwrap_or(0).max(committee_slot);
         let lag_blocks = if is_known_in_view(&view, committee_hash) {
+            self.state.mark_synced_at(committee_hash, std::time::Instant::now());
             0
         } else {
             committee_slot.saturating_sub(self.last_applied_slot)

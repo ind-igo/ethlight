@@ -343,6 +343,9 @@ pub struct HealthStatus {
     pub unfinalized_depth: usize,
     pub retention_nodes: usize,
     pub lag_blocks: u64,
+    /// Seconds since the applied tip last reached a new verified head (since start if never).
+    #[serde(default)]
+    pub secs_since_synced: u64,
     pub pinned_contracts: usize,
     pub s3_gets: u64,
     pub s3_puts: u64,
@@ -356,6 +359,11 @@ pub struct HealthStatus {
     #[serde(default)]
     pub sse_connected: bool,
 }
+
+/// `/healthz` reports `degraded` once ingest has gone this long without confirming the applied
+/// tip is the verified head. Measured at request time, so a node that is catching up, stalled
+/// or hung cannot keep reporting `ok`.
+const MAX_HEALTHY_UNSYNCED_SECS: u64 = 300;
 
 /// Shared live state manager coordinating finalized snapshots, unfinalized
 /// layers, 256-block retention, `/head/*` cache, and `/healthz` metrics.
@@ -379,6 +387,8 @@ pub struct NodeState<B: FinalizedBackend> {
     sse_ips: Mutex<HashMap<String, usize>>,
     /// Live health metrics updated by ingest/storage components.
     health_metrics: RwLock<HealthMetrics>,
+    /// The last verified head the applied tip reached, and when (process start until then).
+    last_synced: Mutex<(B256, std::time::Instant)>,
 }
 
 /// Reason an incoming `/head/events` SSE subscription was rejected.
@@ -423,6 +433,7 @@ impl<B: FinalizedBackend> NodeState<B> {
             sse_subscribers: AtomicUsize::new(0),
             sse_ips: Mutex::new(HashMap::new()),
             health_metrics: RwLock::new(HealthMetrics::default()),
+            last_synced: Mutex::new((B256::ZERO, std::time::Instant::now())),
         }
     }
 
@@ -1168,6 +1179,15 @@ impl<B: FinalizedBackend> NodeState<B> {
         self.sse_subscribers.load(Ordering::Relaxed)
     }
 
+    /// Record that the applied tip reached the verified `head` at `at`. Seeing the same head
+    /// again does not count, so a beacon endpoint serving a stale head cannot look healthy.
+    pub fn mark_synced_at(&self, head: B256, at: std::time::Instant) {
+        let mut last = self.last_synced.lock();
+        if last.0 != head {
+            *last = (head, at);
+        }
+    }
+
     /// Mutate runtime health metrics (slot, lag, pinned count, S3 stats).
     pub fn update_health_metrics(&self, f: impl FnOnce(&mut HealthMetrics)) {
         f(&mut self.health_metrics.write());
@@ -1179,9 +1199,10 @@ impl<B: FinalizedBackend> NodeState<B> {
         let m = self.health_metrics.read().clone();
         let unfin_over_cap =
             view.unfinalized.len() >= self.config.state.max_unfinalized_blocks as usize;
+        let secs_since_synced = self.last_synced.lock().1.elapsed().as_secs();
         let status = if m.halted {
             "halted"
-        } else if m.degraded || unfin_over_cap {
+        } else if m.degraded || unfin_over_cap || secs_since_synced > MAX_HEALTHY_UNSYNCED_SECS {
             "degraded"
         } else {
             "ok"
@@ -1204,6 +1225,7 @@ impl<B: FinalizedBackend> NodeState<B> {
             unfinalized_depth: view.unfinalized_depth(),
             retention_nodes: view.retention.len(),
             lag_blocks: m.lag_blocks,
+            secs_since_synced,
             pinned_contracts: m.pinned_contracts,
             s3_gets,
             s3_puts,
@@ -1247,7 +1269,7 @@ fn persist_atomic_file(path: &Path, body: &[u8]) {
     }
 }
 
-fn current_rss_bytes() -> u64 {
+pub(crate) fn current_rss_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -1990,6 +2012,22 @@ mod tests {
             ReadView::new(0, h0, root0, nodes0, HashMap::new()),
         );
         assert_eq!(state.health_status().status, "ok");
+
+        // Going longer than MAX_HEALTHY_UNSYNCED_SECS without reaching a new head reports degraded.
+        // (`checked_sub` is `None` only on a machine up for less than that; skip there.)
+        let now = std::time::Instant::now();
+        if let Some(past) = now.checked_sub(Duration::from_secs(MAX_HEALTHY_UNSYNCED_SECS + 60)) {
+            let (head_a, head_b) = (B256::repeat_byte(0xa), B256::repeat_byte(0xb));
+            state.mark_synced_at(head_a, past);
+            let stale = state.health_status();
+            assert_eq!(stale.status, "degraded");
+            assert!(stale.secs_since_synced > MAX_HEALTHY_UNSYNCED_SECS);
+            // The same head again (a stale beacon) does not count; a new head does.
+            state.mark_synced_at(head_a, now);
+            assert_eq!(state.health_status().status, "degraded");
+            state.mark_synced_at(head_b, now);
+            assert_eq!(state.health_status().status, "ok");
+        }
 
         let mut parent = h0;
         let mut roots = vec![root0];

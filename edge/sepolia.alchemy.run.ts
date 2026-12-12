@@ -192,7 +192,10 @@ export default Alchemy.Stack(
                   ports: [{ name: "http", containerPort: 8546, protocol: "TCP" }],
                   // Bucket-scoped R2 credentials stored out-of-band in k8s Secret `ethlight-s3`.
                   envFrom: [{ secretRef: { name: "ethlight-s3" } }],
-                  env: [{ name: "RUST_LOG", value: "info,ethlight=info" }],
+                  env: [
+                    { name: "RUST_LOG", value: "info,ethlight=info" },
+                    { name: "ETHLIGHT_LOG_FORMAT", value: "json" },
+                  ],
                   volumeMounts: [{ name: "state", mountPath: "/var/lib/ethlight" }],
                   startupProbe: {
                     httpGet: { path: "/healthz", port: 8546 },

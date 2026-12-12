@@ -336,7 +336,7 @@ For each incoming verified `(Header, RawBal)`:
 | `GET /head/updates` | `application/json` | `public, max-age=60, stale-while-revalidate=300` | Latest sync-committee period updates |
 | `GET /head/finality` | `application/json` | `public, max-age=12, stale-while-revalidate=60` | Latest verified finality update |
 | `GET /head/optimistic` | `application/json` | `public, max-age=4, stale-while-revalidate=12` | Latest verified optimistic update |
-| `GET /healthz` | `application/json` | `no-store` | Tip slot/block, lag, pinned count, S3 stats |
+| `GET /healthz` | `application/json` | `no-store` | Tip slot/block, lag, seconds since last synced, pinned count, S3 stats; `status` is `degraded` after 300 s without the tip reaching a new verified head |
 
 ### Error & CDN Rules
 
