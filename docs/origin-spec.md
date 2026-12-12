@@ -372,6 +372,7 @@ Because S3 holds the authoritative finalized state and local NVMe is strictly a 
 | `packs.gc_live_ratio` | `0.50` | `0.35`–`0.70` | Rewrite mutable pack when `live_bytes / total_bytes` drops below this |
 | `packs.gc_min_pack_mib` | `16` | — | Skip GC on tiny packs |
 | `packs.gc_delete_delay_epochs` | `1` | — | Epochs to wait before deleting a GC'd pack (in-flight `ReadView` safety) |
+| `packs.max_resplit_zstd_mib` | `256` | — | Largest contract that may be re-split deeper; a re-split holds the whole contract in RAM, so larger contracts keep their depth |
 | `s3.max_in_flight` | `64` | `32`–`128` | Max concurrent S3 range GETs during BAL prefetch |
 | `s3.max_rps` | `0` | `400` (Hetzner) | Optional token-bucket RPS cap (`0` = unlimited for R2/GCS) |
 | `state.retention_blocks` | `64` | — | Recent finalized/intermediate node retention window in RAM |

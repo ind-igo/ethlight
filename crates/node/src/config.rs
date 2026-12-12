@@ -138,6 +138,9 @@ pub struct PacksConfig {
     pub gc_min_pack_mib: u64,
     /// Epochs to keep a GC-superseded pack before deleting it (in-flight `ReadView` safety).
     pub gc_delete_delay_epochs: u64,
+    /// Largest contract (MiB of zstd storage) that may be re-split to a deeper `PackDepth`.
+    /// A re-split holds the contract's whole storage trie in RAM, so size this to the host.
+    pub max_resplit_zstd_mib: u64,
 }
 
 impl Default for PacksConfig {
@@ -149,6 +152,7 @@ impl Default for PacksConfig {
             gc_live_ratio: 0.50,
             gc_min_pack_mib: 16,
             gc_delete_delay_epochs: 1,
+            max_resplit_zstd_mib: 256,
         }
     }
 }

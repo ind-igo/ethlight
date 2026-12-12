@@ -1616,6 +1616,7 @@ pub fn materialize_epoch_layers<S: ObjectStore>(
             snap,
             backend,
             config.packs.zstd_level,
+            config.packs.max_resplit_zstd_mib.saturating_mul(1024 * 1024),
             &mut batch,
             &mut overwritten_map,
         )?;
@@ -2129,6 +2130,7 @@ fn materialize_contract_storage<S: ObjectStore>(
     snap: &FinalizedSnapshot,
     backend: &TieredBackend<S>,
     zstd_level: i32,
+    max_resplit_zstd_bytes: u64,
     batch: &mut EpochBatch,
     overwritten_map: &mut HashMap<B256, Bytes>,
 ) -> Result<(), IngestError> {
@@ -2242,6 +2244,20 @@ fn materialize_contract_storage<S: ObjectStore>(
         add_signed_u64(meta.approx_leaves, leaf_delta)
     };
     let mut target_depth = choose_storage_pack_depth(new_approx_leaves);
+    if target_depth > meta.depth && meta.approx_zstd_bytes > max_resplit_zstd_bytes {
+        // shortcut: a contract over the budget skips the leaf-count re-split and grows fatter
+        // buckets instead of being loaded whole into RAM (a bucket over the size limit below
+        // still forces one); upgrade to a per-bucket split before any bucket gets that large.
+        tracing::warn!(
+            %owner,
+            depth = meta.depth as u8,
+            wanted_depth = target_depth as u8,
+            leaves = new_approx_leaves,
+            zstd_bytes = meta.approx_zstd_bytes,
+            "contract storage too large to re-split in memory; keeping current depth"
+        );
+        target_depth = meta.depth;
+    }
     if meta.depth < MAX_STORAGE_PACK_DEPTH {
         let size_trigger = (meta.depth == PackDepth::D0 && max_blob_len > D0_RESPLIT_ZSTD_BYTES)
             || max_blob_len > BUCKET_RESPLIT_ZSTD_BYTES;
@@ -2253,6 +2269,15 @@ fn materialize_contract_storage<S: ObjectStore>(
     }
 
     if target_depth > meta.depth {
+        // A re-split loads the contract's whole storage trie into memory: always leave a trace.
+        tracing::info!(
+            %owner,
+            from_depth = meta.depth as u8,
+            to_depth = target_depth as u8,
+            leaves = new_approx_leaves,
+            zstd_bytes = meta.approx_zstd_bytes,
+            "re-splitting contract storage"
+        );
         return resplit_contract_storage(
             owner,
             meta.depth,
@@ -5794,6 +5819,82 @@ mod tests {
     // ------------------------------------------------------------------------
     // Test 10: Generic contract resplit D0 -> D1 -> D2 + full tile verification
     // ------------------------------------------------------------------------
+
+    #[test]
+    fn contract_over_resplit_budget_keeps_depth_and_stays_readable() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(1);
+        cfg.packs.max_resplit_zstd_mib = 0; // every existing contract is over budget
+        let mem = Arc::new(MemObjectStore::new());
+        let packs = Arc::new(PackStore::new_sparse(Arc::clone(&mem), cfg.clone()));
+        let nvme = Arc::new(
+            NvmeTier::open(dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap(),
+        );
+        let backend = Arc::new(TieredBackend::new(nvme, packs));
+        let genesis_hash = B256::repeat_byte(0x01);
+        let state = Arc::new(NodeState::new(
+            Arc::clone(&backend),
+            cfg.clone(),
+            genesis_view(genesis_hash),
+        ));
+        let head = MockHeadTracker::new(genesis_hash, 700, B256::ZERO);
+        let mut ingestor = Ingestor::new(
+            head,
+            Arc::clone(&backend),
+            Arc::clone(&state),
+            MockBeaconSource::default(),
+            cfg,
+        );
+
+        let mut ref_state = RefState::new();
+        let contract = Address::repeat_byte(0x55);
+        let owner = keccak256(contract);
+        let grown = crate::trie_util::TARGET_STORAGE_LEAVES_PER_BUCKET + 20;
+
+        // Block 1 creates the contract at D0; block 2 grows it past the D0 leaf limit.
+        let mut parent = genesis_hash;
+        let mut root = B256::ZERO;
+        for (number, slots) in [(1u64, 1u64..=10), (2, 11..=grown)] {
+            let bal = vec![AccountChanges {
+                address: contract,
+                nonce_changes: if number == 1 { vec![NonceChange::new(bai(1), 1)] } else { vec![] },
+                storage_changes: slots
+                    .map(|s| {
+                        SlotChanges::new(
+                            U256::from(s),
+                            vec![StorageChange::new(bai(1), U256::from(s * 10))],
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            }];
+            root = ref_state.apply(&bal);
+            let (hash, _, env) = build_gloas_envelope_json(
+                number,
+                parent,
+                root,
+                700 + number,
+                &encode_bal(&bal),
+                B256::repeat_byte(0x70 + number as u8),
+                if number == 1 { B256::ZERO } else { B256::repeat_byte(0x71) },
+            );
+            ingestor.apply_verified_envelope(&env).unwrap();
+            ingestor.mark_finalized_up_to(hash);
+            ingestor.flush_pending_epoch().unwrap().unwrap();
+            parent = hash;
+        }
+
+        // No re-split happened: still one D0 subtree, and every slot still reads through tiles.
+        assert_eq!(state.snapshot().finalized.contract_meta(&owner).unwrap().depth, PackDepth::D0);
+        assert!(!state.snapshot().finalized.split_contracts.contains_key(&owner));
+        let acct = verify_account_via_tiles(&state, root, contract).unwrap();
+        for s in [1u64, 10, 11, grown] {
+            assert_eq!(
+                verify_storage_via_tiles(&state, owner, acct.storage_root, U256::from(s)),
+                Some(U256::from(s * 10))
+            );
+        }
+    }
 
     #[test]
     fn generic_contract_resplit_d0_to_d1_to_d2_and_tile_verification() {
