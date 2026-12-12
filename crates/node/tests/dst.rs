@@ -2072,6 +2072,9 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
     let cfg = dst_config(&mut rng);
     let nvme_tmp = tempdir().unwrap();
     let nvme_path = nvme_tmp.path().to_path_buf();
+    // Like production: pointer tables and upper tries live in disk tables under `idx/`
+    // (without the wall-clock GC grace that an index dir turns on).
+    let idx_dir = nvme_path.join("idx");
 
     // Start 18 slots before sync-committee period 1 (slot 8192) so every seed crosses period 0 -> 1!
     let base_slot = SLOTS_PER_SYNC_COMMITTEE_PERIOD - 18;
@@ -2091,8 +2094,9 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
 
     // 2. Start PackStore + NvmeTier + TieredBackend + NodeState + Ingestor.
     let mut packs = Arc::new(
-        PackStore::recover_sparse(Arc::clone(&sim_s3), cfg.clone())
-            .unwrap_or_else(|e| panic!("[seed={seed:#x} step=0] initial recover failed: {e}")),
+        PackStore::recover_with_index_dir(Arc::clone(&sim_s3), cfg.clone(), Some(&idx_dir))
+            .unwrap_or_else(|e| panic!("[seed={seed:#x} step=0] initial recover failed: {e}"))
+            .with_gc_grace_secs(0),
     );
     let mut nvme = Arc::new(
         NvmeTier::open(&nvme_path, cfg.nvme.clone(), packs.deployment_id())
@@ -2336,8 +2340,9 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
 
             // Recover from S3 + NVMe and resume syncing!
             packs = Arc::new(
-                PackStore::recover_sparse(Arc::clone(&sim_s3), cfg.clone())
-                    .unwrap_or_else(|e| panic!("{ctx}: crash PackStore::recover_sparse failed: {e}")),
+                PackStore::recover_with_index_dir(Arc::clone(&sim_s3), cfg.clone(), Some(&idx_dir))
+                    .unwrap_or_else(|e| panic!("{ctx}: crash PackStore recovery failed: {e}"))
+                    .with_gc_grace_secs(0),
             );
             assert_eq!(packs.manifest().finalized_hash, s3_fin_hash, "{ctx}: recovered hash mismatch");
             nvme = Arc::new(

@@ -28,8 +28,7 @@ Ranking contracts by **miss density (`misses / byte`)** rather than raw misses g
 
 - **Finalized-epoch write volume (64-block epoch, ~12.8 min):** mean `39,811` mutated subtrees / `153.6 MiB` raw (`~92 MiB` zstd) → **`0.49 TiB/mo` raw (`~0.30 TiB/mo` zstd)** across **`3,375 PUTs/mo`** ($0 on R2).
 - **Target RAM budget (`~2.2–3.0 GiB` total):**
-  - Upper account trie (depth 0, 2, 4): `~572 MiB`
-  - Upper storage tries of large contracts: `~80–150 MiB`
+  - Upper account trie and upper storage tries: on NVMe (sorted node tables rewritten at each checkpoint); RAM holds only the nodes changed since the last checkpoint
   - Direct pointer index in RAM: `~450–600 MiB`
   - Unfinalized layers + 256-block recent-window retention: `~800 MiB–1.2 GiB`
 
@@ -117,9 +116,9 @@ If a block arrives whose `parent_hash` is not our current tip:
 
 | Data | Location | Key | Notes |
 | --- | --- | --- | --- |
-| Account trie depth 0, 2, 4 | **RAM** (`~572 MiB`), checkpointed to S3 on finality | `(Nibbles)` | Always hot; 0 disk/S3 reads |
+| Account trie depth 0–5 | **NVMe node table** (`~600 MiB`) + RAM overlay of nodes changed since the last checkpoint; checkpointed to S3 | `(Nibbles)` | One local read per node; 0 S3 reads |
 | Account bottom subtrees (depth ≥ 6) | **S3 packs** + **Local NVMe LRU (`4 GiB`)** | `u32` (`0..16_777_216`, first 6 nibbles of `owner`) | ~4.1 KB raw / ~2.5 KB zstd each |
-| Large-contract upper storage trie (`depth < pack_depth`) | **RAM** (`~100 MiB`), checkpointed on finality | `(owner: B256, Nibbles)` | Only contracts with `pack_depth >= 2` |
+| Large-contract upper storage trie (`depth < pack_depth`) | **NVMe node table** (`~370 MiB`) + RAM overlay of nodes changed since the last checkpoint; checkpointed to S3 | `(owner: B256, Nibbles)` | Only contracts with `pack_depth >= 1` |
 | Contract bottom storage subtrees | **S3 packs** + **Local NVMe Pareto pins (`6–24 GiB`)** + **cold LRU (`2 GiB`)** | `(owner: B256, prefix: u32)` | Adaptive `pack_depth ∈ {0, 2, 4, 6}` |
 | Bytecode, headers, BALs | **S3 write-once packs** (never GC'd) | `B256` hash | Immutable; cached in RAM for recent 256 blocks |
 
@@ -275,7 +274,7 @@ pub struct ReadView {
 - **Lookup order in `Source::nodes` (hint-free, O(1)):**
   1. Check `unfinalized` layers (newest to oldest) by `hash`.
   2. Check `retention` map by `hash`.
-  3. Check `finalized_snap` upper trie in RAM by `(owner, path)`.
+  3. Check `finalized_snap` upper trie by `(owner, path)`: RAM overlay, then the NVMe node table.
   4. Resolve bottom subtree via `nvme` (pinned contract or LRU) → on miss, 1.0× S3 Range `GET` via `finalized_snap.pack_ptr(owner, prefix)` → decompress & extract node at `path`, verifying `keccak256(node) == hash`.
 - **Atomic `ReadView` swap (no TOCTOU race):**
   - Every HTTP tile build clones a single `Arc<ReadView>` from `ArcSwap<ReadView>` at request start and holds it for the entire build.

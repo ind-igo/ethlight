@@ -1592,22 +1592,24 @@ pub fn materialize_epoch_layers<S: ObjectStore>(
 
     let snap = view.finalized.as_ref();
 
-    // 2. Materialize account trie (fixed PackDepth::D6) using O(1) COW `imbl::HashMap`.
+    // 2. Materialize account trie (fixed PackDepth::D6). The upper trie stays on disk: only
+    //    this epoch's changed nodes are held in memory.
     if !acct_folded.is_noop() {
-        let mut new_upper_account = snap.upper_account.clone();
+        let old_upper_account = AccountUpper::new(snap);
+        let mut new_upper_account = AccountUpper::new(snap);
         let acct_upper_ops = apply_upper_delta(
             &acct_folded,
             PackDepth::D6,
             &mut new_upper_account,
             &mut overwritten_map,
-        );
+        )?;
         batch.upper_account_updates.extend(acct_upper_ops);
 
         let _ = materialize_bottom_subtrees(
             None,
             PackDepth::D6,
             &acct_folded,
-            &snap.upper_account,
+            &old_upper_account,
             &new_upper_account,
             snap,
             backend,
@@ -1652,68 +1654,89 @@ pub fn materialize_epoch_layers<S: ObjectStore>(
     })
 }
 
-/// Unified map operations over both `imbl::HashMap` (O(1) COW account upper
-/// trie) and `std::collections::HashMap` (per-contract storage upper tries).
+/// One upper trie as an epoch sees it: the disk-backed account trie ([`AccountUpper`]) or
+/// one contract's storage upper trie loaded into a `HashMap`.
 trait UpperTrieMap {
-    fn get_upper(&self, path: &Nibbles) -> Option<&Bytes>;
-    fn insert_upper(&mut self, path: Nibbles, val: Bytes) -> Option<Bytes>;
-    fn remove_upper(&mut self, path: &Nibbles) -> Option<Bytes>;
-    fn is_upper_empty(&self) -> bool;
+    fn get_upper(&self, path: &Nibbles) -> Result<Option<Bytes>, StoreError>;
+    /// Set (`Some`) or delete (`None`) a node.
+    fn set_upper(&mut self, path: Nibbles, val: Option<Bytes>);
+    fn is_upper_empty(&self) -> Result<bool, StoreError>;
 
     fn find_subtree_root(
         &self,
         depth: PackDepth,
         prefix: u32,
         expected_hash: Option<B256>,
-    ) -> Option<(Nibbles, B256)> {
+    ) -> Result<Option<(Nibbles, B256)>, StoreError> {
         let depth_nibbles = depth.nibbles();
         if depth_nibbles == 0 {
-            return None;
+            return Ok(None);
         }
         let prefix_nib = prefix_to_nibbles(prefix, depth_nibbles);
         for len in 0..depth_nibbles {
             let anc = prefix_nib.slice(..len);
-            let Some(rlp) = self.get_upper(&anc) else { continue };
-            let Ok(kids) = ethlight_tile::children(&anc, rlp) else { continue };
+            let Some(rlp) = self.get_upper(&anc)? else { continue };
+            let Ok(kids) = ethlight_tile::children(&anc, &rlp) else { continue };
             for (child_path, child_hash) in kids {
                 if nibbles_prefix_u32(&child_path, depth_nibbles) == Some(prefix)
                     && (expected_hash.is_none() || expected_hash == Some(child_hash))
                 {
-                    return Some((child_path, child_hash));
+                    return Ok(Some((child_path, child_hash)));
                 }
             }
         }
-        None
+        Ok(None)
     }
 }
 
 impl UpperTrieMap for HashMap<Nibbles, Bytes> {
-    fn get_upper(&self, path: &Nibbles) -> Option<&Bytes> {
-        self.get(path)
+    fn get_upper(&self, path: &Nibbles) -> Result<Option<Bytes>, StoreError> {
+        Ok(self.get(path).cloned())
     }
-    fn insert_upper(&mut self, path: Nibbles, val: Bytes) -> Option<Bytes> {
-        self.insert(path, val)
+    fn set_upper(&mut self, path: Nibbles, val: Option<Bytes>) {
+        match val {
+            Some(val) => self.insert(path, val),
+            None => self.remove(&path),
+        };
     }
-    fn remove_upper(&mut self, path: &Nibbles) -> Option<Bytes> {
-        self.remove(path)
-    }
-    fn is_upper_empty(&self) -> bool {
-        self.is_empty()
+    fn is_upper_empty(&self) -> Result<bool, StoreError> {
+        Ok(self.is_empty())
     }
 }
 
-impl UpperTrieMap for imbl::HashMap<Nibbles, Bytes> {
-    fn get_upper(&self, path: &Nibbles) -> Option<&Bytes> {
-        self.get(path)
+/// The upper account trie: the finalized snapshot (disk table + overlay) under this epoch's
+/// changes (`None` = deleted).
+struct AccountUpper<'a> {
+    snap: &'a FinalizedSnapshot,
+    changes: HashMap<Nibbles, Option<Bytes>>,
+    /// Nodes already read from the snapshot: every touched bucket walks the same ancestors.
+    read: std::cell::RefCell<HashMap<Nibbles, Option<Bytes>>>,
+}
+
+impl<'a> AccountUpper<'a> {
+    fn new(snap: &'a FinalizedSnapshot) -> Self {
+        Self { snap, changes: HashMap::new(), read: Default::default() }
     }
-    fn insert_upper(&mut self, path: Nibbles, val: Bytes) -> Option<Bytes> {
-        self.insert(path, val)
+}
+
+impl UpperTrieMap for AccountUpper<'_> {
+    fn get_upper(&self, path: &Nibbles) -> Result<Option<Bytes>, StoreError> {
+        if let Some(change) = self.changes.get(path) {
+            return Ok(change.clone());
+        }
+        if let Some(node) = self.read.borrow().get(path) {
+            return Ok(node.clone());
+        }
+        let node = self.snap.upper_account_node(path)?;
+        self.read.borrow_mut().insert(*path, node.clone());
+        Ok(node)
     }
-    fn remove_upper(&mut self, path: &Nibbles) -> Option<Bytes> {
-        self.remove(path)
+    fn set_upper(&mut self, path: Nibbles, val: Option<Bytes>) {
+        self.changes.insert(path, val);
     }
-    fn is_upper_empty(&self) -> bool {
-        self.is_empty()
+    fn is_upper_empty(&self) -> Result<bool, StoreError> {
+        // A non-empty trie always has its root.
+        Ok(self.get_upper(&Nibbles::default())?.is_none())
     }
 }
 
@@ -1724,10 +1747,10 @@ fn apply_upper_delta<M: UpperTrieMap>(
     depth: PackDepth,
     upper_map: &mut M,
     overwritten_map: &mut HashMap<B256, Bytes>,
-) -> Vec<(Nibbles, Option<Bytes>)> {
+) -> Result<Vec<(Nibbles, Option<Bytes>)>, StoreError> {
     let depth_nibbles = depth.nibbles();
     if depth_nibbles == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut touched_paths: HashSet<Nibbles> = HashSet::new();
@@ -1747,24 +1770,18 @@ fn apply_upper_delta<M: UpperTrieMap>(
 
     let mut ops = Vec::with_capacity(sorted.len());
     for path in sorted {
-        match folded.net_written.get(&path) {
-            Some((_, new_rlp)) => {
-                if upper_map.get_upper(&path) != Some(new_rlp) {
-                    if let Some(old_rlp) = upper_map.insert_upper(path, new_rlp.clone()) {
-                        overwritten_map.insert(keccak256(&old_rlp), old_rlp);
-                    }
-                    ops.push((path, Some(new_rlp.clone())));
-                }
-            }
-            None => {
-                if let Some(old_rlp) = upper_map.remove_upper(&path) {
-                    overwritten_map.insert(keccak256(&old_rlp), old_rlp);
-                    ops.push((path, None));
-                }
-            }
+        let new = folded.net_written.get(&path).map(|(_, rlp)| rlp.clone());
+        let old = upper_map.get_upper(&path)?;
+        if old == new {
+            continue;
         }
+        upper_map.set_upper(path, new.clone());
+        if let Some(old_rlp) = old {
+            overwritten_map.insert(keccak256(&old_rlp), old_rlp);
+        }
+        ops.push((path, new));
     }
-    ops
+    Ok(ops)
 }
 
 fn fetch_subtree_from_snap<S: ObjectStore>(
@@ -1857,7 +1874,7 @@ fn materialize_bottom_subtrees<S: ObjectStore, M: UpperTrieMap>(
             }
 
             let old_root_path = old_upper
-                .find_subtree_root(depth, prefix, Some(old_blob.root_hash))
+                .find_subtree_root(depth, prefix, Some(old_blob.root_hash))?
                 .map(|(p, _)| p)
                 .unwrap_or_else(|| prefix_to_nibbles(prefix, depth_nibbles));
 
@@ -1886,10 +1903,10 @@ fn materialize_bottom_subtrees<S: ObjectStore, M: UpperTrieMap>(
                 Some((Nibbles::default(), folded.final_root))
             }
         } else {
-            match new_upper.find_subtree_root(depth, prefix, None) {
+            match new_upper.find_subtree_root(depth, prefix, None)? {
                 Some(found) => Some(found),
                 None => {
-                    if live_by_path.is_empty() || !new_upper.is_upper_empty() {
+                    if live_by_path.is_empty() || !new_upper.is_upper_empty()? {
                         None
                     } else {
                         live_by_path
@@ -2160,12 +2177,8 @@ fn materialize_contract_storage<S: ObjectStore>(
         }
     });
 
-    // O(1) owner-keyed upper storage lookup (eliminates full-table scan!).
-    let old_owner_upper: HashMap<Nibbles, Bytes> = snap
-        .upper_storage
-        .get(&owner)
-        .map(|a| (**a).clone())
-        .unwrap_or_default();
+    // This contract's whole upper storage trie: one short range read of the disk table.
+    let old_owner_upper = snap.upper_storage_of(&owner)?;
 
     // Case A: Brand-new contract (not previously in finalized storage).
     let Some(mut meta) = existing_meta else {
@@ -2179,7 +2192,7 @@ fn materialize_contract_storage<S: ObjectStore>(
         let depth = choose_storage_pack_depth(leaf_count);
 
         let mut new_owner_upper: HashMap<Nibbles, Bytes> = HashMap::new();
-        let upper_ops = apply_upper_delta(folded, depth, &mut new_owner_upper, overwritten_map);
+        let upper_ops = apply_upper_delta(folded, depth, &mut new_owner_upper, overwritten_map)?;
         for (path, val) in upper_ops {
             batch.upper_storage_updates.push(((owner, path), val));
         }
@@ -2208,7 +2221,7 @@ fn materialize_contract_storage<S: ObjectStore>(
     if folded.final_root == EMPTY_ROOT_HASH {
         let mut new_owner_upper = old_owner_upper.clone();
         let upper_ops =
-            apply_upper_delta(folded, meta.depth, &mut new_owner_upper, overwritten_map);
+            apply_upper_delta(folded, meta.depth, &mut new_owner_upper, overwritten_map)?;
         for (path, val) in upper_ops {
             batch.upper_storage_updates.push(((owner, path), val));
         }
@@ -2238,7 +2251,7 @@ fn materialize_contract_storage<S: ObjectStore>(
     let mut local_upper = old_owner_upper.clone();
     let mut local_overwritten: HashMap<B256, Bytes> = HashMap::new();
     let local_upper_ops =
-        apply_upper_delta(folded, meta.depth, &mut local_upper, &mut local_overwritten);
+        apply_upper_delta(folded, meta.depth, &mut local_upper, &mut local_overwritten)?;
     let mut local_subtrees: Vec<(SubtreeKey, Vec<u8>)> = Vec::new();
     let mut local_deleted: Vec<SubtreeKey> = Vec::new();
 
@@ -3482,8 +3495,8 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 view.recent_immutables.values().map(|(_, b)| b.len()).sum::<usize>() >> 20,
             unfinalized_blocks = view.unfinalized.len(),
             unfinalized_mib = view.unfinalized.iter().map(layer_bytes).sum::<usize>() >> 20,
-            upper_account_nodes = finalized.upper_account.len(),
-            upper_storage_nodes = finalized.upper_storage.values().map(|m| m.len()).sum::<usize>(),
+            upper_account_overlay = finalized.upper_account.len(),
+            upper_storage_overlay = finalized.upper_storage.values().map(|m| m.len()).sum::<usize>(),
             storage_overlay = finalized.storage_overlay.len(),
             immutables_overlay = finalized.immutables_overlay.len(),
             "memory after flush"

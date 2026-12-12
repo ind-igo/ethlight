@@ -15,10 +15,10 @@ use crate::config::{OriginConfig, S3Config};
 use crate::disk_index::{
     cleanup_unreferenced_files, encode_contract_meta_bytes, encode_immutable_key,
     encode_pack_ptr_bytes, encode_storage_key, load_active_meta, load_upper_cache,
-    read_exact_at_file,
+    encode_upper_node, read_exact_at_file, upper_account_key, upper_storage_key,
     save_active_meta, save_upper_cache, ActiveIndexMeta, DiskIndexBundle, ExternalSorter,
     ImmutablePtrDisk, SortedTableWriter, StoragePtrDisk, DEFAULT_FENCEPOST_STRIDE,
-    DEFAULT_SORTER_MEM_BYTES,
+    DEFAULT_SORTER_MEM_BYTES, UPPER_FENCEPOST_STRIDE, UPPER_VAL_LEN,
 };
 use crate::store::{FinalizedBackend, FinalizedSnapshot, ImmutableKind, ObjectStore, StoreError};
 use alloy_primitives::{Bytes, B256};
@@ -1089,80 +1089,102 @@ fn verify_checkpoint_envelope<R: Read + Seek>(
     Ok(compressed_len)
 }
 
-/// Shared streaming decoder for `ELCK` v1/v2 checkpoint payloads: populates `snap`'s
-/// `accounts`, `split_contracts` (`depth >= D1`), `upper_account`, and `upper_storage`,
-/// while delegating `storage` and `immutables` records to caller callbacks (either
-/// `ExternalSorter` on NVMe or in-memory overlays).
-fn decode_checkpoint_sections<R: Read>(
-    mut r: StreamBinReader<R>,
-    snap: &mut FinalizedSnapshot,
-    mut on_storage: impl FnMut(&mut FinalizedSnapshot, B256, PackDepth, u32, PackPtr) -> Result<(), StoreError>,
-    mut on_immutable: impl FnMut(&mut FinalizedSnapshot, ImmutableKind, B256, PackPtr) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    let acct_n = r.read_u32()? as usize;
-    for _ in 0..acct_n {
-        let prefix = r.read_u32()?;
-        validate_subtree_key(&SubtreeKey::Account(prefix))?;
-        let ptr = r.read_pack_ptr()?;
-        snap.accounts.set(prefix, ptr);
-    }
+/// Streaming reader for the sections of an `ELCK` v1/v2 checkpoint payload. The sections
+/// must be read in file order: accounts, storage, immutables, split contracts, upper account,
+/// upper storage, then [`Self::finish`].
+struct CheckpointSections<R: Read>(StreamBinReader<R>);
 
-    let stor_n = r.read_u32()? as usize;
-    for _ in 0..stor_n {
-        let owner = r.read_b256()?;
-        let depth = PackDepth::from_u8(r.read_u8()?).map_err(StoreError::Backend)?;
-        let prefix = r.read_u32()?;
-        validate_subtree_key(&SubtreeKey::Storage { owner, depth, prefix })?;
-        let ptr = r.read_pack_ptr()?;
-        if !ptr.is_empty() {
-            on_storage(snap, owner, depth, prefix, ptr)?;
+impl<R: Read> CheckpointSections<R> {
+    fn accounts(&mut self, snap: &mut FinalizedSnapshot) -> Result<(), StoreError> {
+        let r = &mut self.0;
+        for _ in 0..r.read_u32()? {
+            let prefix = r.read_u32()?;
+            validate_subtree_key(&SubtreeKey::Account(prefix))?;
+            let ptr = r.read_pack_ptr()?;
+            snap.accounts.set(prefix, ptr);
         }
+        Ok(())
     }
 
-    let imm_n = r.read_u32()? as usize;
-    for _ in 0..imm_n {
-        let kind = immutable_kind_from_u8(r.read_u8()?)?;
-        let hash = r.read_b256()?;
-        let ptr = r.read_pack_ptr()?;
-        if !ptr.is_empty() {
-            on_immutable(snap, kind, hash, ptr)?;
+    fn storage(
+        &mut self,
+        mut f: impl FnMut(B256, PackDepth, u32, PackPtr) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let r = &mut self.0;
+        for _ in 0..r.read_u32()? {
+            let owner = r.read_b256()?;
+            let depth = PackDepth::from_u8(r.read_u8()?).map_err(StoreError::Backend)?;
+            let prefix = r.read_u32()?;
+            validate_subtree_key(&SubtreeKey::Storage { owner, depth, prefix })?;
+            let ptr = r.read_pack_ptr()?;
+            if !ptr.is_empty() {
+                f(owner, depth, prefix, ptr)?;
+            }
         }
+        Ok(())
     }
 
-    // Section 4: split_contracts (v1 checkpoints also include D0 rows, which are skipped here
-    // since D0 contracts derive metadata directly from `(owner, D0, 0)` in `storage`).
-    let meta_n = r.read_u32()? as usize;
-    for _ in 0..meta_n {
-        let owner = r.read_b256()?;
-        let meta = r.read_contract_meta()?;
-        snap.set_contract_meta(owner, meta);
+    fn immutables(
+        &mut self,
+        mut f: impl FnMut(ImmutableKind, B256, PackPtr) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let r = &mut self.0;
+        for _ in 0..r.read_u32()? {
+            let kind = immutable_kind_from_u8(r.read_u8()?)?;
+            let hash = r.read_b256()?;
+            let ptr = r.read_pack_ptr()?;
+            if !ptr.is_empty() {
+                f(kind, hash, ptr)?;
+            }
+        }
+        Ok(())
     }
 
-    let ua_n = r.read_u32()? as usize;
-    for _ in 0..ua_n {
-        let nibbles = r.read_nibbles()?;
-        let val = r.read_bytes()?;
-        snap.upper_account.insert(nibbles, val);
+    /// v1 checkpoints also include D0 rows, which `set_contract_meta` skips since D0
+    /// contracts derive metadata directly from `(owner, D0, 0)` in `storage`.
+    fn split_contracts(&mut self, snap: &mut FinalizedSnapshot) -> Result<(), StoreError> {
+        let r = &mut self.0;
+        for _ in 0..r.read_u32()? {
+            let owner = r.read_b256()?;
+            let meta = r.read_contract_meta()?;
+            snap.set_contract_meta(owner, meta);
+        }
+        Ok(())
     }
 
-    let us_n = r.read_u32()? as usize;
-    let mut by_owner: HashMap<B256, HashMap<Nibbles, Bytes>> = HashMap::new();
-    for _ in 0..us_n {
-        let owner = r.read_b256()?;
-        let nibbles = r.read_nibbles()?;
-        let val = r.read_bytes()?;
-        by_owner.entry(owner).or_default().insert(nibbles, val);
-    }
-    for (owner, inner) in by_owner {
-        snap.upper_storage.insert(owner, Arc::new(inner));
+    fn upper_account(
+        &mut self,
+        mut f: impl FnMut(Nibbles, Bytes) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let r = &mut self.0;
+        for _ in 0..r.read_u32()? {
+            let path = r.read_nibbles()?;
+            f(path, r.read_bytes()?)?;
+        }
+        Ok(())
     }
 
-    r.ensure_eof("checkpoint")
+    fn upper_storage(
+        &mut self,
+        mut f: impl FnMut(B256, Nibbles, Bytes) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let r = &mut self.0;
+        for _ in 0..r.read_u32()? {
+            let owner = r.read_b256()?;
+            let path = r.read_nibbles()?;
+            f(owner, path, r.read_bytes()?)?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), StoreError> {
+        self.0.ensure_eof("checkpoint")
+    }
 }
 
 /// Stream-verify and stream-decode an `ELCK` v1/v2 checkpoint file on disk directly into
 /// NVMe disk-backed sorted tables (`<idx_dir>/ckpt_<seq:08x>_*.idx` + `upper.bin` +
-/// `active.meta`) using bounded RAM (~64 MiB sorter buffer, zero full-table heap load).
+/// `active.meta`) using bounded RAM (one ~64 MiB sorter buffer at a time).
 pub fn decode_checkpoint_file_to_disk_index(
     ckpt_path: &Path,
     expected_seq: u64,
@@ -1184,74 +1206,58 @@ pub fn decode_checkpoint_file_to_disk_index(
     let limited = BufReader::with_capacity(256 * 1024, file.take(compressed_len));
     let decoder = zstd::stream::read::Decoder::new(limited)
         .map_err(|e| StoreError::Backend(format!("init zstd checkpoint decoder: {e}")))?;
-    let reader = StreamBinReader::new(BufReader::with_capacity(256 * 1024, decoder));
+    let mut sections =
+        CheckpointSections(StreamBinReader::new(BufReader::with_capacity(256 * 1024, decoder)));
 
     let active = ActiveIndexMeta::for_generation(deployment_id, expected_seq);
     let mut snap = FinalizedSnapshot::empty_authoritative();
+    sections.accounts(&mut snap)?;
 
     let storage_path = idx_dir.join(&active.storage_file);
-    let stor_sorter = std::cell::RefCell::new(Some(ExternalSorter::<37, 12>::new(
-        idx_dir,
-        "storage",
-        sorter_mem_bytes,
-    )?));
-    let mut storage_disk: Option<Arc<StoragePtrDisk>> = None;
-    let mut imm_sorter: Option<ExternalSorter<33, 12>> = None;
+    let mut sorter = ExternalSorter::<37, 12>::new(idx_dir, "storage", sorter_mem_bytes)?;
+    sections.storage(|owner, depth, prefix, ptr| {
+        sorter.push(encode_storage_key(owner, depth, prefix), encode_pack_ptr_bytes(ptr))
+    })?;
+    let storage_disk = Arc::new(StoragePtrDisk::from_table(sorter.finish(&storage_path)?));
 
-    decode_checkpoint_sections(
-        reader,
-        &mut snap,
-        |_, owner, depth, prefix, ptr| {
-            stor_sorter
-                .borrow_mut()
-                .as_mut()
-                .unwrap()
-                .push(encode_storage_key(owner, depth, prefix), encode_pack_ptr_bytes(ptr))
-        },
-        |_, kind, hash, ptr| {
-            if let Some(s) = stor_sorter.borrow_mut().take() {
-                storage_disk = Some(Arc::new(StoragePtrDisk::from_table(s.finish(&storage_path)?)));
-            }
-            let imm = match &mut imm_sorter {
-                Some(s) => s,
-                None => imm_sorter
-                    .insert(ExternalSorter::<33, 12>::new(idx_dir, "imm", sorter_mem_bytes)?),
-            };
-            imm.push(encode_immutable_key(kind, hash), encode_pack_ptr_bytes(ptr))
-        },
-    )?;
-
-    let storage_disk = match storage_disk {
-        Some(d) => d,
-        None => Arc::new(StoragePtrDisk::from_table(
-            stor_sorter.into_inner().unwrap().finish(&storage_path)?,
-        )),
-    };
     let imm_path = idx_dir.join(&active.immutables_file);
-    let imm_sorter = match imm_sorter {
-        Some(s) => s,
-        None => ExternalSorter::<33, 12>::new(idx_dir, "imm", sorter_mem_bytes)?,
-    };
-    let imm_disk = Arc::new(ImmutablePtrDisk::from_table(imm_sorter.finish(&imm_path)?));
+    let mut sorter = ExternalSorter::<33, 12>::new(idx_dir, "imm", sorter_mem_bytes)?;
+    sections.immutables(|kind, hash, ptr| {
+        sorter.push(encode_immutable_key(kind, hash), encode_pack_ptr_bytes(ptr))
+    })?;
+    let imm_disk = Arc::new(ImmutablePtrDisk::from_table(sorter.finish(&imm_path)?));
+
+    sections.split_contracts(&mut snap)?;
+
+    let upper_account_path = idx_dir.join(&active.upper_account_file);
+    let mut sorter = ExternalSorter::<5, UPPER_VAL_LEN>::new(idx_dir, "upper_account", sorter_mem_bytes)?;
+    sections.upper_account(|path, node| {
+        sorter.push(upper_account_key(&path)?, encode_upper_node(&node)?)
+    })?;
+    let upper_account_disk =
+        Arc::new(sorter.finish_with_stride(&upper_account_path, UPPER_FENCEPOST_STRIDE)?);
+
+    let upper_storage_path = idx_dir.join(&active.upper_storage_file);
+    let mut sorter = ExternalSorter::<37, UPPER_VAL_LEN>::new(idx_dir, "upper_storage", sorter_mem_bytes)?;
+    sections.upper_storage(|owner, path, node| {
+        sorter.push(upper_storage_key(owner, &path)?, encode_upper_node(&node)?)
+    })?;
+    let upper_storage_disk =
+        Arc::new(sorter.finish_with_stride(&upper_storage_path, UPPER_FENCEPOST_STRIDE)?);
+    sections.finish()?;
 
     let upper_path = idx_dir.join(&active.upper_file);
-    save_upper_cache(
-        &upper_path,
-        deployment_id,
-        expected_seq,
-        &snap.accounts,
-        &snap.split_contracts,
-        &snap.upper_account,
-        &snap.upper_storage,
-    )?;
+    save_upper_cache(&upper_path, deployment_id, expected_seq, &snap.accounts, &snap.split_contracts)?;
     save_active_meta(idx_dir, &active)?;
 
     let bundle = Arc::new(DiskIndexBundle::new(
         Some(storage_disk),
         Some(imm_disk),
+        Some(upper_account_disk),
+        Some(upper_storage_disk),
         deployment_id,
         expected_seq,
-        vec![storage_path, imm_path, upper_path],
+        vec![storage_path, imm_path, upper_account_path, upper_storage_path, upper_path],
     ));
     snap.install_disk_index(bundle);
     Ok((snap, active))
@@ -1268,21 +1274,30 @@ pub fn decode_checkpoint_snapshot_bytes(
     let limited = cursor.take(compressed_len);
     let decoder = zstd::stream::read::Decoder::new(limited)
         .map_err(|e| StoreError::Backend(format!("init zstd checkpoint decoder: {e}")))?;
-    let reader = StreamBinReader::new(BufReader::with_capacity(64 * 1024, decoder));
+    let mut sections =
+        CheckpointSections(StreamBinReader::new(BufReader::with_capacity(64 * 1024, decoder)));
 
+    // A snapshot without a disk index: every section lands in its in-memory map.
     let mut snap = FinalizedSnapshot::empty_authoritative();
-    decode_checkpoint_sections(
-        reader,
-        &mut snap,
-        |s, owner, depth, prefix, ptr| {
-            s.set_storage_ptr(owner, depth, prefix, ptr);
-            Ok(())
-        },
-        |s, kind, hash, ptr| {
-            s.set_immutable_ptr(kind, hash, ptr);
-            Ok(())
-        },
-    )?;
+    sections.accounts(&mut snap)?;
+    sections.storage(|owner, depth, prefix, ptr| {
+        snap.set_storage_ptr(owner, depth, prefix, ptr);
+        Ok(())
+    })?;
+    sections.immutables(|kind, hash, ptr| {
+        snap.set_immutable_ptr(kind, hash, ptr);
+        Ok(())
+    })?;
+    sections.split_contracts(&mut snap)?;
+    sections.upper_account(|path, node| {
+        snap.set_upper_account_node(path, Some(node));
+        Ok(())
+    })?;
+    sections.upper_storage(|owner, path, node| {
+        snap.set_upper_storage_node(owner, path, Some(node));
+        Ok(())
+    })?;
+    sections.finish()?;
     Ok(snap)
 }
 
@@ -1385,37 +1400,36 @@ fn encode_checkpoint_snapshot_stream<W: Read + Write + Seek>(
             )));
         }
 
-        // 5. upper_account (canonical sorted by nibbles)
-        let mut upper_account: Vec<(Nibbles, &Bytes)> =
-            snap.upper_account.iter().map(|(p, b)| (*p, b)).collect();
-        upper_account.sort_by(|(a, _), (b, _)| a.cmp(b));
-        let ua_count = u32_checked(upper_account.len(), "checkpoint upper_account")?;
-        write_all(&mut enc, &ua_count.to_le_bytes())?;
+        // 5. upper_account (canonical sorted by nibbles). The node tables are streamed from
+        //    disk, so a first pass counts the live nodes for the section header.
+        let mut ua_count = 0usize;
+        snap.for_each_upper_account(|_, _| {
+            ua_count += 1;
+            Ok(())
+        })?;
+        write_all(&mut enc, &u32_checked(ua_count, "checkpoint upper_account")?.to_le_bytes())?;
         let mut tmp_buf = Vec::new();
-        for (nibbles, val) in upper_account {
+        snap.for_each_upper_account(|nibbles, val| {
             tmp_buf.clear();
             encode_nibbles(&mut tmp_buf, &nibbles)?;
-            encode_bytes(&mut tmp_buf, val)?;
-            write_all(&mut enc, &tmp_buf)?;
-        }
+            encode_bytes(&mut tmp_buf, &val)?;
+            write_all(&mut enc, &tmp_buf)
+        })?;
 
         // 6. upper_storage (canonical sorted by (owner, nibbles))
-        let mut upper_storage: Vec<((B256, Nibbles), &Bytes)> = Vec::new();
-        for (&owner, inner) in &snap.upper_storage {
-            for (path, val) in inner.iter() {
-                upper_storage.push(((owner, *path), val));
-            }
-        }
-        upper_storage.sort_by(|((ao, an), _), ((bo, bn), _)| ao.cmp(bo).then(an.cmp(bn)));
-        let us_count = u32_checked(upper_storage.len(), "checkpoint upper_storage")?;
-        write_all(&mut enc, &us_count.to_le_bytes())?;
-        for ((owner, nibbles), val) in upper_storage {
+        let mut us_count = 0usize;
+        snap.for_each_upper_storage(|_, _, _| {
+            us_count += 1;
+            Ok(())
+        })?;
+        write_all(&mut enc, &u32_checked(us_count, "checkpoint upper_storage")?.to_le_bytes())?;
+        snap.for_each_upper_storage(|owner, nibbles, val| {
             tmp_buf.clear();
             tmp_buf.extend_from_slice(owner.as_slice());
             encode_nibbles(&mut tmp_buf, &nibbles)?;
-            encode_bytes(&mut tmp_buf, val)?;
-            write_all(&mut enc, &tmp_buf)?;
-        }
+            encode_bytes(&mut tmp_buf, &val)?;
+            write_all(&mut enc, &tmp_buf)
+        })?;
 
         let mut bw = enc
             .finish()
@@ -1583,24 +1597,34 @@ pub fn compact_snapshot_to_disk_index(
     })?;
     let imm_disk = Arc::new(ImmutablePtrDisk::from_table(imm_w.finish()?));
 
+    let upper_account_path = idx_dir.join(&active.upper_account_file);
+    let mut ua_w =
+        SortedTableWriter::<5, UPPER_VAL_LEN>::create(&upper_account_path, UPPER_FENCEPOST_STRIDE)?;
+    snap.for_each_upper_account(|path, node| {
+        ua_w.push_sorted(&upper_account_key(&path)?, &encode_upper_node(&node)?)
+    })?;
+    let upper_account_disk = Arc::new(ua_w.finish()?);
+
+    let upper_storage_path = idx_dir.join(&active.upper_storage_file);
+    let mut us_w =
+        SortedTableWriter::<37, UPPER_VAL_LEN>::create(&upper_storage_path, UPPER_FENCEPOST_STRIDE)?;
+    snap.for_each_upper_storage(|owner, path, node| {
+        us_w.push_sorted(&upper_storage_key(owner, &path)?, &encode_upper_node(&node)?)
+    })?;
+    let upper_storage_disk = Arc::new(us_w.finish()?);
+
     let upper_path = idx_dir.join(&active.upper_file);
-    save_upper_cache(
-        &upper_path,
-        deployment_id,
-        checkpoint_seq,
-        &snap.accounts,
-        &snap.split_contracts,
-        &snap.upper_account,
-        &snap.upper_storage,
-    )?;
+    save_upper_cache(&upper_path, deployment_id, checkpoint_seq, &snap.accounts, &snap.split_contracts)?;
     save_active_meta(idx_dir, &active)?;
 
     Ok(Arc::new(DiskIndexBundle::new(
         Some(storage_disk),
         Some(imm_disk),
+        Some(upper_account_disk),
+        Some(upper_storage_disk),
         deployment_id,
         checkpoint_seq,
-        vec![storage_path, imm_path, upper_path],
+        vec![storage_path, imm_path, upper_account_path, upper_storage_path, upper_path],
     )))
 }
 
@@ -1637,7 +1661,7 @@ fn apply_upper_storage_batch(
     updates: impl IntoIterator<Item = ((B256, Nibbles), Option<Bytes>)>,
 ) {
     for ((owner, path), val) in updates {
-        snap.apply_upper_storage_update(owner, path, val);
+        snap.set_upper_storage_node(owner, path, val);
     }
 }
 
@@ -1963,7 +1987,7 @@ impl<S: ObjectStore> PackStore<S> {
                                 ckpt_seq,
                             ),
                         ) {
-                            (Ok(bundle), Ok((accounts, split_contracts, upper_account, upper_storage))) => {
+                            (Ok(bundle), Ok((accounts, split_contracts))) => {
                                 tracing::info!(
                                     deployment_id = %manifest.deployment_id,
                                     checkpoint_seq = ckpt_seq,
@@ -1975,8 +1999,6 @@ impl<S: ObjectStore> PackStore<S> {
                                 cleanup_unreferenced_files(dir, Some(&meta));
                                 snap.accounts = accounts;
                                 snap.split_contracts = split_contracts;
-                                snap.upper_account = upper_account;
-                                snap.upper_storage = upper_storage;
                                 snap.install_disk_index(Arc::new(bundle));
                                 warm_loaded = true;
                             }
@@ -2052,14 +2074,7 @@ impl<S: ObjectStore> PackStore<S> {
                 snap.apply_contract_meta(owner, meta);
             }
             for (path, val) in footer.upper_account_updates {
-                match val {
-                    Some(b) => {
-                        snap.upper_account.insert(path, b);
-                    }
-                    None => {
-                        snap.upper_account.remove(&path);
-                    }
-                }
+                snap.set_upper_account_node(path, val);
             }
             apply_upper_storage_batch(&mut snap, footer.upper_storage_updates);
         }
@@ -2134,23 +2149,24 @@ impl<S: ObjectStore> PackStore<S> {
     }
 
     pub fn upper_account_snapshot(&self) -> HashMap<Nibbles, Bytes> {
-        self.state
-            .read()
-            .snapshot
-            .upper_account
-            .iter()
-            .map(|(p, b)| (*p, b.clone()))
-            .collect()
+        let mut out = HashMap::new();
+        self.snapshot()
+            .for_each_upper_account(|path, node| {
+                out.insert(path, node);
+                Ok(())
+            })
+            .expect("read upper account trie");
+        out
     }
 
     pub fn upper_storage_snapshot(&self) -> HashMap<(B256, Nibbles), Bytes> {
-        let snap = self.snapshot();
         let mut out = HashMap::new();
-        for (&owner, inner) in &snap.upper_storage {
-            for (path, val) in inner.iter() {
-                out.insert((owner, *path), val.clone());
-            }
-        }
+        self.snapshot()
+            .for_each_upper_storage(|owner, path, node| {
+                out.insert((owner, path), node);
+                Ok(())
+            })
+            .expect("read upper storage tries");
         out
     }
 
@@ -2573,14 +2589,7 @@ impl<S: ObjectStore> PackStore<S> {
             next_snap.apply_contract_meta(owner, meta);
         }
         for (path, val) in &upper_acct_map {
-            match val {
-                Some(b) => {
-                    next_snap.upper_account.insert(*path, b.clone());
-                }
-                None => {
-                    next_snap.upper_account.remove(path);
-                }
-            }
+            next_snap.set_upper_account_node(*path, val.clone());
         }
         apply_upper_storage_batch(
             &mut next_snap,
@@ -4168,7 +4177,7 @@ mod tests {
         snap.set_contract_meta(owner, meta);
         let upper_path = Nibbles::from_nibbles_unchecked([0x01, 0x02]);
         let upper_val = Bytes::from_static(b"upper-stor-node");
-        snap.apply_upper_storage_update(owner, upper_path, Some(upper_val.clone()));
+        snap.set_upper_storage_node(owner, upper_path, Some(upper_val.clone()));
 
         let manifest = Manifest {
             seq: 1,
@@ -4216,7 +4225,7 @@ mod tests {
             code
         );
         assert_eq!(rec.contract_meta(&owner), Some(meta));
-        assert_eq!(rec.snapshot().upper_storage_node(&owner, &upper_path), Some(&upper_val));
+        assert_eq!(rec.snapshot().upper_storage_node(&owner, &upper_path).unwrap(), Some(upper_val));
     }
 
     #[test]
@@ -4446,6 +4455,144 @@ mod tests {
         let decoded9 = decode_checkpoint_snapshot_bytes(&rewritten, 9).unwrap();
         assert_eq!(decoded9.storage_ptr_count().unwrap(), 3);
         assert_eq!(decoded9.contract_meta(&owner_b), Some(meta_b));
+    }
+
+    #[test]
+    fn upper_tries_on_disk_survive_updates_restart_compaction_and_rebuild() {
+        use alloy_primitives::keccak256;
+        let dir = tempfile::tempdir().unwrap();
+        let idx_dir = dir.path().join("idx");
+        let mem = Arc::new(MemObjectStore::new());
+        let mut cfg = test_config();
+        cfg.packs.checkpoint_every_epochs = 2;
+
+        let node = |tag: &str| Bytes::from(format!("node-{tag}").into_bytes());
+        let path = |n: &[u8]| Nibbles::from_nibbles_unchecked(n);
+        let (owner_a, owner_b, owner_c) =
+            (keccak256(b"contract-a"), keccak256(b"contract-b"), keccak256(b"contract-c"));
+        let epoch = |n: u8| EpochBatch {
+            finalized_number: 100 + 32 * n as u64,
+            finalized_hash: B256::repeat_byte(n),
+            finalized_state_root: B256::repeat_byte(0x10 + n),
+            ..Default::default()
+        };
+
+        // Epochs 1-2 (in-memory writer) end in checkpoint 2.
+        let writer = PackStore::new_sparse(mem.clone(), cfg.clone());
+        writer
+            .flush_epoch(EpochBatch {
+                upper_account_updates: vec![
+                    (path(&[]), Some(node("root"))),
+                    (path(&[1]), Some(node("1"))),
+                    (path(&[1, 2]), Some(node("12"))),
+                ],
+                upper_storage_updates: vec![
+                    ((owner_a, path(&[])), Some(node("a-root"))),
+                    ((owner_a, path(&[3])), Some(node("a-3"))),
+                    ((owner_b, path(&[])), Some(node("b-root"))),
+                ],
+                ..epoch(1)
+            })
+            .unwrap();
+        assert_eq!(writer.flush_epoch(epoch(2)).unwrap().checkpoint_seq, Some(2));
+        let mut want_account = writer.upper_account_snapshot();
+        let mut want_storage = writer.upper_storage_snapshot();
+        assert_eq!((want_account.len(), want_storage.len()), (3, 3));
+
+        // Cold rebuild from the checkpoint: every node is in a disk table, none in RAM.
+        let rec = PackStore::recover_with_index_dir(mem.clone(), cfg.clone(), Some(&idx_dir)).unwrap();
+        let pinned = rec.snapshot();
+        assert!(pinned.upper_account.is_empty() && pinned.upper_storage.is_empty());
+        assert_eq!(pinned.disk_index.as_ref().unwrap().upper_account.as_ref().unwrap().record_count(), 3);
+        assert_eq!(rec.upper_account_snapshot(), want_account);
+        assert_eq!(rec.upper_storage_snapshot(), want_storage);
+        assert_eq!(pinned.upper_account_node(&path(&[1, 2])).unwrap(), Some(node("12")));
+        assert_eq!(pinned.upper_account_node(&path(&[1, 3])).unwrap(), None);
+
+        // Epoch 3 changes, deletes and adds nodes over the disk tables.
+        rec.flush_epoch(EpochBatch {
+            upper_account_updates: vec![
+                (path(&[1]), Some(node("1-v2"))),
+                (path(&[1, 2]), None),
+                (path(&[2]), Some(node("2"))),
+            ],
+            upper_storage_updates: vec![
+                ((owner_a, path(&[3])), None),
+                ((owner_b, path(&[])), Some(node("b-root-v2"))),
+                ((owner_c, path(&[])), Some(node("c-root"))),
+            ],
+            ..epoch(3)
+        })
+        .unwrap();
+        want_account.insert(path(&[1]), node("1-v2"));
+        want_account.remove(&path(&[1, 2]));
+        want_account.insert(path(&[2]), node("2"));
+        want_storage.remove(&(owner_a, path(&[3])));
+        want_storage.insert((owner_b, path(&[])), node("b-root-v2"));
+        want_storage.insert((owner_c, path(&[])), node("c-root"));
+        let live = rec.snapshot();
+        assert_eq!(rec.upper_account_snapshot(), want_account);
+        assert_eq!(rec.upper_storage_snapshot(), want_storage);
+        assert_eq!(live.upper_account_node(&path(&[1, 2])).unwrap(), None);
+        assert_eq!(live.upper_storage_node(&owner_a, &path(&[3])).unwrap(), None);
+        assert_eq!(
+            live.upper_storage_of(&owner_a).unwrap(),
+            HashMap::from([(path(&[]), node("a-root"))])
+        );
+        assert_eq!(live.upper_storage_of(&owner_c).unwrap().len(), 1);
+        // A view pinned before the epoch still reads the old nodes.
+        assert_eq!(pinned.upper_account_node(&path(&[1, 2])).unwrap(), Some(node("12")));
+        assert_eq!(pinned.upper_storage_node(&owner_a, &path(&[3])).unwrap(), Some(node("a-3")));
+
+        // Warm restart replays epoch 3 over the same disk tables.
+        let warm = PackStore::recover_with_index_dir(mem.clone(), cfg.clone(), Some(&idx_dir)).unwrap();
+        assert_eq!(warm.upper_account_snapshot(), want_account);
+        assert_eq!(warm.upper_storage_snapshot(), want_storage);
+
+        // Epoch 4 brings back a deleted node, empties a contract, then writes checkpoint 4
+        // from disk + overlay and compacts both into new tables.
+        let r4 = rec
+            .flush_epoch(EpochBatch {
+                upper_account_updates: vec![(path(&[1, 2]), Some(node("12-v2")))],
+                upper_storage_updates: vec![((owner_b, path(&[])), None)],
+                ..epoch(4)
+            })
+            .unwrap();
+        want_account.insert(path(&[1, 2]), node("12-v2"));
+        want_storage.remove(&(owner_b, path(&[])));
+        assert_eq!(r4.checkpoint_seq, Some(4));
+        assert!(r4.snapshot.upper_storage_of(&owner_b).unwrap().is_empty());
+        assert!(r4.snapshot.upper_account.is_empty() && r4.snapshot.upper_storage.is_empty());
+        assert_eq!(rec.upper_account_snapshot(), want_account);
+        assert_eq!(rec.upper_storage_snapshot(), want_storage);
+
+        // Warm restart from the tables that compaction wrote (1 GET: the manifest).
+        let gets = mem.get_count.load(Ordering::Relaxed);
+        let warm = PackStore::recover_with_index_dir(mem.clone(), cfg.clone(), Some(&idx_dir)).unwrap();
+        assert_eq!(mem.get_count.load(Ordering::Relaxed) - gets, 1);
+        assert_eq!(warm.upper_account_snapshot(), want_account);
+        assert_eq!(warm.upper_storage_snapshot(), want_storage);
+
+        // Checkpoint 4 decodes to the same tries in memory and into a fresh disk index.
+        let in_memory = PackStore::recover_sparse(mem.clone(), cfg.clone()).unwrap();
+        assert_eq!(in_memory.upper_account_snapshot(), want_account);
+        assert_eq!(in_memory.upper_storage_snapshot(), want_storage);
+        let rebuilt_dir = dir.path().join("idx2");
+        let rebuilt = PackStore::recover_with_index_dir(mem.clone(), cfg.clone(), Some(&rebuilt_dir)).unwrap();
+        assert!(rebuilt.snapshot().upper_account.is_empty());
+        assert_eq!(rebuilt.upper_account_snapshot(), want_account);
+        assert_eq!(rebuilt.upper_storage_snapshot(), want_storage);
+
+        // A table whose trailer does not match is not trusted on restart: the index is
+        // rebuilt from S3 (damage inside a node is caught by that node's own checksum).
+        let table = rebuilt_dir.join(&load_active_meta(&rebuilt_dir).unwrap().upper_account_file);
+        drop(rebuilt);
+        let mut bytes = fs::read(&table).unwrap();
+        *bytes.last_mut().unwrap() ^= 0xff;
+        fs::write(&table, &bytes).unwrap();
+        let healed = PackStore::recover_with_index_dir(mem.clone(), cfg, Some(&rebuilt_dir)).unwrap();
+        assert_eq!(healed.upper_account_snapshot(), want_account);
+        assert_eq!(healed.upper_storage_snapshot(), want_storage);
     }
 
     #[test]

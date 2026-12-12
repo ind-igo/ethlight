@@ -1032,8 +1032,8 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
             drop(on_stor_subtree);
 
             storage_subtrees = storage_subtrees.saturating_add(stor_sink.subtrees_emitted);
-            if !stor_sink.upper.is_empty() {
-                snapshot.upper_storage.insert(owner, Arc::new(stor_sink.upper));
+            for (path, bytes) in stor_sink.upper {
+                snapshot.set_upper_storage_node(owner, path, Some(bytes));
             }
             snapshot.set_contract_meta(
                 owner,
@@ -1121,7 +1121,7 @@ pub fn export_snapshot_with_pack_target<S: ObjectStore, Src: StateSnapshotSource
     }
 
     for (path, bytes) in acct_sink.upper {
-        snapshot.upper_account.insert(path, bytes);
+        snapshot.set_upper_account_node(path, Some(bytes));
     }
 
     // Stream anchor header and bytecodes into rolling immutable packs, zstd-compressed
@@ -1295,7 +1295,7 @@ pub fn verify_snapshot<S: ObjectStore>(
         None,
         state_root,
         PackDepth::D6,
-        &|p| snap.upper_account_node(p).cloned(),
+        &|p| snap.upper_account_node(p),
         &mut |full_key, leaf_rlp| {
             if let Some(prev) = prev_acct_key {
                 if full_key <= prev {
@@ -1345,7 +1345,7 @@ pub fn verify_snapshot<S: ObjectStore>(
                     Some(owner),
                     account.storage_root,
                     meta.depth,
-                    &|p| snap.upper_storage_node(&owner, p).cloned(),
+                    &|p| snap.upper_storage_node(&owner, p),
                     &mut |slot_key, slot_rlp| {
                         if let Some(prev) = prev_slot_key {
                             if slot_key <= prev {
@@ -1470,7 +1470,7 @@ fn walk_and_verify_trie<S, U, F>(
 ) -> Result<u64, BootstrapError>
 where
     S: ObjectStore,
-    U: Fn(&Nibbles) -> Option<Bytes>,
+    U: Fn(&Nibbles) -> Result<Option<Bytes>, StoreError>,
     F: FnMut(Nibbles, Vec<u8>) -> Result<(), BootstrapError>,
 {
     if expected_root == EMPTY_ROOT_HASH {
@@ -1511,7 +1511,7 @@ fn walk_hashed_node<S, U, F>(
 ) -> Result<(), BootstrapError>
 where
     S: ObjectStore,
-    U: Fn(&Nibbles) -> Option<Bytes>,
+    U: Fn(&Nibbles) -> Result<Option<Bytes>, StoreError>,
     F: FnMut(Nibbles, Vec<u8>) -> Result<(), BootstrapError>,
 {
     if path.len() > 64 {
@@ -1526,7 +1526,7 @@ where
 
     let depth_nibbles = pack_depth.nibbles();
     let raw: Bytes = if path.len() < depth_nibbles {
-        let bytes = upper_lookup(&path).ok_or(BootstrapError::MissingNode {
+        let bytes = upper_lookup(&path)?.ok_or(BootstrapError::MissingNode {
             owner,
             path,
             expected: expected_hash,
@@ -1640,7 +1640,7 @@ fn visit_decoded_node<S, U, F>(
 ) -> Result<(), BootstrapError>
 where
     S: ObjectStore,
-    U: Fn(&Nibbles) -> Option<Bytes>,
+    U: Fn(&Nibbles) -> Result<Option<Bytes>, StoreError>,
     F: FnMut(Nibbles, Vec<u8>) -> Result<(), BootstrapError>,
 {
     match node {

@@ -665,23 +665,23 @@ impl<B: FinalizedBackend> NodeState<B> {
             overwritten_finalized_nodes.into_iter().collect();
 
         for (path, update) in upper_updates.account {
-            let prev = match update {
-                Some(bytes) => {
-                    if next_snap.upper_account.get(&path) == Some(&bytes) {
-                        None
-                    } else {
-                        next_snap.upper_account.insert(path, bytes)
-                    }
-                }
-                None => next_snap.upper_account.remove(&path),
-            };
+            let prev = next_snap.upper_account_node(&path).expect("read upper account node");
+            if prev == update {
+                continue;
+            }
+            next_snap.set_upper_account_node(path, update);
             if let Some(old_bytes) = prev {
                 all_overwritten.push((keccak256(&old_bytes), old_bytes));
             }
         }
 
         for ((owner, path), update) in upper_updates.storage {
-            if let Some(old_bytes) = next_snap.apply_upper_storage_update(owner, path, update) {
+            let prev = next_snap.upper_storage_node(&owner, &path).expect("read upper storage node");
+            if prev == update {
+                continue;
+            }
+            next_snap.set_upper_storage_node(owner, path, update);
+            if let Some(old_bytes) = prev {
                 all_overwritten.push((keccak256(&old_bytes), old_bytes));
             }
         }
@@ -1338,20 +1338,14 @@ impl<'a, B: FinalizedBackend> PinnedLookup<'a, B> {
         }
 
         // 3. Finalized upper trie in pinned `FinalizedSnapshot`.
-        match owner {
-            None => {
-                if let Some(bytes) = self.view.finalized.upper_account_node(path) {
-                    if keccak256(bytes) == *hash {
-                        return Ok(Some(bytes.to_vec()));
-                    }
-                }
-            }
-            Some(owner_hash) => {
-                if let Some(bytes) = self.view.finalized.upper_storage_node(&owner_hash, path) {
-                    if keccak256(bytes) == *hash {
-                        return Ok(Some(bytes.to_vec()));
-                    }
-                }
+        let upper = match owner {
+            None => self.view.finalized.upper_account_node(path),
+            Some(owner_hash) => self.view.finalized.upper_storage_node(&owner_hash, path),
+        }
+        .map_err(|e| SourceError::Backend(format!("read upper trie node: {e}")))?;
+        if let Some(bytes) = upper {
+            if keccak256(&bytes) == *hash {
+                return Ok(Some(bytes.to_vec()));
             }
         }
 
@@ -1361,7 +1355,7 @@ impl<'a, B: FinalizedBackend> PinnedLookup<'a, B> {
         // (prevents unauthenticated random-hash 404 S3 amplification & cache thrash).
         if owner.is_none()
             && path.len() == PackDepth::D6.nibbles()
-            && !self.upper_account_matches_depth6(path, hash)
+            && !self.upper_account_matches_depth6(path, hash)?
         {
             return Ok(None);
         }
@@ -1374,20 +1368,28 @@ impl<'a, B: FinalizedBackend> PinnedLookup<'a, B> {
 
     /// Check whether `upper_account` (when populated) references `(path, expected_hash)`
     /// as a child of `path`'s deepest upper-trie ancestor (`len < 6`).
-    fn upper_account_matches_depth6(&self, path: &Nibbles, expected_hash: &B256) -> bool {
-        if self.view.finalized.upper_account.is_empty() {
-            return true;
-        }
+    fn upper_account_matches_depth6(
+        &self,
+        path: &Nibbles,
+        expected_hash: &B256,
+    ) -> Result<bool, SourceError> {
+        let node = |p: &Nibbles| {
+            self.view
+                .finalized
+                .upper_account_node(p)
+                .map_err(|e| SourceError::Backend(format!("read upper trie node: {e}")))
+        };
         for len in (0..PackDepth::D6.nibbles()).rev() {
             let anc = path.slice(..len);
-            if let Some(rlp) = self.view.finalized.upper_account_node(&anc) {
-                let Ok(kids) = ethlight_tile::children(&anc, rlp) else {
-                    return true;
+            if let Some(rlp) = node(&anc)? {
+                let Ok(kids) = ethlight_tile::children(&anc, &rlp) else {
+                    return Ok(true);
                 };
-                return kids.iter().any(|(cp, ch)| cp == path && ch == expected_hash);
+                return Ok(kids.iter().any(|(cp, ch)| cp == path && ch == expected_hash));
             }
         }
-        false
+        // No ancestor: nothing vouches for this hash, unless the upper trie is not populated.
+        Ok(self.view.finalized.upper_account_is_empty())
     }
 
     fn subtree_key_for(&self, owner: Option<B256>, path: &Nibbles) -> Option<SubtreeKey> {
@@ -2132,7 +2134,7 @@ mod tests {
         let mut buckets: HashMap<u32, Vec<(Nibbles, Bytes)>> = HashMap::new();
         for (p, b) in &nodes_v2 {
             if p.len() < 2 {
-                snap2.apply_upper_storage_update(owner, *p, Some(b.clone()));
+                snap2.set_upper_storage_node(owner, *p, Some(b.clone()));
             } else {
                 let prefix = nibbles_prefix_u32(p, 2).unwrap();
                 buckets.entry(prefix).or_default().push((*p, b.clone()));

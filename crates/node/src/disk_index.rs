@@ -13,7 +13,7 @@ use alloy_primitives::{Bytes, B256};
 use alloy_trie::Nibbles;
 use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering as CmpOrdering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -44,10 +44,10 @@ const CURSOR_CHUNK_RECORDS: usize = 4096;
 
 /// Magic bytes for the local warm-restart upper-trie + account-table cache (`ELUP`).
 const UPPER_CACHE_MAGIC: [u8; 4] = *b"ELUP";
-const UPPER_CACHE_VERSION: u16 = 2;
+const UPPER_CACHE_VERSION: u16 = 3;
 /// Active generation metadata filename inside `<nvme_dir>/idx/`.
 pub const ACTIVE_META_FILENAME: &str = "active.meta";
-const ACTIVE_META_VERSION: u32 = 2;
+const ACTIVE_META_VERSION: u32 = 3;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -886,6 +886,87 @@ pub fn decode_storage_key(key: &[u8; 37]) -> Result<(B256, PackDepth, u32), Stor
     Ok((owner, depth, prefix))
 }
 
+/// Largest upper-trie node: a branch of 16 child hashes.
+pub const MAX_UPPER_NODE_LEN: usize = 532;
+/// Upper-trie paths are shorter than the deepest pack depth (6 nibbles).
+pub const MAX_UPPER_PATH_LEN: usize = 5;
+/// Node tables use short blocks: a point lookup reads at most `stride` ~540-byte records.
+pub const UPPER_FENCEPOST_STRIDE: u16 = 16;
+
+/// A node record's value: `len: u16 LE`, the RLP zero-padded, then 4 checksum bytes.
+pub const UPPER_VAL_LEN: usize = 2 + MAX_UPPER_NODE_LEN + 4;
+
+/// Upper account trie nodes on disk: `path -> node`.
+pub type UpperAccountDisk = DiskSortedTable<5, UPPER_VAL_LEN>;
+/// Upper storage trie nodes on disk: `(owner, path) -> node`.
+pub type UpperStorageDisk = DiskSortedTable<37, UPPER_VAL_LEN>;
+
+/// Encode an upper-trie path as a fixed key whose byte order is the nibble-path order:
+/// `nibble + 1` per byte, zero-padded. `None` if the path is too long to be an upper path.
+pub fn encode_upper_path(path: &Nibbles) -> Option<[u8; MAX_UPPER_PATH_LEN]> {
+    if path.len() > MAX_UPPER_PATH_LEN {
+        return None;
+    }
+    let mut key = [0u8; MAX_UPPER_PATH_LEN];
+    for (i, slot) in key.iter_mut().enumerate().take(path.len()) {
+        *slot = path.get_unchecked(i) + 1;
+    }
+    Some(key)
+}
+
+pub fn decode_upper_path(key: &[u8]) -> Nibbles {
+    let nibbles: Vec<u8> = key.iter().take_while(|&&b| b != 0).map(|b| b - 1).collect();
+    Nibbles::from_nibbles_unchecked(nibbles)
+}
+
+pub fn encode_upper_storage_key(owner: B256, path: &Nibbles) -> Option<[u8; 37]> {
+    let mut key = [0u8; 37];
+    key[..32].copy_from_slice(owner.as_slice());
+    key[32..].copy_from_slice(&encode_upper_path(path)?);
+    Some(key)
+}
+
+/// The table key of an upper account node that is being written (a long path is an error).
+pub fn upper_account_key(path: &Nibbles) -> Result<[u8; MAX_UPPER_PATH_LEN], StoreError> {
+    encode_upper_path(path)
+        .ok_or_else(|| StoreError::Backend(format!("upper trie path too long: {path:?}")))
+}
+
+/// The table key of an upper storage node that is being written (a long path is an error).
+pub fn upper_storage_key(owner: B256, path: &Nibbles) -> Result<[u8; 37], StoreError> {
+    encode_upper_storage_key(owner, path)
+        .ok_or_else(|| StoreError::Backend(format!("upper trie path too long: {path:?}")))
+}
+
+pub fn decode_upper_storage_key(key: &[u8; 37]) -> (B256, Nibbles) {
+    (B256::from_slice(&key[..32]), decode_upper_path(&key[32..]))
+}
+
+/// Encode one trie node as a fixed-size table value.
+pub fn encode_upper_node(node: &[u8]) -> Result<[u8; UPPER_VAL_LEN], StoreError> {
+    if node.is_empty() || node.len() > MAX_UPPER_NODE_LEN {
+        return Err(StoreError::Backend(format!("upper trie node of {} bytes", node.len())));
+    }
+    let mut val = [0u8; UPPER_VAL_LEN];
+    val[..2].copy_from_slice(&(node.len() as u16).to_le_bytes());
+    val[2..2 + node.len()].copy_from_slice(node);
+    val[UPPER_VAL_LEN - 4..].copy_from_slice(&blake3::hash(node).as_bytes()[..4]);
+    Ok(val)
+}
+
+/// Decode a table value, checking it against its checksum: the table file itself only
+/// checksums its header, and a damaged node must not be copied into the next checkpoint.
+pub fn decode_upper_node(val: &[u8; UPPER_VAL_LEN]) -> Result<Bytes, StoreError> {
+    let len = u16::from_le_bytes([val[0], val[1]]) as usize;
+    let node = val.get(2..2 + len).filter(|_| len != 0 && len <= MAX_UPPER_NODE_LEN);
+    match node {
+        Some(node) if blake3::hash(node).as_bytes()[..4] == val[UPPER_VAL_LEN - 4..] => {
+            Ok(Bytes::copy_from_slice(node))
+        }
+        _ => Err(StoreError::Backend("corrupt upper trie node on disk".into())),
+    }
+}
+
 /// Encode `PackPtr` into 12 little-endian bytes.
 #[inline]
 pub fn encode_pack_ptr_bytes(ptr: PackPtr) -> [u8; 12] {
@@ -1079,6 +1160,9 @@ pub struct ActiveIndexMeta {
     pub checkpoint_seq: u64,
     pub storage_file: String,
     pub immutables_file: String,
+    pub upper_account_file: String,
+    pub upper_storage_file: String,
+    /// Account pointers and split-contract metadata, loaded into RAM at startup.
     pub upper_file: String,
 }
 
@@ -1090,6 +1174,8 @@ impl ActiveIndexMeta {
             checkpoint_seq,
             storage_file: format!("ckpt_{checkpoint_seq:08x}_storage.idx"),
             immutables_file: format!("ckpt_{checkpoint_seq:08x}_imm.idx"),
+            upper_account_file: format!("ckpt_{checkpoint_seq:08x}_upper_account.idx"),
+            upper_storage_file: format!("ckpt_{checkpoint_seq:08x}_upper_storage.idx"),
             upper_file: format!("ckpt_{checkpoint_seq:08x}_upper.bin"),
         }
     }
@@ -1105,6 +1191,8 @@ impl ActiveIndexMeta {
 pub struct DiskIndexBundle {
     pub storage: Option<Arc<StoragePtrDisk>>,
     pub immutables: Option<Arc<ImmutablePtrDisk>>,
+    pub upper_account: Option<Arc<UpperAccountDisk>>,
+    pub upper_storage: Option<Arc<UpperStorageDisk>>,
     pub deployment_id: B256,
     pub checkpoint_seq: u64,
     total_bytes: u64,
@@ -1116,6 +1204,8 @@ impl DiskIndexBundle {
     pub fn new(
         storage: Option<Arc<StoragePtrDisk>>,
         immutables: Option<Arc<ImmutablePtrDisk>>,
+        upper_account: Option<Arc<UpperAccountDisk>>,
+        upper_storage: Option<Arc<UpperStorageDisk>>,
         deployment_id: B256,
         checkpoint_seq: u64,
         owned_files: Vec<PathBuf>,
@@ -1127,6 +1217,8 @@ impl DiskIndexBundle {
         Self {
             storage,
             immutables,
+            upper_account,
+            upper_storage,
             deployment_id,
             checkpoint_seq,
             total_bytes,
@@ -1139,17 +1231,23 @@ impl DiskIndexBundle {
     pub fn open_from_meta(idx_dir: &Path, meta: &ActiveIndexMeta) -> Result<Self, StoreError> {
         let storage_path = idx_dir.join(&meta.storage_file);
         let imm_path = idx_dir.join(&meta.immutables_file);
+        let upper_account_path = idx_dir.join(&meta.upper_account_file);
+        let upper_storage_path = idx_dir.join(&meta.upper_storage_file);
         let upper_path = idx_dir.join(&meta.upper_file);
 
         let storage = Arc::new(StoragePtrDisk::open(&storage_path)?);
         let immutables = Arc::new(ImmutablePtrDisk::open(&imm_path)?);
+        let upper_account = Arc::new(UpperAccountDisk::open(&upper_account_path)?);
+        let upper_storage = Arc::new(UpperStorageDisk::open(&upper_storage_path)?);
 
         Ok(Self::new(
             Some(storage),
             Some(immutables),
+            Some(upper_account),
+            Some(upper_storage),
             meta.deployment_id,
             meta.checkpoint_seq,
-            vec![storage_path, imm_path, upper_path],
+            vec![storage_path, imm_path, upper_account_path, upper_storage_path, upper_path],
         ))
     }
 
@@ -1237,6 +1335,8 @@ pub fn cleanup_unreferenced_files(idx_dir: &Path, active: Option<&ActiveIndexMet
         let is_active = active.is_some_and(|m| {
             name_str == m.storage_file
                 || name_str == m.immutables_file
+                || name_str == m.upper_account_file
+                || name_str == m.upper_storage_file
                 || name_str == m.upper_file
         });
         if !is_active && (name_str.starts_with("tmp_") || name_str.starts_with("ckpt_")) {
@@ -1245,16 +1345,14 @@ pub fn cleanup_unreferenced_files(idx_dir: &Path, active: Option<&ActiveIndexMet
     }
 }
 
-/// Save `accounts`, `split_contracts`, `upper_account`, and `upper_storage` into a compact
-/// checksummed local file so warm restarts load in `< 200 ms` without re-downloading from R2.
+/// Save `accounts` and `split_contracts` into a compact checksummed local file so warm
+/// restarts load them without re-downloading the checkpoint from R2.
 pub fn save_upper_cache(
     path: &Path,
     deployment_id: B256,
     checkpoint_seq: u64,
     accounts: &AccountPtrTable,
     split_contracts: &imbl::HashMap<B256, ContractMeta>,
-    upper_account: &imbl::HashMap<Nibbles, Bytes>,
-    upper_storage: &imbl::HashMap<B256, Arc<HashMap<Nibbles, Bytes>>>,
 ) -> Result<(), StoreError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
@@ -1313,42 +1411,6 @@ pub fn save_upper_cache(
         w.write_all(&rec)?;
     }
 
-    // Upper account
-    let ua_count = u32::try_from(upper_account.len())
-        .map_err(|_| StoreError::Backend("upper_account count exceeds u32::MAX".into()))?;
-    w.write_all(&ua_count.to_le_bytes())?;
-    for (nibbles, val) in upper_account {
-        let nbytes = nibbles.to_vec();
-        let nlen = u16::try_from(nbytes.len())
-            .map_err(|_| StoreError::Backend("nibbles length exceeds u16::MAX".into()))?;
-        let vlen = u32::try_from(val.len())
-            .map_err(|_| StoreError::Backend("upper_account bytes exceeds u32::MAX".into()))?;
-        w.write_all(&nlen.to_le_bytes())?;
-        w.write_all(&nbytes)?;
-        w.write_all(&vlen.to_le_bytes())?;
-        w.write_all(val.as_ref())?;
-    }
-
-    // Upper storage
-    let us_total: usize = upper_storage.values().map(|m| m.len()).sum();
-    let us_count = u32::try_from(us_total)
-        .map_err(|_| StoreError::Backend("upper_storage count exceeds u32::MAX".into()))?;
-    w.write_all(&us_count.to_le_bytes())?;
-    for (&owner, inner) in upper_storage {
-        for (nibbles, val) in inner.iter() {
-            let nbytes = nibbles.to_vec();
-            let nlen = u16::try_from(nbytes.len())
-                .map_err(|_| StoreError::Backend("nibbles length exceeds u16::MAX".into()))?;
-            let vlen = u32::try_from(val.len())
-                .map_err(|_| StoreError::Backend("upper_storage bytes exceeds u32::MAX".into()))?;
-            w.write_all(owner.as_slice())?;
-            w.write_all(&nlen.to_le_bytes())?;
-            w.write_all(&nbytes)?;
-            w.write_all(&vlen.to_le_bytes())?;
-            w.write_all(val.as_ref())?;
-        }
-    }
-
     let (mut bw, digest) = w.finish();
     bw.write_all(digest.as_bytes())
         .map_err(|e| StoreError::Backend(format!("write upper cache trailer: {e}")))?;
@@ -1370,22 +1432,13 @@ pub fn save_upper_cache(
     })
 }
 
-/// Load and BLAKE3-verify `accounts`, `split_contracts`, `upper_account`, and `upper_storage`
-/// from a warm-restart `upper.bin` cache file.
-#[allow(clippy::type_complexity)]
+/// Load and BLAKE3-verify `accounts` and `split_contracts` from a warm-restart `upper.bin`
+/// cache file.
 pub fn load_upper_cache(
     path: &Path,
     expected_deployment_id: B256,
     expected_checkpoint_seq: u64,
-) -> Result<
-    (
-        AccountPtrTable,
-        imbl::HashMap<B256, ContractMeta>,
-        imbl::HashMap<Nibbles, Bytes>,
-        imbl::HashMap<B256, Arc<HashMap<Nibbles, Bytes>>>,
-    ),
-    StoreError,
-> {
+) -> Result<(AccountPtrTable, imbl::HashMap<B256, ContractMeta>), StoreError> {
     let file = File::open(path)
         .map_err(|e| StoreError::Backend(format!("open upper cache {}: {e}", path.display())))?;
     let total_len = file
@@ -1451,27 +1504,6 @@ pub fn load_upper_cache(
         }
     }
 
-    let ua_n = r.read_u32()? as usize;
-    let mut upper_account = imbl::HashMap::new();
-    for _ in 0..ua_n {
-        let nibbles = r.read_nibbles()?;
-        let val = r.read_bytes()?;
-        upper_account.insert(nibbles, val);
-    }
-
-    let us_n = r.read_u32()? as usize;
-    let mut by_owner: HashMap<B256, HashMap<Nibbles, Bytes>> = HashMap::new();
-    for _ in 0..us_n {
-        let owner = r.read_b256()?;
-        let nibbles = r.read_nibbles()?;
-        let val = r.read_bytes()?;
-        by_owner.entry(owner).or_default().insert(nibbles, val);
-    }
-    let mut upper_storage = imbl::HashMap::new();
-    for (owner, map) in by_owner {
-        upper_storage.insert(owner, Arc::new(map));
-    }
-
     // Ensure exact EOF of body before verifying BLAKE3.
     let mut trailing = [0u8; 1];
     if r.read_some(&mut trailing)? != 0 {
@@ -1483,7 +1515,7 @@ pub fn load_upper_cache(
         ));
     }
 
-    Ok((accounts, split_contracts, upper_account, upper_storage))
+    Ok((accounts, split_contracts))
 }
 
 struct HashingWriter<W: Write> {
@@ -1565,35 +1597,6 @@ impl<R: Read> HashingReader<R> {
         Ok(B256::from(b))
     }
 
-    fn read_nibbles(&mut self) -> Result<Nibbles, StoreError> {
-        let len = self.read_u16()? as usize;
-        if len > 64 {
-            return Err(StoreError::Backend(format!(
-                "corrupt nibble len {len} in upper cache"
-            )));
-        }
-        let mut buf = vec![0u8; len];
-        self.read_exact(&mut buf)?;
-        if buf.iter().any(|&b| b >= 16) {
-            return Err(StoreError::Backend(
-                "corrupt nibble value >= 16 in upper cache".into(),
-            ));
-        }
-        Ok(Nibbles::from_nibbles_unchecked(buf))
-    }
-
-    fn read_bytes(&mut self) -> Result<Bytes, StoreError> {
-        let len = self.read_u32()? as usize;
-        if len > 64 * 1024 * 1024 {
-            return Err(StoreError::Backend(format!(
-                "corrupt upper cache bytes len {len}"
-            )));
-        }
-        let mut buf = vec![0u8; len];
-        self.read_exact(&mut buf)?;
-        Ok(Bytes::from(buf))
-    }
-
     fn finalize(self) -> blake3::Hash {
         self.hasher.finalize()
     }
@@ -1607,6 +1610,7 @@ impl<R: Read> HashingReader<R> {
 mod tests {
     use super::*;
     use alloy_primitives::keccak256;
+    use std::collections::HashMap;
 
     #[test]
     fn external_sorter_spills_merges_dedups_and_fencepost_lookups() {
@@ -1739,18 +1743,51 @@ mod tests {
             assert_eq!(imm_disk.get(k, h).unwrap(), Some(p));
         }
 
+        // Upper-trie node tables: every path of up to 2 nibbles plus the longest one, written
+        // in `Nibbles` order, which must also be the byte order of the encoded keys.
+        let mut paths = vec![Nibbles::default(), Nibbles::from_nibbles([15, 15, 15, 15, 15])];
+        for a in 0..16u8 {
+            paths.push(Nibbles::from_nibbles([a]));
+            paths.extend((0..16u8).map(|b| Nibbles::from_nibbles([a, b])));
+        }
+        paths.sort();
+        let node_of = |p: &Nibbles| Bytes::from(vec![p.len() as u8 + 1; 1 + p.len() * 100]);
+        let mut ua_w = SortedTableWriter::<5, UPPER_VAL_LEN>::create(
+            dir.path().join(&active.upper_account_file),
+            UPPER_FENCEPOST_STRIDE,
+        )
+        .unwrap();
+        for p in &paths {
+            let key = encode_upper_path(p).unwrap();
+            assert_eq!(decode_upper_path(&key), *p);
+            ua_w.push_sorted(&key, &encode_upper_node(&node_of(p)).unwrap()).unwrap();
+        }
+        let ua_disk = ua_w.finish().unwrap();
+        for p in &paths {
+            let val = ua_disk.get(&encode_upper_path(p).unwrap()).unwrap().unwrap();
+            assert_eq!(decode_upper_node(&val).unwrap(), node_of(p));
+        }
+        assert_eq!(ua_disk.get(&encode_upper_path(&Nibbles::from_nibbles([1, 2, 3])).unwrap()).unwrap(), None);
+        assert!(encode_upper_path(&Nibbles::from_nibbles([0; 6])).is_none());
+        assert!(encode_upper_node(&[0u8; MAX_UPPER_NODE_LEN + 1]).is_err());
+        assert!(encode_upper_node(&[]).is_err());
+        let mut val = encode_upper_node(&[7u8; MAX_UPPER_NODE_LEN]).unwrap();
+        assert_eq!(decode_upper_node(&val).unwrap().len(), MAX_UPPER_NODE_LEN);
+        val[300] ^= 1;
+        assert!(decode_upper_node(&val).is_err(), "a flipped bit in a node is detected");
+        let us_w = SortedTableWriter::<37, UPPER_VAL_LEN>::create(
+            dir.path().join(&active.upper_storage_file),
+            UPPER_FENCEPOST_STRIDE,
+        )
+        .unwrap();
+        let _ = us_w.finish().unwrap();
+
         // Save and reload upper cache + active.meta + bundle.
         let mut accts = AccountPtrTable::new();
         accts.set(42, PackPtr { pack_id: 1, offset: 16, len: 100 });
-        let mut ua = imbl::HashMap::new();
-        ua.insert(Nibbles::from_nibbles([1, 2]), Bytes::from_static(b"ua-node"));
-        let mut us_inner = HashMap::new();
-        us_inner.insert(Nibbles::from_nibbles([3]), Bytes::from_static(b"us-node"));
-        let mut us = imbl::HashMap::new();
-        us.insert(B256::repeat_byte(0x11), Arc::new(us_inner));
 
         let upper_path = dir.path().join(&active.upper_file);
-        save_upper_cache(&upper_path, dep_id, 5, &accts, &exp_split, &ua, &us).unwrap();
+        save_upper_cache(&upper_path, dep_id, 5, &accts, &exp_split).unwrap();
         save_active_meta(dir.path(), &active).unwrap();
 
         let loaded_meta = load_active_meta(dir.path()).unwrap();
@@ -1759,18 +1796,13 @@ mod tests {
         assert_eq!(bundle.immutables.as_ref().unwrap().record_count(), 300);
         assert!(bundle.total_bytes() > 0);
 
-        let (accts2, split2, ua2, us2) = load_upper_cache(&upper_path, dep_id, 5).unwrap();
+        let (accts2, split2) = load_upper_cache(&upper_path, dep_id, 5).unwrap();
         assert_eq!(accts2.get(42), PackPtr { pack_id: 1, offset: 16, len: 100 });
         assert_eq!(split2.len(), 300);
         for (&o, &cm) in &exp_split {
             assert_eq!(split2.get(&o), Some(&cm));
         }
-        assert_eq!(ua2.get(&Nibbles::from_nibbles([1, 2])), Some(&Bytes::from_static(b"ua-node")));
-        assert_eq!(
-            us2.get(&B256::repeat_byte(0x11))
-                .and_then(|m| m.get(&Nibbles::from_nibbles([3]))),
-            Some(&Bytes::from_static(b"us-node"))
-        );
+        assert_eq!(bundle.upper_account.as_ref().unwrap().record_count(), paths.len() as u64);
         // Wrong deployment_id must fail cleanly.
         assert!(load_upper_cache(&upper_path, B256::repeat_byte(0xcd), 5).is_err());
 
@@ -1778,6 +1810,7 @@ mod tests {
         bundle.mark_superseded();
         drop(bundle);
         assert!(!dir.path().join(&active.immutables_file).exists());
+        assert!(!dir.path().join(&active.upper_account_file).exists());
         assert!(!upper_path.exists());
     }
 }

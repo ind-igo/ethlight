@@ -2,13 +2,14 @@
 
 use crate::codec::{ContractMeta, PackDepth, PackPtr, SubtreeKey, ACCOUNT_SUBTREE_COUNT};
 use crate::disk_index::{
-    decode_immutable_key, decode_pack_ptr_bytes, decode_storage_key, encode_immutable_key,
-    encode_storage_key, DiskIndexBundle, DiskSortedTable,
+    decode_immutable_key, decode_pack_ptr_bytes, decode_storage_key, decode_upper_node,
+    decode_upper_path, decode_upper_storage_key, encode_immutable_key, encode_storage_key,
+    encode_upper_path, encode_upper_storage_key, upper_account_key, upper_storage_key,
+    DiskIndexBundle, DiskSortedTable, UpperAccountDisk, UpperStorageDisk,
 };
 use alloy_primitives::{Bytes, B256};
 use alloy_trie::Nibbles;
 use parking_lot::RwLock;
-use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -326,9 +327,11 @@ pub struct FinalizedSnapshot {
     /// Unsplit `PackDepth::D0` contracts are derived directly from `(owner, D0, 0)` in `storage`,
     /// eliminating the 22M+ row `meta.idx` table.
     pub split_contracts: imbl::HashMap<B256, ContractMeta>,
-    pub upper_account: imbl::HashMap<Nibbles, Bytes>,
-    /// Owner-keyed upper storage tries for O(1) per-contract lookup & COW update.
-    pub upper_storage: imbl::HashMap<B256, Arc<HashMap<Nibbles, Bytes>>>,
+    /// Delta overlay over `disk_index.upper_account` (the whole upper account trie when
+    /// `disk_index` is `None`). `None` = tombstone hiding any disk base entry.
+    pub upper_account: imbl::HashMap<Nibbles, Option<Bytes>>,
+    /// Owner-keyed delta overlay over `disk_index.upper_storage`, same convention.
+    pub upper_storage: imbl::HashMap<B256, Arc<HashMap<Nibbles, Option<Bytes>>>>,
 }
 
 impl FinalizedSnapshot {
@@ -361,11 +364,11 @@ impl FinalizedSnapshot {
     ) -> Self {
         let mut ua = imbl::HashMap::new();
         for (p, b) in upper_account {
-            ua.insert(p, b);
+            ua.insert(p, Some(b));
         }
-        let mut by_owner: HashMap<B256, HashMap<Nibbles, Bytes>> = HashMap::new();
+        let mut by_owner: HashMap<B256, HashMap<Nibbles, Option<Bytes>>> = HashMap::new();
         for ((owner, path), b) in upper_storage_flat {
-            by_owner.entry(owner).or_default().insert(path, b);
+            by_owner.entry(owner).or_default().insert(path, Some(b));
         }
         let mut us = imbl::HashMap::new();
         for (owner, map) in by_owner {
@@ -387,12 +390,14 @@ impl FinalizedSnapshot {
         }
     }
 
-    /// Replace the disk-backed base bundle and clear the pointer delta overlays
-    /// (`split_contracts` remains in RAM alongside `accounts` and `upper_*`).
+    /// Replace the disk-backed base bundle and clear the delta overlays it now contains
+    /// (`split_contracts` and `accounts` remain in RAM).
     pub fn install_disk_index(&mut self, bundle: Arc<DiskIndexBundle>) {
         self.disk_index = Some(bundle);
         self.storage_overlay.clear();
         self.immutables_overlay.clear();
+        self.upper_account.clear();
+        self.upper_storage.clear();
     }
 
     /// Total bytes occupied on local NVMe by the active `DiskIndexBundle` (`idx/`).
@@ -614,7 +619,7 @@ impl FinalizedSnapshot {
     /// Stream every live storage pointer in canonical sorted `(owner, depth, prefix)` order.
     pub fn for_each_storage_ptr(
         &self,
-        f: impl FnMut((B256, PackDepth, u32), PackPtr) -> Result<(), StoreError>,
+        mut f: impl FnMut((B256, PackDepth, u32), PackPtr) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         let ov: Vec<([u8; 37], Option<PackPtr>)> = self
             .storage_overlay
@@ -626,13 +631,15 @@ impl FinalizedSnapshot {
             .as_ref()
             .and_then(|b| b.storage.as_ref())
             .map(|s| s.table());
-        merge_disk_and_overlay(disk, ov, decode_storage_key, f)
+        merge_disk_and_overlay(disk, ov, decode_pack_ptr_bytes, |key, ptr| {
+            if ptr.is_empty() { Ok(()) } else { f(decode_storage_key(key)?, ptr) }
+        })
     }
 
     /// Stream every live immutable pointer in canonical sorted `(kind, hash)` order.
     pub fn for_each_immutable_ptr(
         &self,
-        f: impl FnMut((ImmutableKind, B256), PackPtr) -> Result<(), StoreError>,
+        mut f: impl FnMut((ImmutableKind, B256), PackPtr) -> Result<(), StoreError>,
     ) -> Result<(), StoreError> {
         let ov: Vec<([u8; 33], Option<PackPtr>)> = self
             .immutables_overlay
@@ -644,7 +651,9 @@ impl FinalizedSnapshot {
             .as_ref()
             .and_then(|b| b.immutables.as_ref())
             .map(|i| i.table());
-        merge_disk_and_overlay(disk, ov, decode_immutable_key, f)
+        merge_disk_and_overlay(disk, ov, decode_pack_ptr_bytes, |key, ptr| {
+            if ptr.is_empty() { Ok(()) } else { f(decode_immutable_key(key)?, ptr) }
+        })
     }
 
     /// Stream every split contract (`depth >= PackDepth::D1`) in canonical sorted `owner` order.
@@ -692,121 +701,161 @@ impl FinalizedSnapshot {
         self.split_contracts.len()
     }
 
-    #[inline]
-    pub fn upper_account_node(&self, path: &Nibbles) -> Option<&Bytes> {
-        self.upper_account.get(path)
+    fn upper_account_disk(&self) -> Option<&UpperAccountDisk> {
+        self.disk_index.as_ref().and_then(|b| b.upper_account.as_deref())
     }
 
-    #[inline]
-    pub fn upper_storage_node(&self, owner: &B256, path: &Nibbles) -> Option<&Bytes> {
-        self.upper_storage.get(owner).and_then(|m| m.get(path))
+    fn upper_storage_disk(&self) -> Option<&UpperStorageDisk> {
+        self.disk_index.as_ref().and_then(|b| b.upper_storage.as_deref())
     }
 
-    /// Upsert or delete one upper storage node for `owner`, copy-on-writing only
-    /// that single owner's inner map (and skipping cloning on no-ops or when the
-    /// `Arc` is uniquely owned). Returns the previous bytes (if overwritten).
-    pub fn apply_upper_storage_update(
-        &mut self,
-        owner: B256,
-        path: Nibbles,
-        val: Option<Bytes>,
-    ) -> Option<Bytes> {
-        match val {
-            Some(bytes) => {
-                if let Some(existing) = self.upper_storage.get(&owner) {
-                    if existing.get(&path) == Some(&bytes) {
-                        return None;
-                    }
-                }
-                if let Some(arc) = self.upper_storage.get_mut(&owner) {
-                    Arc::make_mut(arc).insert(path, bytes)
-                } else {
-                    let mut inner = HashMap::with_capacity(1);
-                    inner.insert(path, bytes);
-                    self.upper_storage.insert(owner, Arc::new(inner));
-                    None
-                }
-            }
-            None => {
-                if !self
-                    .upper_storage
-                    .get(&owner)
-                    .is_some_and(|m| m.contains_key(&path))
-                {
-                    return None;
-                }
-                let prev = {
-                    let arc = self.upper_storage.get_mut(&owner)?;
-                    Arc::make_mut(arc).remove(&path)
-                };
-                if self.upper_storage.get(&owner).is_some_and(|m| m.is_empty()) {
-                    self.upper_storage.remove(&owner);
-                }
-                prev
+    pub fn upper_account_is_empty(&self) -> bool {
+        // Tombstones are not nodes.
+        self.upper_account.values().all(Option::is_none)
+            && self.upper_account_disk().is_none_or(|d| d.is_empty())
+    }
+
+    /// One upper account trie node: the overlay first, then the disk table.
+    pub fn upper_account_node(&self, path: &Nibbles) -> Result<Option<Bytes>, StoreError> {
+        if let Some(entry) = self.upper_account.get(path) {
+            return Ok(entry.clone());
+        }
+        match (self.upper_account_disk(), encode_upper_path(path)) {
+            (Some(disk), Some(key)) => disk.get(&key)?.map(|v| decode_upper_node(&v)).transpose(),
+            _ => Ok(None),
+        }
+    }
+
+    /// Upsert (`Some`) or delete (`None`) one upper account trie node.
+    pub fn set_upper_account_node(&mut self, path: Nibbles, node: Option<Bytes>) {
+        if node.is_none() && self.upper_account_disk().is_none() {
+            self.upper_account.remove(&path);
+        } else {
+            self.upper_account.insert(path, node);
+        }
+    }
+
+    /// One upper storage trie node of `owner`: the overlay first, then the disk table.
+    pub fn upper_storage_node(
+        &self,
+        owner: &B256,
+        path: &Nibbles,
+    ) -> Result<Option<Bytes>, StoreError> {
+        if let Some(entry) = self.upper_storage.get(owner).and_then(|m| m.get(path)) {
+            return Ok(entry.clone());
+        }
+        match (self.upper_storage_disk(), encode_upper_storage_key(*owner, path)) {
+            (Some(disk), Some(key)) => disk.get(&key)?.map(|v| decode_upper_node(&v)).transpose(),
+            _ => Ok(None),
+        }
+    }
+
+    /// Upsert (`Some`) or delete (`None`) one upper storage node for `owner`, copy-on-writing
+    /// only that owner's overlay map.
+    pub fn set_upper_storage_node(&mut self, owner: B256, path: Nibbles, node: Option<Bytes>) {
+        if node.is_some() || self.upper_storage_disk().is_some() {
+            let inner = self.upper_storage.entry(owner).or_default();
+            Arc::make_mut(inner).insert(path, node);
+        } else if let Some(inner) = self.upper_storage.get_mut(&owner) {
+            Arc::make_mut(inner).remove(&path);
+            if inner.is_empty() {
+                self.upper_storage.remove(&owner);
             }
         }
+    }
+
+    /// The whole upper storage trie of one contract (disk rows for `owner`, then its overlay).
+    pub fn upper_storage_of(&self, owner: &B256) -> Result<HashMap<Nibbles, Bytes>, StoreError> {
+        let mut out = HashMap::new();
+        if let Some(disk) = self.upper_storage_disk() {
+            let mut start = [0u8; 37];
+            start[..32].copy_from_slice(owner.as_slice());
+            disk.scan_from(&start, |key, val| {
+                let (o, path) = decode_upper_storage_key(key);
+                if o != *owner {
+                    return Ok(false);
+                }
+                out.insert(path, decode_upper_node(val)?);
+                Ok(true)
+            })?;
+        }
+        for (path, node) in self.upper_storage.get(owner).into_iter().flat_map(|m| m.iter()) {
+            match node {
+                Some(bytes) => out.insert(*path, bytes.clone()),
+                None => out.remove(path),
+            };
+        }
+        Ok(out)
+    }
+
+    /// Stream every upper account trie node in path order.
+    pub fn for_each_upper_account(
+        &self,
+        mut f: impl FnMut(Nibbles, Bytes) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let mut ov = Vec::with_capacity(self.upper_account.len());
+        for (path, node) in &self.upper_account {
+            ov.push((upper_account_key(path)?, node.clone()));
+        }
+        merge_disk_and_overlay(self.upper_account_disk(), ov, decode_upper_node, |key, node| {
+            f(decode_upper_path(key), node)
+        })
+    }
+
+    /// Stream every upper storage trie node in `(owner, path)` order.
+    pub fn for_each_upper_storage(
+        &self,
+        mut f: impl FnMut(B256, Nibbles, Bytes) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let mut ov = Vec::new();
+        for (owner, inner) in &self.upper_storage {
+            for (path, node) in inner.iter() {
+                ov.push((upper_storage_key(*owner, path)?, node.clone()));
+            }
+        }
+        merge_disk_and_overlay(self.upper_storage_disk(), ov, decode_upper_node, |key, node| {
+            let (owner, path) = decode_upper_storage_key(key);
+            f(owner, path, node)
+        })
     }
 }
 
-fn merge_disk_and_overlay<const K: usize, Key>(
-    disk: Option<&DiskSortedTable<K, 12>>,
-    mut ov: Vec<([u8; K], Option<PackPtr>)>,
-    decode_key: impl Fn(&[u8; K]) -> Result<Key, StoreError>,
-    mut emit: impl FnMut(Key, PackPtr) -> Result<(), StoreError>,
+/// Merge a sorted disk table with its delta overlay, emitting live entries in key order.
+/// An overlay entry replaces the disk record with the same key; `None` deletes it.
+fn merge_disk_and_overlay<const K: usize, const V: usize, T>(
+    disk: Option<&DiskSortedTable<K, V>>,
+    mut ov: Vec<([u8; K], Option<T>)>,
+    decode_val: impl Fn(&[u8; V]) -> Result<T, StoreError>,
+    mut emit: impl FnMut(&[u8; K], T) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
     ov.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let Some(disk) = disk else {
-        for (ok_bytes, oval) in ov {
-            if let Some(ptr) = oval {
-                if !ptr.is_empty() {
-                    emit(decode_key(&ok_bytes)?, ptr)?;
-                }
-            }
-        }
-        return Ok(());
+    let mut ov = ov.into_iter().peekable();
+    let mut cur = disk.map(|d| d.cursor());
+    let mut next_disk = match cur.as_mut() {
+        Some(c) => c.next_record()?,
+        None => None,
     };
-
-    let mut cur = disk.cursor();
-    let mut next_disk = cur.next_record()?;
-    let mut oi = 0usize;
-    while next_disk.is_some() || oi < ov.len() {
-        let take_disk = match (&next_disk, ov.get(oi)) {
-            (Some((dk, _)), Some((ok, _))) => Some(dk.cmp(ok)),
-            (Some(_), None) => Some(CmpOrdering::Less),
-            (None, Some(_)) => None,
-            (None, None) => break,
+    loop {
+        let take_overlay = match (&next_disk, ov.peek()) {
+            (None, None) => return Ok(()),
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (Some((dk, _)), Some((ok, _))) => ok <= dk,
         };
-        match take_disk {
-            Some(CmpOrdering::Less) => {
-                let (dk, dv) = next_disk.as_ref().unwrap();
-                let ptr = decode_pack_ptr_bytes(dv)?;
-                if !ptr.is_empty() {
-                    emit(decode_key(dk)?, ptr)?;
-                }
-                next_disk = cur.next_record()?;
+        if take_overlay {
+            let (key, val) = ov.next().unwrap();
+            if next_disk.as_ref().is_some_and(|(dk, _)| *dk == key) {
+                next_disk = cur.as_mut().unwrap().next_record()?;
             }
-            Some(CmpOrdering::Equal) => {
-                let (ok_bytes, oval) = ov[oi];
-                if let Some(ptr) = oval {
-                    if !ptr.is_empty() {
-                        emit(decode_key(&ok_bytes)?, ptr)?;
-                    }
-                }
-                oi += 1;
-                next_disk = cur.next_record()?;
+            if let Some(val) = val {
+                emit(&key, val)?;
             }
-            Some(CmpOrdering::Greater) | None => {
-                let (ok_bytes, oval) = ov[oi];
-                if let Some(ptr) = oval {
-                    if !ptr.is_empty() {
-                        emit(decode_key(&ok_bytes)?, ptr)?;
-                    }
-                }
-                oi += 1;
-            }
+        } else {
+            let (dk, dv) = next_disk.take().unwrap();
+            emit(&dk, decode_val(&dv)?)?;
+            next_disk = cur.as_mut().unwrap().next_record()?;
         }
     }
-    Ok(())
 }
 
 fn overlay_adjusted_count<const K: usize>(

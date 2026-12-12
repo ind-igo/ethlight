@@ -523,10 +523,10 @@ fn m2_review_regressions_non_checkpoint_upper_recovery_stale_ptr_and_corrupt_nvm
 
     // P0 #1 regression: crash & recover at a non-checkpoint epoch MUST restore upper tries!
     let rec1 = PackStore::recover_sparse(Arc::clone(&s3), cfg.clone()).unwrap();
-    assert_eq!(rec1.snapshot().upper_account_node(&upper_acct_path), Some(&upper_acct_v1));
+    assert_eq!(rec1.snapshot().upper_account_node(&upper_acct_path).unwrap(), Some(upper_acct_v1.clone()));
     assert_eq!(
-        rec1.snapshot().upper_storage_node(&owner, &upper_stor_path),
-        Some(&upper_stor_v1)
+        rec1.snapshot().upper_storage_node(&owner, &upper_stor_path).unwrap(),
+        Some(upper_stor_v1.clone())
     );
 
     // Pin owner at v1 (PackPtr-keyed), then advance to v2 on S3.
@@ -545,10 +545,10 @@ fn m2_review_regressions_non_checkpoint_upper_recovery_stale_ptr_and_corrupt_nvm
 
     // Non-checkpoint recovery also replays upper-trie deletions!
     let rec2 = PackStore::recover_sparse(Arc::clone(&s3), cfg.clone()).unwrap();
-    assert!(rec2.snapshot().upper_account_node(&upper_acct_path).is_none());
+    assert!(rec2.snapshot().upper_account_node(&upper_acct_path).unwrap().is_none());
     assert_eq!(
-        rec2.snapshot().upper_storage_node(&owner, &upper_stor_path),
-        Some(&upper_stor_v1)
+        rec2.snapshot().upper_storage_node(&owner, &upper_stor_path).unwrap(),
+        Some(upper_stor_v1.clone())
     );
 
     // P0 #2 & #3 regression: PackPtr-keyed NVMe makes serving stale ptr_v1 impossible when live ptr is ptr_v2!
