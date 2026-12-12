@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use crate::codec::{ContractMeta, PackDepth, PackPtr};
-use crate::store::{AccountPtrTable, ImmutableKind, StoreError};
+use crate::store::{ImmutableKind, StoreError};
 use alloy_primitives::{Bytes, B256};
 use alloy_trie::Nibbles;
 use serde::{Deserialize, Serialize};
@@ -42,12 +42,12 @@ const MAX_MERGE_FANIN: usize = 128;
 /// Number of records buffered per sequential cursor read.
 const CURSOR_CHUNK_RECORDS: usize = 4096;
 
-/// Magic bytes for the local warm-restart upper-trie + account-table cache (`ELUP`).
+/// Magic bytes for the local warm-restart split-contract metadata cache (`ELUP`).
 const UPPER_CACHE_MAGIC: [u8; 4] = *b"ELUP";
-const UPPER_CACHE_VERSION: u16 = 3;
+const UPPER_CACHE_VERSION: u16 = 4;
 /// Active generation metadata filename inside `<nvme_dir>/idx/`.
 pub const ACTIVE_META_FILENAME: &str = "active.meta";
-const ACTIVE_META_VERSION: u32 = 3;
+const ACTIVE_META_VERSION: u32 = 4;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -893,6 +893,9 @@ pub const MAX_UPPER_PATH_LEN: usize = 5;
 /// Node tables use short blocks: a point lookup reads at most `stride` ~540-byte records.
 pub const UPPER_FENCEPOST_STRIDE: u16 = 16;
 
+/// Depth-6 account subtree pointers on disk: `prefix (u32 BE) -> PackPtr`.
+pub type AccountPtrDisk = DiskSortedTable<4, 12>;
+
 /// A node record's value: `len: u16 LE`, the RLP zero-padded, then 4 checksum bytes.
 pub const UPPER_VAL_LEN: usize = 2 + MAX_UPPER_NODE_LEN + 4;
 
@@ -1160,9 +1163,10 @@ pub struct ActiveIndexMeta {
     pub checkpoint_seq: u64,
     pub storage_file: String,
     pub immutables_file: String,
+    pub accounts_file: String,
     pub upper_account_file: String,
     pub upper_storage_file: String,
-    /// Account pointers and split-contract metadata, loaded into RAM at startup.
+    /// Split-contract metadata, loaded into RAM at startup.
     pub upper_file: String,
 }
 
@@ -1174,6 +1178,7 @@ impl ActiveIndexMeta {
             checkpoint_seq,
             storage_file: format!("ckpt_{checkpoint_seq:08x}_storage.idx"),
             immutables_file: format!("ckpt_{checkpoint_seq:08x}_imm.idx"),
+            accounts_file: format!("ckpt_{checkpoint_seq:08x}_accounts.idx"),
             upper_account_file: format!("ckpt_{checkpoint_seq:08x}_upper_account.idx"),
             upper_storage_file: format!("ckpt_{checkpoint_seq:08x}_upper_storage.idx"),
             upper_file: format!("ckpt_{checkpoint_seq:08x}_upper.bin"),
@@ -1191,6 +1196,7 @@ impl ActiveIndexMeta {
 pub struct DiskIndexBundle {
     pub storage: Option<Arc<StoragePtrDisk>>,
     pub immutables: Option<Arc<ImmutablePtrDisk>>,
+    pub accounts: Option<Arc<AccountPtrDisk>>,
     pub upper_account: Option<Arc<UpperAccountDisk>>,
     pub upper_storage: Option<Arc<UpperStorageDisk>>,
     pub deployment_id: B256,
@@ -1204,6 +1210,7 @@ impl DiskIndexBundle {
     pub fn new(
         storage: Option<Arc<StoragePtrDisk>>,
         immutables: Option<Arc<ImmutablePtrDisk>>,
+        accounts: Option<Arc<AccountPtrDisk>>,
         upper_account: Option<Arc<UpperAccountDisk>>,
         upper_storage: Option<Arc<UpperStorageDisk>>,
         deployment_id: B256,
@@ -1217,6 +1224,7 @@ impl DiskIndexBundle {
         Self {
             storage,
             immutables,
+            accounts,
             upper_account,
             upper_storage,
             deployment_id,
@@ -1231,23 +1239,33 @@ impl DiskIndexBundle {
     pub fn open_from_meta(idx_dir: &Path, meta: &ActiveIndexMeta) -> Result<Self, StoreError> {
         let storage_path = idx_dir.join(&meta.storage_file);
         let imm_path = idx_dir.join(&meta.immutables_file);
+        let accounts_path = idx_dir.join(&meta.accounts_file);
         let upper_account_path = idx_dir.join(&meta.upper_account_file);
         let upper_storage_path = idx_dir.join(&meta.upper_storage_file);
         let upper_path = idx_dir.join(&meta.upper_file);
 
         let storage = Arc::new(StoragePtrDisk::open(&storage_path)?);
         let immutables = Arc::new(ImmutablePtrDisk::open(&imm_path)?);
+        let accounts = Arc::new(AccountPtrDisk::open(&accounts_path)?);
         let upper_account = Arc::new(UpperAccountDisk::open(&upper_account_path)?);
         let upper_storage = Arc::new(UpperStorageDisk::open(&upper_storage_path)?);
 
         Ok(Self::new(
             Some(storage),
             Some(immutables),
+            Some(accounts),
             Some(upper_account),
             Some(upper_storage),
             meta.deployment_id,
             meta.checkpoint_seq,
-            vec![storage_path, imm_path, upper_account_path, upper_storage_path, upper_path],
+            vec![
+                storage_path,
+                imm_path,
+                accounts_path,
+                upper_account_path,
+                upper_storage_path,
+                upper_path,
+            ],
         ))
     }
 
@@ -1335,6 +1353,7 @@ pub fn cleanup_unreferenced_files(idx_dir: &Path, active: Option<&ActiveIndexMet
         let is_active = active.is_some_and(|m| {
             name_str == m.storage_file
                 || name_str == m.immutables_file
+                || name_str == m.accounts_file
                 || name_str == m.upper_account_file
                 || name_str == m.upper_storage_file
                 || name_str == m.upper_file
@@ -1345,13 +1364,12 @@ pub fn cleanup_unreferenced_files(idx_dir: &Path, active: Option<&ActiveIndexMet
     }
 }
 
-/// Save `accounts` and `split_contracts` into a compact checksummed local file so warm
-/// restarts load them without re-downloading the checkpoint from R2.
+/// Save `split_contracts` into a compact checksummed local file so warm restarts load it
+/// without re-downloading the checkpoint from R2.
 pub fn save_upper_cache(
     path: &Path,
     deployment_id: B256,
     checkpoint_seq: u64,
-    accounts: &AccountPtrTable,
     split_contracts: &imbl::HashMap<B256, ContractMeta>,
 ) -> Result<(), StoreError> {
     if let Some(parent) = path.parent() {
@@ -1378,27 +1396,6 @@ pub fn save_upper_cache(
     w.write_all(&0u16.to_le_bytes())?;
     w.write_all(deployment_id.as_slice())?;
     w.write_all(&checkpoint_seq.to_le_bytes())?;
-
-    // Accounts
-    let acct_count = u32::try_from(accounts.live_count())
-        .map_err(|_| StoreError::Backend("upper cache account count exceeds u32::MAX".into()))?;
-    w.write_all(&acct_count.to_le_bytes())?;
-    let mut acct_err: Option<StoreError> = None;
-    accounts.for_each_live(|prefix, ptr| {
-        if acct_err.is_some() {
-            return;
-        }
-        let mut rec = [0u8; 16];
-        rec[0..4].copy_from_slice(&prefix.to_le_bytes());
-        rec[4..16].copy_from_slice(&encode_pack_ptr_bytes(ptr));
-        if let Err(e) = w.write_all(&rec) {
-            acct_err = Some(e);
-        }
-    });
-    if let Some(e) = acct_err {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
 
     // Split contracts (`depth >= D1`)
     let split_count = u32::try_from(split_contracts.len())
@@ -1432,13 +1429,12 @@ pub fn save_upper_cache(
     })
 }
 
-/// Load and BLAKE3-verify `accounts` and `split_contracts` from a warm-restart `upper.bin`
-/// cache file.
+/// Load and BLAKE3-verify `split_contracts` from a warm-restart `upper.bin` cache file.
 pub fn load_upper_cache(
     path: &Path,
     expected_deployment_id: B256,
     expected_checkpoint_seq: u64,
-) -> Result<(AccountPtrTable, imbl::HashMap<B256, ContractMeta>), StoreError> {
+) -> Result<imbl::HashMap<B256, ContractMeta>, StoreError> {
     let file = File::open(path)
         .map_err(|e| StoreError::Backend(format!("open upper cache {}: {e}", path.display())))?;
     let total_len = file
@@ -1480,18 +1476,6 @@ pub fn load_upper_cache(
         )));
     }
 
-    let mut accounts = AccountPtrTable::new();
-    let acct_n = r.read_u32()? as usize;
-    for _ in 0..acct_n {
-        let mut rec = [0u8; 16];
-        r.read_exact(&mut rec)?;
-        let prefix = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-        let mut ptr_bytes = [0u8; 12];
-        ptr_bytes.copy_from_slice(&rec[4..16]);
-        let ptr = decode_pack_ptr_bytes(&ptr_bytes)?;
-        accounts.set(prefix, ptr);
-    }
-
     let split_n = r.read_u32()? as usize;
     let mut split_contracts = imbl::HashMap::new();
     for _ in 0..split_n {
@@ -1515,7 +1499,7 @@ pub fn load_upper_cache(
         ));
     }
 
-    Ok((accounts, split_contracts))
+    Ok(split_contracts)
 }
 
 struct HashingWriter<W: Write> {
@@ -1782,12 +1766,21 @@ mod tests {
         .unwrap();
         let _ = us_w.finish().unwrap();
 
-        // Save and reload upper cache + active.meta + bundle.
-        let mut accts = AccountPtrTable::new();
-        accts.set(42, PackPtr { pack_id: 1, offset: 16, len: 100 });
+        // Account pointer table: numeric prefix order is the key byte order.
+        let acct_ptr = PackPtr { pack_id: 1, offset: 16, len: 100 };
+        let mut acct_w = SortedTableWriter::<4, 12>::create(
+            dir.path().join(&active.accounts_file),
+            DEFAULT_FENCEPOST_STRIDE,
+        )
+        .unwrap();
+        for prefix in [42u32, 255, 256, 0x00ff_ffff] {
+            acct_w.push_sorted(&prefix.to_be_bytes(), &encode_pack_ptr_bytes(acct_ptr)).unwrap();
+        }
+        let _ = acct_w.finish().unwrap();
 
+        // Save and reload upper cache + active.meta + bundle.
         let upper_path = dir.path().join(&active.upper_file);
-        save_upper_cache(&upper_path, dep_id, 5, &accts, &exp_split).unwrap();
+        save_upper_cache(&upper_path, dep_id, 5, &exp_split).unwrap();
         save_active_meta(dir.path(), &active).unwrap();
 
         let loaded_meta = load_active_meta(dir.path()).unwrap();
@@ -1796,8 +1789,11 @@ mod tests {
         assert_eq!(bundle.immutables.as_ref().unwrap().record_count(), 300);
         assert!(bundle.total_bytes() > 0);
 
-        let (accts2, split2) = load_upper_cache(&upper_path, dep_id, 5).unwrap();
-        assert_eq!(accts2.get(42), PackPtr { pack_id: 1, offset: 16, len: 100 });
+        let accts2 = bundle.accounts.as_ref().unwrap();
+        assert_eq!(accts2.record_count(), 4);
+        assert_eq!(accts2.get(&256u32.to_be_bytes()).unwrap(), Some(encode_pack_ptr_bytes(acct_ptr)));
+        assert_eq!(accts2.get(&43u32.to_be_bytes()).unwrap(), None);
+        let split2 = load_upper_cache(&upper_path, dep_id, 5).unwrap();
         assert_eq!(split2.len(), 300);
         for (&o, &cm) in &exp_split {
             assert_eq!(split2.get(&o), Some(&cm));

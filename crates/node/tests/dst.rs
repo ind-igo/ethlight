@@ -1805,11 +1805,14 @@ fn pinned_view_has_deleted_pack(view: &ReadView, deleted_packs: &HashSet<u32>) -
         return false;
     }
     let mut hit = false;
-    view.finalized.accounts.for_each_live(|_, ptr| {
-        if deleted_packs.contains(&ptr.pack_id) {
-            hit = true;
-        }
-    });
+    view.finalized
+        .for_each_account_ptr(|_, ptr| {
+            if deleted_packs.contains(&ptr.pack_id) {
+                hit = true;
+            }
+            Ok(())
+        })
+        .unwrap();
     if hit {
         return true;
     }

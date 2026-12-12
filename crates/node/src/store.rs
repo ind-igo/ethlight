@@ -5,7 +5,7 @@ use crate::disk_index::{
     decode_immutable_key, decode_pack_ptr_bytes, decode_storage_key, decode_upper_node,
     decode_upper_path, decode_upper_storage_key, encode_immutable_key, encode_storage_key,
     encode_upper_path, encode_upper_storage_key, upper_account_key, upper_storage_key,
-    DiskIndexBundle, DiskSortedTable, UpperAccountDisk, UpperStorageDisk,
+    AccountPtrDisk, DiskIndexBundle, DiskSortedTable, UpperAccountDisk, UpperStorageDisk,
 };
 use alloy_primitives::{Bytes, B256};
 use alloy_trie::Nibbles;
@@ -314,7 +314,10 @@ pub struct FinalizedSnapshot {
     /// `true` when backed by `PackStore` pointer tables (authoritative: an empty
     /// pointer means absent without hitting NVMe/S3); `false` for mock-backend unit tests.
     pub authoritative_ptrs: bool,
+    /// Every account pointer, used only while there is no `disk_index.accounts` table.
     pub accounts: AccountPtrTable,
+    /// Delta overlay over `disk_index.accounts`. `None` = tombstone.
+    pub accounts_overlay: imbl::HashMap<u32, Option<PackPtr>>,
     /// Optional immutable NVMe disk-backed base pointer tables at the latest compacted checkpoint.
     pub disk_index: Option<Arc<DiskIndexBundle>>,
     /// Small delta overlay over `disk_index.storage` (or full in-RAM map when `disk_index` is `None`).
@@ -344,6 +347,7 @@ impl FinalizedSnapshot {
             finalized_state_root: B256::ZERO,
             authoritative_ptrs: true,
             accounts: AccountPtrTable::new(),
+            accounts_overlay: imbl::HashMap::new(),
             disk_index: None,
             storage_overlay: imbl::HashMap::new(),
             immutables_overlay: imbl::HashMap::new(),
@@ -381,6 +385,7 @@ impl FinalizedSnapshot {
             finalized_state_root,
             authoritative_ptrs: false,
             accounts: AccountPtrTable::new(),
+            accounts_overlay: imbl::HashMap::new(),
             disk_index: None,
             storage_overlay: imbl::HashMap::new(),
             immutables_overlay: imbl::HashMap::new(),
@@ -391,9 +396,13 @@ impl FinalizedSnapshot {
     }
 
     /// Replace the disk-backed base bundle and clear the delta overlays it now contains
-    /// (`split_contracts` and `accounts` remain in RAM).
+    /// (`split_contracts` remains in RAM).
     pub fn install_disk_index(&mut self, bundle: Arc<DiskIndexBundle>) {
+        if bundle.accounts.is_some() {
+            self.accounts = AccountPtrTable::new();
+        }
         self.disk_index = Some(bundle);
+        self.accounts_overlay.clear();
         self.storage_overlay.clear();
         self.immutables_overlay.clear();
         self.upper_account.clear();
@@ -406,6 +415,65 @@ impl FinalizedSnapshot {
     }
 
     #[inline]
+    fn accounts_disk(&self) -> Option<&AccountPtrDisk> {
+        self.disk_index.as_ref().and_then(|b| b.accounts.as_deref())
+    }
+
+    pub fn account_ptr(&self, prefix: u32) -> PackPtr {
+        let Some(disk) = self.accounts_disk() else {
+            return self.accounts.get(prefix);
+        };
+        if let Some(entry) = self.accounts_overlay.get(&prefix) {
+            return entry.unwrap_or(PackPtr::EMPTY);
+        }
+        match disk.get(&prefix.to_be_bytes()).and_then(|v| v.map(|v| decode_pack_ptr_bytes(&v)).transpose()) {
+            Ok(ptr) => ptr.unwrap_or(PackPtr::EMPTY),
+            Err(e) => {
+                tracing::error!(error = %e, prefix, "NVMe account_ptr lookup failed");
+                PackPtr::EMPTY
+            }
+        }
+    }
+
+    pub fn set_account_ptr(&mut self, prefix: u32, ptr: PackPtr) {
+        if self.accounts_disk().is_some() {
+            self.accounts_overlay.insert(prefix, (!ptr.is_empty()).then_some(ptr));
+        } else {
+            self.accounts.set(prefix, ptr);
+        }
+    }
+
+    /// Stream every live account pointer in ascending `prefix` order.
+    pub fn for_each_account_ptr(
+        &self,
+        mut f: impl FnMut(u32, PackPtr) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let Some(disk) = self.accounts_disk() else {
+            let mut res = Ok(());
+            self.accounts.for_each_live(|prefix, ptr| {
+                if res.is_ok() {
+                    res = f(prefix, ptr);
+                }
+            });
+            return res;
+        };
+        let ov = self.accounts_overlay.iter().map(|(p, v)| (p.to_be_bytes(), *v)).collect();
+        merge_disk_and_overlay(Some(disk), ov, decode_pack_ptr_bytes, |key, ptr| {
+            if ptr.is_empty() { Ok(()) } else { f(u32::from_be_bytes(*key), ptr) }
+        })
+    }
+
+    /// Exact live account pointer count.
+    pub fn account_ptr_count(&self) -> Result<u64, StoreError> {
+        match self.accounts_disk() {
+            None => Ok(self.accounts.live_count() as u64),
+            disk => overlay_adjusted_count(
+                disk,
+                self.accounts_overlay.iter().map(|(p, v)| (p.to_be_bytes(), *v)),
+            ),
+        }
+    }
+
     pub fn storage_ptr(&self, owner: B256, depth: PackDepth, prefix: u32) -> PackPtr {
         if let Some(entry) = self.storage_overlay.get(&(owner, depth, prefix)) {
             return entry.unwrap_or(PackPtr::EMPTY);
@@ -442,14 +510,14 @@ impl FinalizedSnapshot {
     #[inline]
     pub fn subtree_ptr(&self, key: &SubtreeKey) -> PackPtr {
         match *key {
-            SubtreeKey::Account(prefix) => self.accounts.get(prefix),
+            SubtreeKey::Account(prefix) => self.account_ptr(prefix),
             SubtreeKey::Storage { owner, depth, prefix } => self.storage_ptr(owner, depth, prefix),
         }
     }
 
     pub fn set_subtree_ptr(&mut self, key: SubtreeKey, ptr: PackPtr) {
         match key {
-            SubtreeKey::Account(prefix) => self.accounts.set(prefix, ptr),
+            SubtreeKey::Account(prefix) => self.set_account_ptr(prefix, ptr),
             SubtreeKey::Storage { owner, depth, prefix } => {
                 self.set_storage_ptr(owner, depth, prefix, ptr);
             }

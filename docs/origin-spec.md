@@ -29,7 +29,7 @@ Ranking contracts by **miss density (`misses / byte`)** rather than raw misses g
 - **Finalized-epoch write volume (64-block epoch, ~12.8 min):** mean `39,811` mutated subtrees / `153.6 MiB` raw (`~92 MiB` zstd) → **`0.49 TiB/mo` raw (`~0.30 TiB/mo` zstd)** across **`3,375 PUTs/mo`** ($0 on R2).
 - **Target RAM budget (`~2.2–3.0 GiB` total):**
   - Upper account trie and upper storage tries: on NVMe (sorted node tables rewritten at each checkpoint); RAM holds only the nodes changed since the last checkpoint
-  - Direct pointer index in RAM: `~450–600 MiB`
+  - Pointer index (account, storage, immutable): on NVMe (sorted tables rewritten at each checkpoint); RAM holds only the pointers changed since the last checkpoint
   - Unfinalized layers + 256-block recent-window retention: `~800 MiB–1.2 GiB`
 
 ---
