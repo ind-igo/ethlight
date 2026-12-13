@@ -532,7 +532,9 @@ mod tests {
         assert!(!nvme.is_pinned(owner));
         assert_eq!(nvme.pin_stats(&owner).unwrap().approx_zstd_bytes, 6144);
 
-        // Next `plan_rebalance` sees exact 6 KiB > 4 KiB and no longer loops scheduling `owner`!
+        // Next `plan_rebalance` sees exact 6 KiB > 4 KiB and no longer loops scheduling `owner`,
+        // even after further misses report the stale 1 KiB estimate again.
+        nvme.record_storage_miss(owner, 1024, 11);
         let plan2 = nvme.plan_rebalance(Some(11));
         assert!(plan2.promote.is_empty());
     }
@@ -541,7 +543,7 @@ mod tests {
     fn rebalance_fetches_many_subtrees_in_parallel_and_never_plans_an_oversized_contract() {
         let dir = tempdir().unwrap();
         let mem = Arc::new(MemObjectStore::new());
-        let cfg = test_cfg(1024 * 1024);
+        let cfg = test_cfg(2 * MAX_PROMOTE_BYTES); // the pin budget alone would allow `huge`
         let packs = Arc::new(PackStore::new_sparse(mem.clone(), cfg.clone()));
 
         // 200 subtrees: enough for the parallel path (6 workers).
@@ -567,11 +569,17 @@ mod tests {
         let tiered = TieredBackend::new(nvme.clone(), packs.clone());
         let huge = B256::repeat_byte(0x55);
         for _ in 0..10 {
-            nvme.record_storage_miss(owner, 200 * 64, 10);
             nvme.record_storage_miss(huge, MAX_PROMOTE_BYTES + 1, 10);
         }
+        assert!(
+            nvme.plan_rebalance(Some(10)).promote.is_empty(),
+            "an oversized contract is not planned even as the only candidate"
+        );
+        for _ in 0..10 {
+            nvme.record_storage_miss(owner, 200 * 64, 10);
+        }
         let plan = nvme.plan_rebalance(Some(10));
-        assert_eq!(plan.promote, vec![owner], "the oversized contract is never planned");
+        assert_eq!(plan.promote, vec![owner]);
 
         mem.get_count.store(0, Ordering::SeqCst);
         let rep = tiered.execute_rebalance(&plan, &r1.snapshot).unwrap();

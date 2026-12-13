@@ -2129,9 +2129,9 @@ impl NvmeTier {
     pub fn record_storage_miss(&self, owner: B256, approx_zstd_bytes: u64, block: u64) {
         let mut pin_stats = self.pin_stats.lock();
         let st = pin_stats.entry(owner).or_insert_with(|| PinStats::new(approx_zstd_bytes));
-        if approx_zstd_bytes > 0 {
-            st.approx_zstd_bytes = approx_zstd_bytes;
-        }
+        // Never shrink: a larger size is an exact one that a rebalance measured, and going back
+        // to the estimate would make the planner pick the same oversized contract every epoch.
+        st.approx_zstd_bytes = st.approx_zstd_bytes.max(approx_zstd_bytes);
         PinPlanner::record_miss(st, block, self.config.pin_ewma_half_life_blocks);
     }
 
