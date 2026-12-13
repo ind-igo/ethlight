@@ -67,7 +67,7 @@ export default Alchemy.Stack(
 
     // Zero-open-port Cloudflare Tunnel terminating TLS at Cloudflare Edge -> pod localhost:8546.
     const tunnel = yield* Cloudflare.Tunnel.Tunnel("SepoliaTunnel", {
-      name: LEGACY_NAME,
+      name: SEPOLIA_APP,
       ingress: [
         { hostname: ETHLIGHT_HOST, service: "http://127.0.0.1:8546" },
         { service: "http_status:404" },
@@ -81,37 +81,6 @@ export default Alchemy.Stack(
       type: "CNAME",
       content: Output.map(tunnel.tunnelId, (id) => `${id}.cfargotunnel.com`),
       proxied: true,
-    });
-
-    // Cloudflare Cache Rules: cache extensionless `/v1/*` immutable tiles/headers/code
-    // and `/head/*` light-client responses respecting origin `Cache-Control` ($0/req plain CDN).
-    const zone = Cloudflare.Zone.Zone.lookup({ zoneId: ZONE_ID });
-    yield* Cloudflare.Ruleset.Ruleset("SepoliaCacheRules", {
-      zone,
-      phase: "http_request_cache_settings",
-      description: "Cache immutable ethlight /v1/* tiles and /head/* responses",
-      rules: [
-        {
-          description: "Cache immutable /v1/* tiles, headers, and bytecodes",
-          expression: `(http.host eq "${ETHLIGHT_HOST}" and starts_with(http.request.uri.path, "/v1/"))`,
-          action: "set_cache_settings",
-          actionParameters: {
-            cache: true,
-            edgeTtl: { mode: "respect_origin" },
-            browserTtl: { mode: "respect_origin" },
-          },
-        },
-        {
-          description: "Cache /head/* light-client responses respecting origin Cache-Control",
-          expression: `(http.host eq "${ETHLIGHT_HOST}" and starts_with(http.request.uri.path, "/head/") and http.request.uri.path ne "/head/events")`,
-          action: "set_cache_settings",
-          actionParameters: {
-            cache: true,
-            edgeTtl: { mode: "respect_origin" },
-            browserTtl: { mode: "respect_origin" },
-          },
-        },
-      ],
     });
 
     // Kubernetes workloads on fafo-0 k3s (resolved dynamically from $KUBECONFIG / ~/.kube/config).
@@ -193,7 +162,8 @@ export default Alchemy.Stack(
           labels: { app: SEPOLIA_APP },
         },
         spec: {
-          replicas: 1,
+          // Stopped while the last of the data moves to the new bucket.
+          replicas: 0,
           // Single-writer R2 manifest CAS origin: never run two pods concurrently during rollouts.
           strategy: { type: "Recreate" },
           selector: { matchLabels: { app: SEPOLIA_APP } },
