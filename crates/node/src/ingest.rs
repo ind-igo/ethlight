@@ -3518,6 +3518,20 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 + l.raw_bal.len()
                 + l.raw_header.len()
         };
+        // What the maps and vectors around those node bytes take: slots, paths and hashes.
+        let delta_slots = |d: &crate::trie_upd::TrieDelta| {
+            d.written.capacity() * size_of::<(Nibbles, B256, Bytes)>()
+                + d.deleted.capacity() * size_of::<(Nibbles, B256)>()
+        };
+        let layer_slots = |l: &Arc<BlockLayer>| {
+            l.nodes.capacity() * size_of::<(B256, Bytes)>()
+                + l.transition.as_deref().map_or(0, |t| {
+                    delta_slots(&t.account_delta)
+                        + t.storage_deltas.values().map(delta_slots).sum::<usize>()
+                        + t.storage_deltas.capacity()
+                            * size_of::<(B256, crate::trie_upd::TrieDelta)>()
+                })
+        };
         tracing::info!(
             rss_mib = rss >> 20,
             trimmed_mib = rss_before_trim.saturating_sub(rss) >> 20,
@@ -3534,6 +3548,10 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 view.recent_immutables.values().map(|(_, b)| b.len()).sum::<usize>() >> 20,
             unfinalized_blocks = view.unfinalized.len(),
             unfinalized_mib = view.unfinalized.iter().map(layer_bytes).sum::<usize>() >> 20,
+            unfinalized_nodes = view.unfinalized.iter().map(|l| l.nodes.len()).sum::<usize>(),
+            unfinalized_slots_mib = view.unfinalized.iter().map(layer_slots).sum::<usize>() >> 20,
+            retention_slots_mib =
+                (view.retention.capacity() * size_of::<(B256, (u64, Bytes))>()) >> 20,
             upper_account_overlay = finalized.upper_account.len(),
             upper_storage_overlay = finalized.upper_storage.values().map(|m| m.len()).sum::<usize>(),
             storage_overlay = finalized.storage_overlay.len(),
