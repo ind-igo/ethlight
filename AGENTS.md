@@ -15,3 +15,6 @@ Alchemy, with one command run from a developer machine:
 - fafo-0 is on a private tailnet. Do not connect CI or any other outside service to it.
 - fafo-0 has 7.7 GB of RAM, no swap and other workloads: cap the memory of anything you run there.
 - The bucket and tunnel are still named `ethlight-bal-sepolia` (an R2 bucket cannot be renamed).
+- `edge/alchemy.run.ts` (stack `ethlight`: `merkletile.indigo.foo`, `ethlight-load`, the
+  `ethlight-origin` bucket) is merkletile, the v1 of this project. It is kept: do not treat it as
+  a leftover.
