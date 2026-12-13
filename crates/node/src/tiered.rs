@@ -12,7 +12,7 @@
 //!   and self-heals transparently from authoritative Tier 2 S3.
 
 use crate::codec::{ContractMeta, PackPtr, SubtreeKey};
-use crate::nvme::{NvmeTier, RebalancePlan};
+use crate::nvme::{NvmeTier, RebalancePlan, MAX_PROMOTE_BYTES};
 use crate::packs::{EpochBatch, EpochFlushReport, PackStore};
 use crate::store::{FinalizedBackend, FinalizedSnapshot, ImmutableKind, ObjectStore, StoreError};
 use alloy_primitives::{Bytes, B256};
@@ -198,6 +198,32 @@ impl<S: ObjectStore> TieredBackend<S> {
         Ok(report)
     }
 
+    /// Fetch the blobs of one contract from S3, in parallel once there are enough of them to
+    /// matter: one request at a time would hold up the ingest thread for minutes.
+    fn fetch_ptrs(
+        &self,
+        ptrs: &[(SubtreeKey, PackPtr)],
+    ) -> Result<Vec<(PackPtr, Vec<u8>)>, StoreError> {
+        let workers = (ptrs.len() / 32).clamp(1, 32);
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = ptrs
+                .chunks(ptrs.len().div_ceil(workers).max(1))
+                .map(|part| {
+                    scope.spawn(move || {
+                        part.iter()
+                            .map(|&(_, ptr)| Ok((ptr, self.packs.get_range_by_ptr(ptr)?)))
+                            .collect::<Result<Vec<_>, StoreError>>()
+                    })
+                })
+                .collect();
+            let mut entries = Vec::with_capacity(ptrs.len());
+            for job in jobs {
+                entries.extend(job.join().expect("S3 fetch thread panicked")?);
+            }
+            Ok(entries)
+        })
+    }
+
     /// Execute a Pareto rebalance plan against an explicit [`FinalizedSnapshot`]:
     /// demote evicted contracts from NVMe and promote newly selected contracts
     /// by fetching their active-depth `PackPtr`s from Tier 2 S3.
@@ -223,18 +249,17 @@ impl<S: ObjectStore> TieredBackend<S> {
             if exact_bytes == 0 {
                 continue;
             }
-            // Pre-check exact total byte footprint against remaining pin budget BEFORE
-            // issuing S3 GETs, updating stale `approx_zstd_bytes` if over budget.
-            if exact_bytes > self.nvme.remaining_pin_budget_for(owner) {
+            // Pre-check exact total byte footprint against the promotion size limit and the
+            // remaining pin budget BEFORE issuing S3 GETs, updating stale `approx_zstd_bytes`
+            // if over either.
+            if exact_bytes > MAX_PROMOTE_BYTES
+                || exact_bytes > self.nvme.remaining_pin_budget_for(owner)
+            {
                 self.nvme.update_approx_zstd_bytes(owner, exact_bytes);
                 continue;
             }
 
-            let mut entries: Vec<(PackPtr, Vec<u8>)> = Vec::with_capacity(ptrs.len());
-            for (_key, ptr) in ptrs {
-                let blob = self.packs.get_range_by_ptr(ptr)?;
-                entries.push((ptr, blob));
-            }
+            let entries = self.fetch_ptrs(&ptrs)?;
             if !entries.is_empty() {
                 let stored = self.nvme.pin_contract_ptrs(owner, entries)?;
                 if stored > 0 && self.nvme.is_pinned(owner) {
@@ -510,6 +535,56 @@ mod tests {
         // Next `plan_rebalance` sees exact 6 KiB > 4 KiB and no longer loops scheduling `owner`!
         let plan2 = nvme.plan_rebalance(Some(11));
         assert!(plan2.promote.is_empty());
+    }
+
+    #[test]
+    fn rebalance_fetches_many_subtrees_in_parallel_and_never_plans_an_oversized_contract() {
+        let dir = tempdir().unwrap();
+        let mem = Arc::new(MemObjectStore::new());
+        let cfg = test_cfg(1024 * 1024);
+        let packs = Arc::new(PackStore::new_sparse(mem.clone(), cfg.clone()));
+
+        // 200 subtrees: enough for the parallel path (6 workers).
+        let owner = B256::repeat_byte(0x44);
+        let subtrees: Vec<(SubtreeKey, Vec<u8>)> = (0..200u32)
+            .map(|prefix| {
+                (SubtreeKey::Storage { owner, depth: PackDepth::D2, prefix }, vec![prefix as u8; 64])
+            })
+            .collect();
+        let r1 = packs
+            .flush_epoch(EpochBatch {
+                finalized_number: 10,
+                subtrees: subtrees.clone(),
+                contract_meta_updates: vec![(
+                    owner,
+                    Some(ContractMeta::new(PackDepth::D2, 200, 200 * 64)),
+                )],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let nvme = Arc::new(NvmeTier::open(dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap());
+        let tiered = TieredBackend::new(nvme.clone(), packs.clone());
+        let huge = B256::repeat_byte(0x55);
+        for _ in 0..10 {
+            nvme.record_storage_miss(owner, 200 * 64, 10);
+            nvme.record_storage_miss(huge, MAX_PROMOTE_BYTES + 1, 10);
+        }
+        let plan = nvme.plan_rebalance(Some(10));
+        assert_eq!(plan.promote, vec![owner], "the oversized contract is never planned");
+
+        mem.get_count.store(0, Ordering::SeqCst);
+        let rep = tiered.execute_rebalance(&plan, &r1.snapshot).unwrap();
+        assert_eq!(mem.get_count.load(Ordering::SeqCst), 200);
+        assert_eq!(rep.promoted, vec![owner]);
+        assert_eq!(rep.bytes_pinned, 200 * 64);
+
+        // Every blob landed under its own pointer: reads are served locally, byte for byte.
+        mem.get_count.store(0, Ordering::SeqCst);
+        for (key, blob) in &subtrees {
+            assert_eq!(tiered.get_subtree_zstd(key, None).unwrap().as_ref(), Some(blob));
+        }
+        assert_eq!(mem.get_count.load(Ordering::SeqCst), 0);
     }
 
     #[test]

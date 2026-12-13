@@ -1516,6 +1516,14 @@ pub struct RebalancePlan {
 /// (`docs/origin-spec.md` §5.2, §9).
 pub struct PinPlanner;
 
+/// Largest contract a rebalance promotes.
+///
+/// shortcut: a promotion downloads the whole contract into memory on the ingest thread, which
+/// stops the node following the chain meanwhile, so only small contracts are promoted; larger
+/// ones are still cached subtree by subtree as they are read. To pin large contracts, move
+/// promotion to a background thread that streams blobs to disk.
+pub const MAX_PROMOTE_BYTES: u64 = 32 * 1024 * 1024;
+
 impl PinPlanner {
     /// Decay `stats.ewma_misses` forward from `stats.ewma_last_block` to `block`
     /// using `decay = 0.5_f64.powf(delta_blocks / half_life)`.
@@ -1581,6 +1589,7 @@ impl PinPlanner {
         used_pin_bytes: u64,
     ) -> RebalancePlan {
         let budget_bytes = gib_to_bytes(cfg.pin_budget_gib);
+        let max_promote_bytes = budget_bytes.min(MAX_PROMOTE_BYTES);
 
         // Gather currently pinned contracts sorted ascending by score (lowest first).
         let mut pinned: Vec<(B256, PinStats)> =
@@ -1619,7 +1628,7 @@ impl PinPlanner {
             .filter(|(_, s)| {
                 !s.pinned
                     && s.ewma_misses >= cfg.pin_promote_min_misses
-                    && s.approx_zstd_bytes <= budget_bytes
+                    && s.approx_zstd_bytes <= max_promote_bytes
                     && s.pin_score() > 0.0
                     && s.pin_score().is_finite()
             })
