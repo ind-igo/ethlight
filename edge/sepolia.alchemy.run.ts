@@ -83,6 +83,38 @@ export default Alchemy.Stack(
       proxied: true,
     });
 
+    // Cloudflare Cache Rules: cache extensionless `/v1/*` immutable tiles/headers/code
+    // and `/head/*` light-client responses respecting origin `Cache-Control` ($0/req plain CDN).
+    const zone = Cloudflare.Zone.Zone.lookup({ zoneId: ZONE_ID });
+    yield* Cloudflare.Ruleset.Ruleset("SepoliaCacheRules", {
+      name: `${SEPOLIA_APP}-cache`,
+      zone,
+      phase: "http_request_cache_settings",
+      description: "Cache immutable ethlight /v1/* tiles and /head/* responses",
+      rules: [
+        {
+          description: "Cache immutable /v1/* tiles, headers, and bytecodes",
+          expression: `(http.host eq "${ETHLIGHT_HOST}" and starts_with(http.request.uri.path, "/v1/"))`,
+          action: "set_cache_settings",
+          actionParameters: {
+            cache: true,
+            edgeTtl: { mode: "respect_origin" },
+            browserTtl: { mode: "respect_origin" },
+          },
+        },
+        {
+          description: "Cache /head/* light-client responses respecting origin Cache-Control",
+          expression: `(http.host eq "${ETHLIGHT_HOST}" and starts_with(http.request.uri.path, "/head/") and http.request.uri.path ne "/head/events")`,
+          action: "set_cache_settings",
+          actionParameters: {
+            cache: true,
+            edgeTtl: { mode: "respect_origin" },
+            browserTtl: { mode: "respect_origin" },
+          },
+        },
+      ],
+    });
+
     // Kubernetes workloads on fafo-0 k3s (resolved dynamically from $KUBECONFIG / ~/.kube/config).
     const cluster = Kubernetes.KubeConfig({ architecture: "amd64" });
 
@@ -115,8 +147,7 @@ export default Alchemy.Stack(
       },
     });
 
-    // Not used by the pod yet: it still reads the hand-made Secret `ethlight-s3`.
-    yield* Kubernetes.Manifest("SepoliaS3Secret", {
+    const s3Secret = yield* Kubernetes.Manifest("SepoliaS3Secret", {
       cluster,
       manifest: {
         apiVersion: "v1",
@@ -162,8 +193,7 @@ export default Alchemy.Stack(
           labels: { app: SEPOLIA_APP },
         },
         spec: {
-          // Stopped while the last of the data moves to the new bucket.
-          replicas: 0,
+          replicas: 1,
           // Single-writer R2 manifest CAS origin: never run two pods concurrently during rollouts.
           strategy: { type: "Recreate" },
           selector: { matchLabels: { app: SEPOLIA_APP } },
@@ -198,8 +228,7 @@ export default Alchemy.Stack(
                     "/var/lib/ethlight",
                   ],
                   ports: [{ name: "http", containerPort: 8546, protocol: "TCP" }],
-                  // Bucket-scoped R2 credentials stored out-of-band in k8s Secret `ethlight-s3`.
-                  envFrom: [{ secretRef: { name: "ethlight-s3" } }],
+                  envFrom: [{ secretRef: { name: s3Secret.name } }],
                   env: [
                     { name: "RUST_LOG", value: "info,ethlight=info" },
                     { name: "ETHLIGHT_LOG_FORMAT", value: "json" },
