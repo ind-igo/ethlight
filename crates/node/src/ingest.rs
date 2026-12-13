@@ -1529,6 +1529,75 @@ fn heap_stats() -> (usize, usize, usize) {
     (0, 0, 0)
 }
 
+/// The system allocator, counting live allocations by size so a memory report can say which
+/// sizes hold the heap. Class `k` holds sizes below `2^k` bytes. The binary installs it.
+pub struct SizeCountingAlloc;
+
+static LIVE_BYTES: [AtomicUsize; 40] = [const { AtomicUsize::new(0) }; 40];
+static LIVE_COUNT: [AtomicUsize; 40] = [const { AtomicUsize::new(0) }; 40];
+
+fn size_class(size: usize) -> usize {
+    ((usize::BITS - size.leading_zeros()) as usize).min(LIVE_BYTES.len() - 1)
+}
+
+fn count_alloc(size: usize) {
+    LIVE_BYTES[size_class(size)].fetch_add(size, Ordering::Relaxed);
+    LIVE_COUNT[size_class(size)].fetch_add(1, Ordering::Relaxed);
+}
+
+fn count_free(size: usize) {
+    LIVE_BYTES[size_class(size)].fetch_sub(size, Ordering::Relaxed);
+    LIVE_COUNT[size_class(size)].fetch_sub(1, Ordering::Relaxed);
+}
+
+// SAFETY: every call is passed straight to `System`; the counters never touch the memory.
+unsafe impl std::alloc::GlobalAlloc for SizeCountingAlloc {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(layout) };
+        if !p.is_null() {
+            count_alloc(layout.size());
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            count_alloc(layout.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: std::alloc::Layout) {
+        count_free(layout.size());
+        unsafe { std::alloc::System.dealloc(p, layout) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        let q = unsafe { std::alloc::System.realloc(p, layout, new_size) };
+        if !q.is_null() {
+            count_free(layout.size());
+            count_alloc(new_size);
+        }
+        q
+    }
+}
+
+/// Live heap by allocation size, largest share first: `<size limit>:<MiB>x<allocations>`,
+/// leaving out sizes that hold under 8 MiB. Empty unless [`SizeCountingAlloc`] is installed.
+fn heap_by_size() -> String {
+    let mut classes: Vec<(usize, usize, usize)> = (0..LIVE_BYTES.len())
+        .map(|k| (LIVE_BYTES[k].load(Ordering::Relaxed), k, LIVE_COUNT[k].load(Ordering::Relaxed)))
+        .filter(|&(bytes, ..)| bytes as isize >= 8 << 20)
+        .collect();
+    classes.sort_unstable_by_key(|&c| std::cmp::Reverse(c));
+    let label = |k: usize| match k {
+        0..=9 => format!("{}B", 1usize << k),
+        10..=19 => format!("{}K", 1usize << (k - 10)),
+        _ => format!("{}M", 1usize << (k - 20)),
+    };
+    let parts: Vec<String> =
+        classes.iter().map(|&(bytes, k, n)| format!("{}:{}x{n}", label(k), bytes >> 20)).collect();
+    parts.join(" ")
+}
+
 /// Coalesced per-trie path delta across blocks `F+1..=F+k`.
 #[derive(Default)]
 struct FoldedTrieDelta {
@@ -3558,6 +3627,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             immutables_overlay = finalized.immutables_overlay.len(),
             accounts_overlay = finalized.accounts_overlay.len(),
             split_contracts = finalized.split_contracts.len(),
+            heap_by_size = heap_by_size(),
             "memory after flush"
         );
     }
@@ -4368,6 +4438,34 @@ fn parse_finalized_slot(json: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_counting_alloc_tracks_live_bytes_by_size_class() {
+        use std::alloc::{GlobalAlloc, Layout};
+        assert_eq!((size_class(0), size_class(1), size_class(1023), size_class(1024)), (0, 1, 10, 11));
+        assert_eq!(size_class(usize::MAX), LIVE_BYTES.len() - 1);
+
+        // The test binary does not install the allocator, so only this test moves the counters.
+        let (small, big) = (5usize << 20, 9usize << 20);
+        let live = |size: usize| {
+            let k = size_class(size);
+            (LIVE_BYTES[k].load(Ordering::Relaxed), LIVE_COUNT[k].load(Ordering::Relaxed))
+        };
+        let a = SizeCountingAlloc;
+        let layout = Layout::from_size_align(small, 8).unwrap();
+        // SAFETY: the block is allocated, grown and freed with matching layouts.
+        unsafe {
+            let p = a.alloc(layout);
+            assert!(!p.is_null());
+            assert_eq!(live(small), (small, 1));
+            let q = a.realloc(p, layout, big);
+            assert!(!q.is_null());
+            assert_eq!((live(small), live(big)), ((0, 0), (big, 1)));
+            assert_eq!(heap_by_size(), "16M:9x1");
+            a.dealloc(q, Layout::from_size_align(big, 8).unwrap());
+        }
+        assert_eq!((live(small), live(big)), ((0, 0), (0, 0)));
+    }
     use crate::nvme::NvmeTier;
     use crate::packs::PackStore;
     use crate::store::MemObjectStore;

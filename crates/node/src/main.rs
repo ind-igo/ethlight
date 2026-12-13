@@ -24,6 +24,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CHECKPOINT_FILENAME: &str = "beacon_checkpoint.txt";
 
+#[global_allocator]
+static ALLOC: ethlight::ingest::SizeCountingAlloc = ethlight::ingest::SizeCountingAlloc;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "ethlight",
