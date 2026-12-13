@@ -932,7 +932,9 @@ fn decode_node(raw: &[u8]) -> Result<TrieNode, TrieError> {
 }
 
 fn encode_node(node: &TrieNode) -> Vec<u8> {
-    let mut out = Vec::new();
+    // Sized exactly: a vector grown by doubling keeps up to twice the node's bytes for as long
+    // as the node is held.
+    let mut out = Vec::with_capacity(node.length());
     node.encode(&mut out);
     out
 }
@@ -952,6 +954,19 @@ mod tests {
     use alloy_eip7928::{BalanceChange, BlockAccessIndex, CodeChange, NonceChange, SlotChanges, StorageChange};
     use alloy_trie::{proof::ProofRetainer, HashBuilder};
     use ethlight_tile::{build, read as tile_read, Cache, Outcome, Ref, Source, SourceError, MAX_TILE};
+
+    #[test]
+    fn encode_node_allocates_exactly_the_node_length() {
+        let leaf = TrieNode::Leaf(LeafNode::new(Nibbles::from_nibbles([1u8; 60]), vec![7u8; 70]));
+        // Nine children encode to 308 bytes, which a doubling vector would hold in 576.
+        let children = (0..9u8).map(|i| RlpNode::word_rlp(&B256::repeat_byte(i))).collect();
+        let branch = TrieNode::Branch(BranchNode::new(children, TrieMask::new(0x01ff)));
+        for node in [leaf, branch] {
+            let raw = encode_node(&node);
+            assert_eq!(raw.capacity(), raw.len());
+            assert_eq!(decode_node(&raw).unwrap(), node);
+        }
+    }
 
     /// Reference in-memory trie store keyed by `(path, hash)` (and also by `path`
     /// to verify zero orphan nodes remain after deletions!).

@@ -3087,21 +3087,25 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
 
         // 2. Sync execution chain from beacon selected tip back to a known ancestor.
         let selected = self.head.selected();
-        let view = self.state.snapshot();
-        if selected.el_hash != view.tip_hash {
-            if is_known_in_view(&view, selected.el_hash) {
-                if !speculative_suffix_still_valid(&view, selected) {
-                    self.ensure_not_behind_pending_finalized(&view, selected.el_hash)?;
-                    report.reorged_blocks = self.state.reorg_to(selected.el_hash)?;
-                }
-            } else {
-                let catchup = self.sync_to_selected(&view, selected)?;
-                report.applied_blocks += catchup.applied_blocks;
-                report.reorged_blocks += catchup.reorged_blocks;
-                if catchup.last_flush.is_some() {
-                    report.epoch_flushed = catchup.last_flush;
-                    report.rebalance = catchup.last_rebalance;
-                    report.finality_advanced = true;
+        {
+            // Scoped so the view is gone before the flush in step 4: a view held across a flush
+            // keeps alive the blocks and retained nodes that the flush releases.
+            let view = self.state.snapshot();
+            if selected.el_hash != view.tip_hash {
+                if is_known_in_view(&view, selected.el_hash) {
+                    if !speculative_suffix_still_valid(&view, selected) {
+                        self.ensure_not_behind_pending_finalized(&view, selected.el_hash)?;
+                        report.reorged_blocks = self.state.reorg_to(selected.el_hash)?;
+                    }
+                } else {
+                    let catchup = self.sync_to_selected(view, selected)?;
+                    report.applied_blocks += catchup.applied_blocks;
+                    report.reorged_blocks += catchup.reorged_blocks;
+                    if catchup.last_flush.is_some() {
+                        report.epoch_flushed = catchup.last_flush;
+                        report.rebalance = catchup.last_rebalance;
+                        report.finality_advanced = true;
+                    }
                 }
             }
         }
@@ -3169,7 +3173,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
     ///   and replays in bounded batches while incrementally flushing finalized epochs.
     fn sync_to_selected(
         &mut self,
-        view: &ReadView,
+        view: Arc<ReadView>,
         target: ExecutionRef,
     ) -> Result<ForwardCatchupReport, IngestError> {
         let skip_fast_walk = self.last_applied_slot > 0
@@ -3188,7 +3192,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             let next_beacon_root = verified.parent_beacon_block_root;
             fast_desc.push(verified);
 
-            if is_known_in_view(view, parent_el_hash) {
+            if is_known_in_view(&view, parent_el_hash) {
                 fast_desc.reverse();
                 let applied = self.apply_chain_to_tip(&fast_desc)?;
                 return Ok(ForwardCatchupReport {
@@ -3222,7 +3226,7 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             .into_iter()
             .map(LightBlockMeta::from_verified)
             .collect();
-        let (anchor, chain_asc) = self.authenticate_catchup_chain(view, target, seed_desc)?;
+        let (anchor, chain_asc) = self.authenticate_catchup_chain(&view, target, seed_desc)?;
         let finalized_idx = chain_asc.iter().position(|m| m.el_hash == fin_el_hash);
         tracing::info!(
             blocks = chain_asc.len(),
@@ -3233,9 +3237,12 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
 
         let mut out = ForwardCatchupReport::default();
         if anchor != view.tip_hash {
-            self.ensure_not_behind_pending_finalized(view, anchor)?;
+            self.ensure_not_behind_pending_finalized(&view, anchor)?;
             out.reorged_blocks = self.state.reorg_to(anchor)?;
         }
+        // The replay below flushes epochs; holding the starting view across it would keep every
+        // block and retained node those flushes release alive until the catch-up ends.
+        drop(view);
 
         let mut global_idx = 0usize;
         for batch in chain_asc.chunks(CATCHUP_REPLAY_BATCH) {
