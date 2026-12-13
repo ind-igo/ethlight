@@ -1,6 +1,6 @@
 // Infrastructure for the live `ethlight` Sepolia origin:
 //   Cloudflare:
-//     - Private R2 bucket for finalized pack files & checkpoints, and an API token scoped to it
+//     - Private R2 bucket for finalized pack files & checkpoints
 //     - Cloudflare Tunnel forwarding `ethlight-sepolia.indigo.foo` -> `http://127.0.0.1:8546`
 //       (keeps `fafo-0` UFW 100% closed / Tailscale-only, zero public ports exposed)
 //     - Proxied CNAME record (`ethlight-sepolia.indigo.foo` -> `<tunnelId>.cfargotunnel.com`)
@@ -12,7 +12,7 @@
 //     - Deployment `ethlight-sepolia` (single-writer `replicas: 1`, `Recreate` strategy,
 //       `ethlight` + `cloudflared` sidecar sharing localhost, hostPath NVMe state at
 //       `/home/indigo/state/ethlight-sepolia`)
-//     - Secret `ethlight-sepolia-s3` (the bucket's S3 credentials, derived from the API token)
+//     - Secret `ethlight-sepolia-s3` (the bucket's S3 credentials, read from `edge/.env`)
 //
 // Deploy: `scripts/deploy-sepolia.sh` (builds the image on fafo-0, then `alchemy deploy`).
 // Never change the live deployment any other way; see AGENTS.md.
@@ -20,10 +20,9 @@ import * as Alchemy from "alchemy";
 import * as Output from "alchemy/Output";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Kubernetes from "@alchemy.run/kubernetes";
-import { sha256 } from "alchemy/Util/sha256";
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Redacted from "effect/Redacted";
 
 const ZONE = "indigo.foo";
 const ZONE_ID = "1e180675d82830609be196cf4504da2b";
@@ -55,22 +54,11 @@ export default Alchemy.Stack(
     });
     yield* Cloudflare.R2.Bucket("SepoliaBucket", { name: LEGACY_NAME });
 
-    // The node's S3 credentials: an API token that reaches only the bucket's objects
-    // (access key id = token id, secret = SHA-256 of the token value).
-    const r2Bucket = (name: string) => `com.cloudflare.edge.r2.bucket.${accountId}_default_${name}`;
-    const s3Token = yield* Cloudflare.ApiToken.AccountApiToken("SepoliaS3Token", {
-      name: `${SEPOLIA_APP}-s3`,
-      policies: [
-        {
-          effect: "allow",
-          permissionGroups: [
-            "Workers R2 Storage Bucket Item Read",
-            "Workers R2 Storage Bucket Item Write",
-          ],
-          resources: { [r2Bucket(SEPOLIA_APP)]: "*", [r2Bucket(LEGACY_NAME)]: "*" },
-        },
-      ],
-    });
+    // The node's S3 credentials, from `edge/.env`: the key pair of the API token
+    // `ethlight-sepolia-s3`, which reaches only the bucket's objects. It is made by hand with
+    // `cf accounts tokens create`: the Alchemy login is not allowed to create API tokens.
+    const s3AccessKeyId = yield* Config.Redacted("SEPOLIA_S3_ACCESS_KEY_ID");
+    const s3SecretAccessKey = yield* Config.Redacted("SEPOLIA_S3_SECRET_ACCESS_KEY");
     const endpoint = Output.map(bucket.jurisdiction, (j) =>
       j === "default"
         ? `https://${accountId}.r2.cloudflarestorage.com`
@@ -99,7 +87,6 @@ export default Alchemy.Stack(
     // and `/head/*` light-client responses respecting origin `Cache-Control` ($0/req plain CDN).
     const zone = Cloudflare.Zone.Zone.lookup({ zoneId: ZONE_ID });
     yield* Cloudflare.Ruleset.Ruleset("SepoliaCacheRules", {
-      name: `${SEPOLIA_APP}-cache`,
       zone,
       phase: "http_request_cache_settings",
       description: "Cache immutable ethlight /v1/* tiles and /head/* responses",
@@ -168,10 +155,8 @@ export default Alchemy.Stack(
         metadata: { name: `${SEPOLIA_APP}-s3`, namespace: ns.name },
         type: "Opaque",
         stringData: {
-          AWS_ACCESS_KEY_ID: s3Token.tokenId,
-          AWS_SECRET_ACCESS_KEY: Output.mapEffect((value: Redacted.Redacted<string>) =>
-            Effect.map(sha256(Redacted.value(value)), Redacted.make),
-          )(s3Token.value),
+          AWS_ACCESS_KEY_ID: s3AccessKeyId,
+          AWS_SECRET_ACCESS_KEY: s3SecretAccessKey,
           ETHLIGHT_S3_BUCKET: bucket.bucketName,
           ETHLIGHT_S3_ENDPOINT: endpoint,
           ETHLIGHT_S3_REGION: "auto",
