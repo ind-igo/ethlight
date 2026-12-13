@@ -800,6 +800,9 @@ impl<B: FinalizedBackend> NodeState<B> {
         // 3. Prune expired retention entries (`expiry < new_finalized_number`).
         let before_prune = new_retention.len();
         new_retention.retain(|_, (exp, _)| *exp >= new_finalized_number);
+        // A map never gives its table back on its own: one large batch would otherwise leave
+        // every later copy of the map at that size.
+        new_retention.shrink_to_fit();
         let pruned_nodes = before_prune - new_retention.len();
 
         // 4. Retain recent finalized immutable blobs (headers, BALs, bytecodes) in RAM
@@ -1781,6 +1784,7 @@ mod tests {
         assert_eq!(adv2.finalized_number, 23);
         assert!(adv2.pruned_nodes > 0);
         assert!(state.snapshot().retention.is_empty());
+        assert_eq!(state.snapshot().retention.capacity(), 0, "the pruned table is given back");
 
         let src2 = state.tile_source(None);
         assert!(matches!(
