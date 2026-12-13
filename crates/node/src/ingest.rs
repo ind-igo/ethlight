@@ -1499,6 +1499,36 @@ fn release_freed_memory() {
     }
 }
 
+/// glibc's view of the heap, in bytes: `(in use, free but still held, in separate mappings)`.
+/// With RSS it tells live data from memory the allocator is only holding on to.
+/// It covers the main arena only; zeros on other platforms.
+fn heap_stats() -> (usize, usize, usize) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        #[repr(C)]
+        struct MallInfo2 {
+            arena: usize,
+            ordblks: usize,
+            smblks: usize,
+            hblks: usize,
+            hblkhd: usize,
+            usmblks: usize,
+            fsmblks: usize,
+            uordblks: usize,
+            fordblks: usize,
+            keepcost: usize,
+        }
+        unsafe extern "C" {
+            fn mallinfo2() -> MallInfo2;
+        }
+        // SAFETY: `mallinfo2` takes no arguments and returns a plain struct by value.
+        let info = unsafe { mallinfo2() };
+        (info.uordblks, info.fordblks, info.hblkhd)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    (0, 0, 0)
+}
+
 /// Coalesced per-trie path delta across blocks `F+1..=F+k`.
 #[derive(Default)]
 struct FoldedTrieDelta {
@@ -3479,6 +3509,8 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         let rss_before_trim = crate::state::current_rss_bytes();
         release_freed_memory();
         let rss = crate::state::current_rss_bytes();
+        let (heap_used, heap_free, heap_mmapped) = heap_stats();
+        let nvme = self.backend.nvme().stats();
         let view = self.state.snapshot();
         let finalized = &view.finalized;
         let layer_bytes = |l: &Arc<BlockLayer>| {
@@ -3489,6 +3521,13 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         tracing::info!(
             rss_mib = rss >> 20,
             trimmed_mib = rss_before_trim.saturating_sub(rss) >> 20,
+            heap_used_mib = heap_used >> 20,
+            heap_free_mib = heap_free >> 20,
+            heap_mmapped_mib = heap_mmapped >> 20,
+            acct_cache_entries = nvme.acct_lru_entries,
+            storage_cache_entries = nvme.cold_stor_lru_entries,
+            pinned_contracts = nvme.pinned_contracts,
+            pinned_mib = nvme.pinned_bytes >> 20,
             retention_nodes = view.retention.len(),
             retention_mib = view.retention.values().map(|(_, b)| b.len()).sum::<usize>() >> 20,
             recent_immutables_mib =
@@ -3499,6 +3538,8 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
             upper_storage_overlay = finalized.upper_storage.values().map(|m| m.len()).sum::<usize>(),
             storage_overlay = finalized.storage_overlay.len(),
             immutables_overlay = finalized.immutables_overlay.len(),
+            accounts_overlay = finalized.accounts_overlay.len(),
+            split_contracts = finalized.split_contracts.len(),
             "memory after flush"
         );
     }
