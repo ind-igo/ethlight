@@ -33,9 +33,6 @@ const SEPOLIA_APP = "ethlight-sepolia";
 // The deploy script tags each image with its commit, so a new build changes the Deployment
 // and rolls the pod.
 const SEPOLIA_IMAGE = `localhost/ethlight:${process.env.ETHLIGHT_IMAGE_TAG ?? "sepolia"}`;
-// The bucket and tunnel from before the `ethlight-bal` -> `ethlight` rename. The bucket is being
-// copied into `SEPOLIA_APP` (an R2 bucket cannot be renamed); both go once the node has moved.
-const LEGACY_NAME = "ethlight-bal-sepolia";
 const CLOUDFLARED_IMAGE = "cloudflare/cloudflared:2026.11.2";
 
 export default Alchemy.Stack(
@@ -52,7 +49,6 @@ export default Alchemy.Stack(
       name: SEPOLIA_APP,
       locationHint: "apac",
     });
-    yield* Cloudflare.R2.Bucket("SepoliaBucket", { name: LEGACY_NAME });
 
     // The node's S3 credentials, from `edge/.env`: the key pair of the API token
     // `ethlight-sepolia-s3`, which reaches only the bucket's objects. It is made by hand with

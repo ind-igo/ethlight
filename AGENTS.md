@@ -14,7 +14,9 @@ Alchemy, with one command run from a developer machine:
 - The script deploys the committed `HEAD`, so commit first.
 - fafo-0 is on a private tailnet. Do not connect CI or any other outside service to it.
 - fafo-0 has 7.7 GB of RAM, no swap and other workloads: cap the memory of anything you run there.
-- The bucket and tunnel are still named `ethlight-bal-sepolia` (an R2 bucket cannot be renamed).
+- The node's S3 key pair is read from `edge/.env` (git-ignored) at deploy time. It belongs to the
+  API token `ethlight-sepolia-s3`, which reaches only the `ethlight-sepolia` bucket and was made
+  with `cf accounts tokens create`: the Alchemy login cannot create API tokens.
 - `edge/alchemy.run.ts` (stack `ethlight`: `merkletile.indigo.foo`, `ethlight-load`, the
   `ethlight-origin` bucket) is merkletile, the v1 of this project. It is kept: do not treat it as
   a leftover.
