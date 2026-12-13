@@ -1,6 +1,6 @@
 // Infrastructure for the live `ethlight` Sepolia origin:
 //   Cloudflare:
-//     - Private R2 bucket for finalized pack files & checkpoints
+//     - Private R2 bucket for finalized pack files & checkpoints, and an API token scoped to it
 //     - Cloudflare Tunnel forwarding `ethlight-sepolia.indigo.foo` -> `http://127.0.0.1:8546`
 //       (keeps `fafo-0` UFW 100% closed / Tailscale-only, zero public ports exposed)
 //     - Proxied CNAME record (`ethlight-sepolia.indigo.foo` -> `<tunnelId>.cfargotunnel.com`)
@@ -11,7 +11,8 @@
 //     - Service `ethlight-sepolia` (`ClusterIP` on port 8546)
 //     - Deployment `ethlight-sepolia` (single-writer `replicas: 1`, `Recreate` strategy,
 //       `ethlight` + `cloudflared` sidecar sharing localhost, hostPath NVMe state at
-//       `/home/indigo/state/ethlight-sepolia`, S3 creds from pre-created Secret `ethlight-s3`)
+//       `/home/indigo/state/ethlight-sepolia`)
+//     - Secret `ethlight-sepolia-s3` (the bucket's S3 credentials, derived from the API token)
 //
 // Deploy: `scripts/deploy-sepolia.sh` (builds the image on fafo-0, then `alchemy deploy`).
 // Never change the live deployment any other way; see AGENTS.md.
@@ -19,8 +20,10 @@ import * as Alchemy from "alchemy";
 import * as Output from "alchemy/Output";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as Kubernetes from "@alchemy.run/kubernetes";
+import { sha256 } from "alchemy/Util/sha256";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 
 const ZONE = "indigo.foo";
 const ZONE_ID = "1e180675d82830609be196cf4504da2b";
@@ -31,10 +34,9 @@ const SEPOLIA_APP = "ethlight-sepolia";
 // The deploy script tags each image with its commit, so a new build changes the Deployment
 // and rolls the pod.
 const SEPOLIA_IMAGE = `localhost/ethlight:${process.env.ETHLIGHT_IMAGE_TAG ?? "sepolia"}`;
-// The bucket and tunnel were created before the `ethlight-bal` -> `ethlight` rename and keep
-// their names: an R2 bucket cannot be renamed.
+// The bucket and tunnel from before the `ethlight-bal` -> `ethlight` rename. The bucket is being
+// copied into `SEPOLIA_APP` (an R2 bucket cannot be renamed); both go once the node has moved.
 const LEGACY_NAME = "ethlight-bal-sepolia";
-const SEPOLIA_BUCKET = process.env.ETHLIGHT_S3_BUCKET ?? LEGACY_NAME;
 const CLOUDFLARED_IMAGE = "cloudflare/cloudflared:2026.11.2";
 
 export default Alchemy.Stack(
@@ -47,9 +49,33 @@ export default Alchemy.Stack(
     const { accountId } = yield* yield* Cloudflare.CloudflareEnvironment;
 
     // Durable Tier-2 pack store for finalized state & checkpoints (private; S3 SigV4 only).
-    const bucket = yield* Cloudflare.R2.Bucket("SepoliaBucket", {
-      name: SEPOLIA_BUCKET,
+    const bucket = yield* Cloudflare.R2.Bucket("SepoliaPacks", {
+      name: SEPOLIA_APP,
+      locationHint: "apac",
     });
+    yield* Cloudflare.R2.Bucket("SepoliaBucket", { name: LEGACY_NAME });
+
+    // The node's S3 credentials: an API token that reaches only the bucket's objects
+    // (access key id = token id, secret = SHA-256 of the token value).
+    const r2Bucket = (name: string) => `com.cloudflare.edge.r2.bucket.${accountId}_default_${name}`;
+    const s3Token = yield* Cloudflare.ApiToken.AccountApiToken("SepoliaS3Token", {
+      name: `${SEPOLIA_APP}-s3`,
+      policies: [
+        {
+          effect: "allow",
+          permissionGroups: [
+            "Workers R2 Storage Bucket Item Read",
+            "Workers R2 Storage Bucket Item Write",
+          ],
+          resources: { [r2Bucket(SEPOLIA_APP)]: "*", [r2Bucket(LEGACY_NAME)]: "*" },
+        },
+      ],
+    });
+    const endpoint = Output.map(bucket.jurisdiction, (j) =>
+      j === "default"
+        ? `https://${accountId}.r2.cloudflarestorage.com`
+        : `https://${accountId}.${j}.r2.cloudflarestorage.com`,
+    );
 
     // Zero-open-port Cloudflare Tunnel terminating TLS at Cloudflare Edge -> pod localhost:8546.
     const tunnel = yield* Cloudflare.Tunnel.Tunnel("SepoliaTunnel", {
@@ -73,6 +99,7 @@ export default Alchemy.Stack(
     // and `/head/*` light-client responses respecting origin `Cache-Control` ($0/req plain CDN).
     const zone = Cloudflare.Zone.Zone.lookup({ zoneId: ZONE_ID });
     yield* Cloudflare.Ruleset.Ruleset("SepoliaCacheRules", {
+      name: `${SEPOLIA_APP}-cache`,
       zone,
       phase: "http_request_cache_settings",
       description: "Cache immutable ethlight /v1/* tiles and /head/* responses",
@@ -128,6 +155,26 @@ export default Alchemy.Stack(
         type: "Opaque",
         stringData: {
           TUNNEL_TOKEN: tunnel.token,
+        },
+      },
+    });
+
+    // Not used by the pod yet: it still reads the hand-made Secret `ethlight-s3`.
+    yield* Kubernetes.Manifest("SepoliaS3Secret", {
+      cluster,
+      manifest: {
+        apiVersion: "v1",
+        kind: "Secret",
+        metadata: { name: `${SEPOLIA_APP}-s3`, namespace: ns.name },
+        type: "Opaque",
+        stringData: {
+          AWS_ACCESS_KEY_ID: s3Token.tokenId,
+          AWS_SECRET_ACCESS_KEY: Output.mapEffect((value: Redacted.Redacted<string>) =>
+            Effect.map(sha256(Redacted.value(value)), Redacted.make),
+          )(s3Token.value),
+          ETHLIGHT_S3_BUCKET: bucket.bucketName,
+          ETHLIGHT_S3_ENDPOINT: endpoint,
+          ETHLIGHT_S3_REGION: "auto",
         },
       },
     });
@@ -251,12 +298,6 @@ export default Alchemy.Stack(
         },
       },
     });
-
-    const endpoint = Output.map(bucket.jurisdiction, (j) =>
-      j === "default"
-        ? `https://${accountId}.r2.cloudflarestorage.com`
-        : `https://${accountId}.${j}.r2.cloudflarestorage.com`,
-    );
 
     return {
       host: `https://${ETHLIGHT_HOST}`,
