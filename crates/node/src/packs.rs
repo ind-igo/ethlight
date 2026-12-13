@@ -2954,6 +2954,21 @@ impl<S: ObjectStore> PackStore<S> {
             }
         }
 
+        // Step 8: Delete the checkpoint this flush superseded (best-effort). Recovery only ever
+        // reads the manifest's latest checkpoint, and each one is several GiB.
+        // shortcut: a crash between the manifest commit and this delete leaves that one
+        // checkpoint in the bucket for good; sweep `checkpoints/` on recovery if that adds up.
+        if let (Some(_), Some(old)) = (checkpoint_seq, prev_manifest.latest_checkpoint_seq) {
+            match self.store.delete_object(&checkpoint_key(old)) {
+                Ok(()) | Err(StoreError::NotFound(_)) => {}
+                Err(e) => tracing::warn!(
+                    checkpoint_seq = old,
+                    error = %e,
+                    "could not delete the superseded checkpoint; it stays in the bucket"
+                ),
+            }
+        }
+
         Ok(EpochFlushReport {
             manifest_seq: final_seq,
             mutable_pack_id,
@@ -3590,6 +3605,43 @@ mod tests {
         let recovered = PackStore::recover_sparse(mem, cfg).unwrap();
         assert_eq!(recovered.manifest().seq, 2);
         assert_eq!(recovered.get_subtree_zstd(&k1).unwrap().unwrap(), b2);
+    }
+
+    #[test]
+    fn a_new_checkpoint_deletes_the_one_it_supersedes() {
+        let mem = Arc::new(MemObjectStore::new());
+        let mut cfg = test_config();
+        cfg.packs.checkpoint_every_epochs = 2;
+        let writer = PackStore::new_sparse(mem.clone(), cfg.clone());
+        let key = SubtreeKey::Account(7);
+        let checkpoints = || -> Vec<String> {
+            let mut keys: Vec<String> =
+                mem.keys().into_iter().filter(|k| k.starts_with("checkpoints/")).collect();
+            keys.sort();
+            keys
+        };
+
+        let mut last = Vec::new();
+        for epoch in 1..=5u64 {
+            last = make_subtree_zstd(&format!("v{epoch}"));
+            let rep = writer
+                .flush_epoch(EpochBatch {
+                    finalized_number: epoch * 64,
+                    subtrees: vec![(key, last.clone())],
+                    ..Default::default()
+                })
+                .unwrap();
+            // Checkpoints land on epochs 2 and 4; an epoch without one deletes nothing.
+            let latest = writer.manifest().latest_checkpoint_seq;
+            assert_eq!(rep.checkpoint_seq.is_some(), epoch % 2 == 0);
+            assert_eq!(checkpoints(), latest.map(checkpoint_key).into_iter().collect::<Vec<_>>());
+        }
+        assert_eq!(writer.manifest().latest_checkpoint_seq, Some(4));
+
+        // The one checkpoint left is all a cold recovery needs.
+        let rec = PackStore::recover_sparse(mem.clone(), cfg).unwrap();
+        assert_eq!(rec.manifest().seq, 5);
+        assert_eq!(rec.get_subtree_zstd(&key).unwrap().unwrap(), last);
     }
 
     #[test]
