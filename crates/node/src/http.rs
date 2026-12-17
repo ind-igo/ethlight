@@ -176,6 +176,15 @@ pub fn handle_request<B: FinalizedBackend>(
     path: &str,
     query: &str,
 ) -> Response {
+    if path == "/" && !query.is_empty() {
+        // The live page is served by Cloudflare only at a bare `/`, and this built-in copy may be
+        // older than the `app.js` beside it there: send `/?…` (e.g. tracking tags) to the bare `/`.
+        return Response {
+            status: 302,
+            headers: vec![("Location", "/"), ("Cache-Control", CACHE_NO_STORE)],
+            body: Vec::new(),
+        };
+    }
     if path == "/" {
         return handle_index();
     }
@@ -1383,6 +1392,10 @@ mod tests {
         let html = String::from_utf8(root.body).unwrap();
         assert!(html.contains("<h1 class=\"mark\">ethlight</h1>"));
         assert!(html.contains("/app.js"));
+
+        let tagged = handle_request(&state, "/", "fbclid=x");
+        assert_eq!(tagged.status, 302);
+        assert_eq!(tagged.header("Location"), Some("/"));
 
         let app_js = handle_request(&state, "/app.js", "");
         assert_eq!(app_js.status, 200);

@@ -201,6 +201,8 @@ let sigBlock: Block | undefined;
 let finBlock: Block | undefined;
 let latestHead: LatestHeadJson | undefined;
 let sigError = "";
+/** The last check failed because the node did not answer, not because a signature was bad. */
+let nodeDown = false;
 let sigMs = 0;
 let lastOpt = "";
 let lastFin = "";
@@ -211,9 +213,13 @@ let syncQueued = false;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
+class Unreachable extends Error {}
+
 const bytes = async (path: string) => {
-  const res = await fetch(path, { signal: patience() });
-  if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
+  const res = await fetch(path, { signal: patience() }).catch((e: Error) => {
+    throw new Unreachable(`${path}: ${e.message}`);
+  });
+  if (!res.ok) throw new Unreachable(`${path}: HTTP ${res.status}`);
   return new Uint8Array(await res.arrayBuffer());
 };
 
@@ -275,14 +281,14 @@ async function verifyHeadStep() {
     const [opt, fin] = await Promise.all([bytes("/head/optimistic.json"), bytes("/head/finality.json")]);
     applySignedPayloads(committees, dec.decode(opt), opt, dec.decode(fin), fin);
     sigError = "";
+    nodeDown = false;
   } catch (e) {
     sigError = (e as Error).message;
-    if (/no sync committee/.test(sigError)) {
-      committees = undefined;
-      retryAt = nowSecs() + 12;
-    } else {
-      retryAt = nowSecs() + 60;
-    }
+    nodeDown = e instanceof Unreachable;
+    const newPeriod = /no sync committee/.test(sigError);
+    if (newPeriod) committees = undefined;
+    // A node that is down (usually restarting after a deploy) comes back within minutes.
+    retryAt = nowSecs() + (nodeDown || newPeriod ? 12 : 60);
   }
 }
 
@@ -396,7 +402,8 @@ function renderChecks() {
       text: `Started from one trusted checkpoint, slot ${fmt(committees.checkpointSlot)}, and the 512 keys of its sync committee.` + (old ? ` It is ${days} days old, past the two weeks a checkpoint stays safe.` : ""),
     });
   } else if (!sigError) checks.push({ state: "wait", text: "Fetching the checkpoint and its sync committee." });
-  if (sigError) checks.push({ state: "fail", text: `The signature check did not pass, so the block shown is only the node's claim: ${sigError}` });
+  if (sigError && nodeDown) checks.push({ state: "wait", text: `The node did not answer, so signatures cannot be checked yet. Retrying: ${sigError}` });
+  else if (sigError) checks.push({ state: "fail", text: `The signature check did not pass, so the block shown is only the node's claim: ${sigError}` });
   else if (signedTip) {
     if (ahead === 0) {
       checks.push({
@@ -518,7 +525,7 @@ async function currentTip(): Promise<Block> {
 
 function describeTrust(b: Block) {
   let warning = "";
-  if (sigError) warning = "Node claim · signature check failed";
+  if (sigError) warning = nodeDown ? "Node unavailable · retrying" : "Node claim · signature check failed";
   else if (!committees || !signedTip) warning = "Node claim · checking signatures";
   else if (nowSecs() - GENESIS - committees.checkpointSlot * 12 > MAX_CHECKPOINT_AGE)
     warning = "Checkpoint older than 14 days";

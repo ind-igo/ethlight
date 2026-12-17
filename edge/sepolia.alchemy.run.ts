@@ -32,8 +32,8 @@ const ETHLIGHT_HOST = `ethlight-sepolia.${ZONE}`;
 
 const K8S_NAMESPACE = "ethlight";
 const SEPOLIA_APP = "ethlight-sepolia";
-// The deploy script tags each image with its commit, so a new build changes the Deployment
-// and rolls the pod.
+// The deploy script tags each image with a hash of the node's sources, so only a change to the
+// node changes the Deployment and rolls the pod.
 const SEPOLIA_IMAGE = `localhost/ethlight:${process.env.ETHLIGHT_IMAGE_TAG ?? "sepolia"}`;
 const CLOUDFLARED_IMAGE = "cloudflare/cloudflared:2026.11.2";
 
