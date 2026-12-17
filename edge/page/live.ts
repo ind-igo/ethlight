@@ -584,6 +584,9 @@ async function currentTip(): Promise<Block> {
   const latest = parseLatestJson(await response.text());
   if (!latest) throw new Error("Invalid latest head");
   const candidate = await block(latest.hash.replace(/^0x/, ""));
+  // The edge can briefly serve a head older than the one received over SSE.
+  // Only prefer a newer streamed tip if its ancestry still checks out.
+  if (tip && tip.number > candidate.number && aheadOfSigned(tip) !== undefined) return tip;
   if (!signedTip || !sigBlock || sigError) return candidate;
   let parent = candidate;
   for (let i = 0; i < MAX_UNCONFIRMED && parent.number > sigBlock.number; i++) {
