@@ -211,13 +211,6 @@ let lastFin = "";
 let retryAt = 0;
 let syncing = false;
 let syncQueued = false;
-let restQueued = false;
-let sseSource: EventSource | undefined;
-let sseConnected = false;
-let lastSseAt = 0;
-let sseRetryAt = 0;
-let badSseRestAt = 0;
-const pendingSse: { fin?: string; opt?: string; latest?: string } = {};
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -279,38 +272,15 @@ function parseLatestJson(raw: string | undefined): LatestHeadJson | undefined {
   return undefined;
 }
 
-async function verifyHeadStep(
-  doRest: boolean,
-  sseOpt: string | undefined,
-  sseFin: string | undefined,
-) {
-  if ((!doRest && !sseOpt && !sseFin) || nowSecs() < retryAt) return;
+async function verifyHeadStep() {
+  if (nowSecs() < retryAt) return;
   try {
     if (!committees) committees = await loadCommittees();
-    if (doRest) {
-      const [opt, fin] = await Promise.all([bytes("/head/optimistic.json"), bytes("/head/finality.json")]);
-      applySignedPayloads(committees, dec.decode(opt), opt, dec.decode(fin), fin);
-    } else {
-      applySignedPayloads(
-        committees,
-        sseOpt,
-        sseOpt ? enc.encode(sseOpt) : undefined,
-        sseFin,
-        sseFin ? enc.encode(sseFin) : undefined,
-      );
-    }
+    const [opt, fin] = await Promise.all([bytes("/head/optimistic.json"), bytes("/head/finality.json")]);
+    applySignedPayloads(committees, dec.decode(opt), opt, dec.decode(fin), fin);
     sigError = "";
   } catch (e) {
-    const msg = (e as Error).message;
-    if (!doRest) {
-      if (/no sync committee/.test(msg)) committees = undefined;
-      if (nowSecs() >= badSseRestAt) {
-        badSseRestAt = nowSecs() + 10;
-        restQueued = true;
-      }
-      return;
-    }
-    sigError = msg;
+    sigError = (e as Error).message;
     if (/no sync committee/.test(sigError)) {
       committees = undefined;
       retryAt = nowSecs() + 12;
@@ -320,21 +290,12 @@ async function verifyHeadStep(
   }
 }
 
-async function runSyncStep(doRest: boolean) {
-  const sseFin = pendingSse.fin;
-  const sseOpt = pendingSse.opt;
-  const sseLat = pendingSse.latest;
-  pendingSse.fin = undefined;
-  pendingSse.opt = undefined;
-  pendingSse.latest = undefined;
+async function runSyncStep() {
+  const latestTask = bytes("/head/latest.json")
+    .then((b) => parseLatestJson(dec.decode(b)))
+    .catch(() => undefined);
 
-  const latestTask = doRest
-    ? bytes("/head/latest.json")
-        .then((b) => parseLatestJson(dec.decode(b)))
-        .catch(() => undefined)
-    : Promise.resolve(parseLatestJson(sseLat));
-
-  await verifyHeadStep(doRest, sseOpt, sseFin);
+  await verifyHeadStep();
 
   const nextLatest = await latestTask;
   if (nextLatest) {
@@ -359,60 +320,22 @@ async function runSyncStep(doRest: boolean) {
   render();
 }
 
-async function sync(fetchRest = true) {
+// The head files are cached at the edge for a few seconds, so however many tabs poll them the
+// node sees about one request per file per cache lifetime, unlike a stream per open tab.
+async function sync() {
   if (document.hidden) return;
   if (syncing) {
-    if (fetchRest) restQueued = true;
-    else syncQueued = true;
+    syncQueued = true;
     return;
   }
   syncing = true;
-  let nextRest = fetchRest;
   try {
-    while (nextRest || restQueued || syncQueued || pendingSse.fin || pendingSse.opt || pendingSse.latest) {
+    do {
       syncQueued = false;
-      const doRest = nextRest || restQueued;
-      nextRest = false;
-      restQueued = false;
-      await runSyncStep(doRest);
-    }
+      await runSyncStep();
+    } while (syncQueued);
   } finally {
     syncing = false;
-  }
-}
-
-const SSE_TOPIC_KEYS = { finality: "fin", optimistic: "opt", latest: "latest" } as const;
-
-function connectHeadEvents() {
-  if (document.hidden) {
-    sseSource?.close();
-    sseSource = undefined;
-    sseConnected = false;
-    return;
-  }
-  if (sseSource || typeof EventSource === "undefined") return;
-  const es = new EventSource("/head/events");
-  sseSource = es;
-  es.onopen = () => {
-    sseConnected = true;
-    lastSseAt = nowSecs();
-    sseRetryAt = 0;
-  };
-  es.onerror = () => {
-    sseConnected = false;
-    if (es.readyState === EventSource.CLOSED) {
-      es.close();
-      if (sseSource === es) sseSource = undefined;
-      sseRetryAt = nowSecs() + 10;
-    }
-  };
-  for (const [topic, slot] of Object.entries(SSE_TOPIC_KEYS) as [keyof typeof SSE_TOPIC_KEYS, "fin" | "opt" | "latest"][]) {
-    es.addEventListener(topic, (e) => {
-      sseConnected = true;
-      lastSseAt = nowSecs();
-      pendingSse[slot] = (e as MessageEvent<string>).data;
-      void sync(false);
-    });
   }
 }
 
@@ -586,7 +509,7 @@ async function currentTip(): Promise<Block> {
   const latest = parseLatestJson(await response.text());
   if (!latest) throw new Error("Invalid latest head");
   const candidate = await block(latest.hash.replace(/^0x/, ""));
-  // The edge can briefly serve a head older than the one received over SSE.
+  // The edge can briefly serve a head older than the one already shown.
   // Only prefer a newer streamed tip if its ancestry still checks out.
   if (tip && tip.number > candidate.number && aheadOfSigned(tip) !== undefined) return tip;
   if (!signedTip || !sigBlock || sigError) return candidate;
@@ -627,17 +550,12 @@ $("trust-checkpoint").innerHTML =
   `From it the browser follows the sync committee's BLS signatures, and checks that any newer tip headers chain directly onto the latest signed block.`;
 
 document.addEventListener("visibilitychange", () => {
-  connectHeadEvents();
-  if (!document.hidden) void poll().then(() => sync(true));
+  if (!document.hidden) void poll().then(() => sync());
 });
-setInterval(() => {
-  if (!document.hidden && !sseSource && nowSecs() >= sseRetryAt) connectHeadEvents();
-  if (!sseConnected || nowSecs() - lastSseAt >= 20) void sync(true);
-}, 3000);
+setInterval(() => void sync(), 3000);
 setInterval(() => void poll(), 12_000);
 setInterval(() => {
   renderHead();
   renderStrip();
 }, 1000);
-connectHeadEvents();
-void poll().then(() => sync(true));
+void poll().then(() => sync());

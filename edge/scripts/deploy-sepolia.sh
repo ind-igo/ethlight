@@ -9,6 +9,12 @@ HOST=fafo-0
 DIR=repos/ethlight
 TAG=$(git rev-parse --short HEAD)
 
+# The page Worker uploads `edge/sepolia` from the working tree: refuse uncommitted page files.
+if [ -n "$(git status --porcelain -- edge/sepolia)" ]; then
+  echo "edge/sepolia has uncommitted changes; commit them first" >&2
+  exit 1
+fi
+
 # `tar -m` stamps files with the current time, so cargo always rebuilds the workspace crates.
 git archive HEAD | ssh $HOST "mkdir -p $DIR && tar -xm -C $DIR"
 

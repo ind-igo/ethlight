@@ -4,7 +4,9 @@
 //     - Cloudflare Tunnel forwarding `ethlight-sepolia.indigo.foo` -> `http://127.0.0.1:8546`
 //       (keeps `fafo-0` UFW 100% closed / Tailscale-only, zero public ports exposed)
 //     - Proxied CNAME record (`ethlight-sepolia.indigo.foo` -> `<tunnelId>.cfargotunnel.com`)
-//     - Cache Rules caching `/v1/*` and `/head/*` respecting origin `Cache-Control` ($0/req CDN)
+//     - Cache Rules caching `/v1/*`, `/head/*` and `/healthz` respecting origin `Cache-Control`
+//     - An assets-only Worker serving the page (`/`, `/app.js`, `/evm.wasm`) from `edge/sepolia`,
+//       so page loads never reach fafo-0
 //   Kubernetes (fafo-0 k3s via $KUBECONFIG / ~/.kube/config):
 //     - Namespace `ethlight`
 //     - Secret `ethlight-tunnel` (wired directly from `SepoliaTunnel.token`, kept redacted in state)
@@ -99,6 +101,16 @@ export default Alchemy.Stack(
           },
         },
         {
+          description: "Share /healthz across viewers for its few-second origin Cache-Control",
+          expression: `(http.host eq "${ETHLIGHT_HOST}" and http.request.uri.path eq "/healthz")`,
+          action: "set_cache_settings",
+          actionParameters: {
+            cache: true,
+            edgeTtl: { mode: "respect_origin" },
+            browserTtl: { mode: "respect_origin" },
+          },
+        },
+        {
           description: "Cache /head/* light-client responses respecting origin Cache-Control",
           expression: `(http.host eq "${ETHLIGHT_HOST}" and starts_with(http.request.uri.path, "/head/") and http.request.uri.path ne "/head/events")`,
           action: "set_cache_settings",
@@ -109,6 +121,18 @@ export default Alchemy.Stack(
           },
         },
       ],
+    });
+
+    // The page, served by Cloudflare from the files in `edge/sepolia`: no Worker code runs and
+    // fafo-0 never sees these requests. Each route matches its exact path; every other path on
+    // the host still goes through the tunnel to the node.
+    yield* Cloudflare.Worker("SepoliaPage", {
+      name: `${SEPOLIA_APP}-page`,
+      assets: "./sepolia",
+      routes: ["/", "/app.js", "/evm.wasm"].map((path) => ({
+        pattern: `${ETHLIGHT_HOST}${path}`,
+        zoneId: ZONE_ID,
+      })),
     });
 
     // Kubernetes workloads on fafo-0 k3s (resolved dynamically from $KUBECONFIG / ~/.kube/config).

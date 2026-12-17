@@ -23,6 +23,8 @@ pub const CACHE_LATEST: &str = "public, max-age=2, stale-while-revalidate=6";
 pub const CACHE_APP_ASSET: &str = "public, max-age=60, stale-while-revalidate=300";
 pub const CACHE_NEGATIVE: &str = "public, max-age=60";
 pub const CACHE_NO_STORE: &str = "no-store";
+/// Short enough to stay current; long enough that the CDN answers repeat viewers itself.
+pub const CACHE_HEALTHZ: &str = "public, max-age=5";
 pub const CACHE_SSE: &str = "no-store, no-cache, must-revalidate";
 
 pub const CONTENT_TYPE_OCTET_STREAM: &str = "application/octet-stream";
@@ -168,7 +170,7 @@ impl Response {
 ///   hash-checked immutable blobs (`200 immutable` / `404` / `503` / `400`).
 /// - `GET /head/bootstrap/<cp>`, `/head/updates`, `/head/finality`, `/head/optimistic`:
 ///   beacon light-client JSON with spec `Cache-Control` headers.
-/// - `GET /healthz`: JSON [`crate::state::HealthStatus`] with `no-store`.
+/// - `GET /healthz`: JSON [`crate::state::HealthStatus`], cacheable for 5 s.
 pub fn handle_request<B: FinalizedBackend>(
     state: &NodeState<B>,
     path: &str,
@@ -363,7 +365,7 @@ fn parse_query_hash(s: &str) -> Result<B256, u16> {
 fn handle_healthz<B: FinalizedBackend>(state: &NodeState<B>) -> Response {
     let status = state.health_status();
     match serde_json::to_vec(&status) {
-        Ok(body) => Response::ok_json(body, CACHE_NO_STORE),
+        Ok(body) => Response::ok_json(body, CACHE_HEALTHZ),
         Err(_) => Response::error(500),
     }
 }
@@ -1062,11 +1064,11 @@ mod tests {
         assert_eq!(r_opt.header("Content-Type"), Some(CONTENT_TYPE_JSON));
         assert_eq!(r_opt.header("Cache-Control"), Some(CACHE_OPTIMISTIC));
 
-        // 7. /healthz returns JSON with no-store.
+        // 7. /healthz returns JSON, cacheable for a few seconds.
         let hz = handle_request(&state, "/healthz", "");
         assert_eq!(hz.status, 200);
         assert_eq!(hz.header("Content-Type"), Some(CONTENT_TYPE_JSON));
-        assert_eq!(hz.header("Cache-Control"), Some(CACHE_NO_STORE));
+        assert_eq!(hz.header("Cache-Control"), Some(CACHE_HEALTHZ));
         let parsed: HealthStatus = serde_json::from_slice(&hz.body).unwrap();
         assert_eq!(parsed.status, "ok");
         assert_eq!(parsed.tip_slot, 12345);
@@ -1204,7 +1206,7 @@ mod tests {
         assert_eq!(r_ok.header("Cache-Control"), Some(CACHE_IMMUTABLE));
         check(&acct_root, &r_ok.body, MAX_TILE).unwrap();
 
-        // 4. /healthz remains accessible without X-Origin-Secret (200 no-store).
+        // 4. /healthz remains accessible without X-Origin-Secret.
         let r_hz = dispatch_http_authorized(
             &state,
             &tiny_http::Method::Get,
@@ -1213,7 +1215,7 @@ mod tests {
             Some(secret),
         );
         assert_eq!(r_hz.status, 200);
-        assert_eq!(r_hz.header("Cache-Control"), Some(CACHE_NO_STORE));
+        assert_eq!(r_hz.header("Cache-Control"), Some(CACHE_HEALTHZ));
         let parsed: HealthStatus = serde_json::from_slice(&r_hz.body).unwrap();
         assert_eq!(parsed.status, "ok");
 

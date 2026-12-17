@@ -32,7 +32,7 @@ use alloy_rlp::{Decodable, Encodable, Header as RlpHeader};
 use alloy_trie::{HashBuilder, Nibbles, TrieAccount, EMPTY_ROOT_HASH};
 use ethlight::bootstrap::{export_snapshot, verify_snapshot, MemSnapshotSource, SnapshotAccount};
 use ethlight::http::{
-    handle_request, CACHE_IMMUTABLE, CACHE_NO_STORE, CONTENT_TYPE_JSON, CONTENT_TYPE_OCTET_STREAM,
+    handle_request, CACHE_HEALTHZ, CACHE_IMMUTABLE, CONTENT_TYPE_JSON, CONTENT_TYPE_OCTET_STREAM,
 };
 use ethlight::ingest::{BeaconSource, HeadTracker, IngestError, Ingestor};
 use ethlight::nvme::NvmeTier;
@@ -2234,7 +2234,7 @@ fn run_dst_seed(seed: u64, steps: usize) -> DstRunSummary {
         // Verify `/healthz`.
         let hz = handle_request(&state, "/healthz", "");
         assert_eq!(hz.status, 200, "{ctx}: /healthz status");
-        assert_eq!(hz.header("Cache-Control"), Some(CACHE_NO_STORE));
+        assert_eq!(hz.header("Cache-Control"), Some(CACHE_HEALTHZ));
         assert_eq!(hz.header("Content-Type"), Some(CONTENT_TYPE_JSON));
         let health: HealthStatus = serde_json::from_slice(&hz.body).unwrap();
         assert_eq!(health.status, "ok", "{ctx}: expected ok health status");
