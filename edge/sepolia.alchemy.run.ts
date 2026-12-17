@@ -124,13 +124,14 @@ export default Alchemy.Stack(
     });
 
     // The page, served by Cloudflare from the files in `edge/sepolia`: no Worker code runs and
-    // fafo-0 never sees these requests. Each route matches its exact path, and `/?*` the page
-    // with a query (`?checkpoint=`), which the exact `/` route does not match; every other path
-    // on the host still goes through the tunnel to the node.
+    // fafo-0 never sees these requests. Each route matches its exact path; every other path on
+    // the host still goes through the tunnel to the node.
+    // shortcut: routes cannot match a query string, so `/?checkpoint=…` is served by the node's
+    // built-in copy of the page; move the checkpoint to `#checkpoint=` if those loads add up.
     yield* Cloudflare.Worker("SepoliaPage", {
       name: `${SEPOLIA_APP}-page`,
       assets: "./sepolia",
-      routes: ["/", "/?*", "/app.js", "/evm.wasm"].map((path) => ({
+      routes: ["/", "/app.js", "/evm.wasm"].map((path) => ({
         pattern: `${ETHLIGHT_HOST}${path}`,
         zoneId: ZONE_ID,
       })),
