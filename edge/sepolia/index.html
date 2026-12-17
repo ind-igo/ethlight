@@ -84,8 +84,30 @@
       color: var(--soft);
       font-size: 13px;
     }
+    #confidence {
+      margin-top: 14px;
+      max-width: 320px;
+      min-height: 5.55em;
+    }
+    #confidence div {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      line-height: 1.85;
+    }
+    tbody tr[data-state] td:first-child,
+    tbody tr[data-state] td:nth-child(6) {
+      color: var(--amber);
+      transition: color 250ms ease-out;
+    }
+    tbody tr:is([data-state="verified"],[data-state="finalized"]) td:is(:first-child,:nth-child(6)) {
+      color: var(--green);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      tbody tr[data-state] td { transition: none !important; }
+    }
     #log {
-      margin-top: 26px;
+      margin-top: 14px;
       line-height: 1.95;
     }
     #log div {
@@ -218,8 +240,8 @@
       }
       td:nth-child(4),
       th:nth-child(4),
-      td:nth-child(6),
-      th:nth-child(6) {
+      td:nth-child(5),
+      th:nth-child(5) {
         display: none;
       }
       td,
@@ -639,7 +661,11 @@
       <small>Execution block</small>
       <div id="number">—</div>
       <div id="hash">Waiting for Sepolia</div>
-      <div id="confidence" class="pending">Checking committee signatures…</div>
+      <div id="confidence">
+        <div id="verified"></div>
+        <div id="finalized"></div>
+        <div id="gap" class="pending">Checking committee signatures…</div>
+      </div>
       <div id="log"></div>
     </article>
     <figure>
@@ -707,7 +733,7 @@
         <th>Accounts</th>
         <th>Activity</th>
         <th>List size</th>
-        <th>Hash</th>
+        <th>Consensus</th>
         <th>Tiles</th>
       </tr>
     </thead>
@@ -831,5 +857,5 @@
       </li>
     </ul>
   </details>
-  <script type="module" src="/app.js?v=4"></script>
+  <script type="module" src="/app.js?v=5"></script>
 </html>

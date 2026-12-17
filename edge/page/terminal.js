@@ -67,12 +67,13 @@ export function startTerminal({ currentTip, checkedHeader, describeTrust }) {
           "▮".repeat(20 - bars) +
           "</span></td><td>" +
           (b.bytes / 1024).toFixed(1) +
-          " KiB</td><td><b>match</b></td><td>" +
+          " KiB</td><td></td><td>" +
           miniPath(b) +
           "</td></tr>"
         );
       })
       .join("");
+    refreshRows();
   }
   async function get(path) {
     const r = await fetch(base + path, { signal: AbortSignal.timeout(9000) });
@@ -610,16 +611,52 @@ export function startTerminal({ currentTip, checkedHeader, describeTrust }) {
     if (latest && !paused && !$("#network").textContent.includes("retrying"))
       $("#info").textContent = "Last block " + Math.max(0, Math.floor(Date.now() / 1000) - latest.timestamp) + "s ago";
   }, 500);
-  function trust() {
-    for (const [id, b] of [
-      ["#confidence", displayed],
-      ["#read-confidence", resultBlock],
-    ]) {
-      if (!b) continue;
-      const status = describeTrust(b);
-      $(id).textContent = status.text;
-      $(id).className = status.signed ? "hit" : "pending";
+  function refreshRows() {
+    const rows = $("tbody").rows;
+    const labels = { verified: "✓ Verified", finalized: "✓ Finalized", pending: "· Pending", unknown: "· Unknown" };
+    historyRows.forEach((block, i) => {
+      const status = describeTrust(block);
+      const row = rows[i];
+      if (row.dataset.state !== status.state) {
+        row.dataset.state = status.state;
+        row.cells[5].textContent = labels[status.state];
+      }
+      row.cells[5].title = status.text;
+    });
+  }
+
+  function metric(id, label, value) {
+    const el = $(id);
+    if (!label) {
+      el.replaceChildren();
+      return;
     }
+    const name = document.createElement("span");
+    name.textContent = label;
+    const count = document.createElement("span");
+    count.textContent = value;
+    el.replaceChildren(name, count);
+  }
+
+  function trust() {
+    if (displayed) {
+      const { verified, finalized, state, text, ahead } = describeTrust(displayed);
+      metric("#verified", verified != null && "✓ Committee verified", fmt(verified ?? 0));
+      metric("#finalized", finalized != null && "✓ Finalized", fmt(finalized ?? 0));
+      $("#verified").className = $("#finalized").className = "hit";
+      const pending = state === "pending";
+      metric(
+        "#gap",
+        pending ? "· Awaiting signature" : state === "unknown" ? text : "",
+        pending ? ahead + (ahead === 1 ? " block" : " blocks") : "",
+      );
+    }
+    if (resultBlock) {
+      const { state, text } = describeTrust(resultBlock);
+      $("#read-confidence").textContent = text;
+      $("#read-confidence").className = state === "verified" || state === "finalized" ? "hit" : "pending";
+    }
+    refreshRows();
   }
   log(0);
   map();
@@ -627,12 +664,13 @@ export function startTerminal({ currentTip, checkedHeader, describeTrust }) {
     trust();
     if (readTip && (latest?.hash !== readTip.hash || historyRows.length < 7)) void poll();
   }, 3000);
-  return (head) => {
+  function showHead(head) {
     readTip = head;
     if (!paused && !document.hidden) {
       if (busy && !executing && (!shownBlock || (followsActive() && shownBlock.hash !== head.hash)))
         trace(head, false, true);
       void poll();
     }
-  };
+  }
+  return { showHead, refreshTrust: trust };
 }

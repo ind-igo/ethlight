@@ -1,5 +1,6 @@
 // Consensus verification and the live header stream for the Sepolia terminal.
 import { header, type Block } from "./client.ts";
+import { verification } from "./verification.ts";
 import { startTerminal } from "./terminal.js";
 import { SEPOLIA, verifyCommittees, verifySigned, type Committees, type Signed } from "./head.ts";
 
@@ -353,6 +354,7 @@ async function runSyncStep(doRest: boolean) {
     : latestHash && sigBlock && (!latestHead || latestHead.number >= sigBlock.number)
       ? latestHash
       : signedTip?.hash;
+  refreshTrust(); // Signatures can advance without a new execution block.
   if (targetHash) void follow(targetHash);
   render();
 }
@@ -596,20 +598,17 @@ async function currentTip(): Promise<Block> {
 }
 
 function describeTrust(b: Block) {
-  if (sigError) return { signed: false, text: "Node claim · signature check failed" };
-  if (!committees || !signedTip) return { signed: false, text: "Node claim · checking signatures" };
-  if (nowSecs() - GENESIS - committees.checkpointSlot * 12 > MAX_CHECKPOINT_AGE)
-    return { signed: false, text: "Checkpoint older than 14 days" };
-  if (b.hash === signedFin?.hash) return { signed: true, text: "Finalized · verified here" };
-  let ancestor = sigBlock;
-  for (let i = 0; ancestor && i < WINDOW && ancestor.number >= b.number; i++) {
-    if (ancestor.hash === b.hash) return { signed: true, text: "Committee signature verified" };
-    ancestor = headers.get(ancestor.parent);
-  }
-  return { signed: false, text: aheadOfSigned(b) !== undefined ? "Awaiting committee signature" : "Unconfirmed block" };
+  let warning = "";
+  if (sigError) warning = "Node claim · signature check failed";
+  else if (!committees || !signedTip) warning = "Node claim · checking signatures";
+  else if (nowSecs() - GENESIS - committees.checkpointSlot * 12 > MAX_CHECKPOINT_AGE)
+    warning = "Checkpoint older than 14 days";
+  const signed = sigBlock?.hash === signedTip?.hash ? sigBlock : undefined;
+  const finalized = finBlock?.hash === signedFin?.hash ? finBlock : undefined;
+  return verification(b, signed, finalized, headers, aheadOfSigned(b), warning);
 }
 
-const showHead = startTerminal({ currentTip, checkedHeader: block, describeTrust });
+const { showHead, refreshTrust } = startTerminal({ currentTip, checkedHeader: block, describeTrust });
 
 const strip = $("strip");
 strip.addEventListener("pointermove", (e) => {
