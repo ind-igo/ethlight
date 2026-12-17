@@ -1,16 +1,12 @@
-// The ethlight-sepolia page: the live head of the chain as a strip of slots,
-// reads checked in the browser, and the node's own figures. The sync committee's
-// BLS signature pins the verified chain head, and up to a few newer tip headers
-// may extend directly from it; every header and tile is keccak-checked before use.
-
-import { Client, header, type Block, type Step } from "./client.ts";
-import { parseCallInput, WasmEvmClient, type EvmFetchStep, type ParsedCallSpec } from "./evm.ts";
+// Consensus verification and the live header stream for the Sepolia terminal.
+import { header, type Block } from "./client.ts";
+import { startTerminal } from "./terminal.js";
 import { SEPOLIA, verifyCommittees, verifySigned, type Committees, type Signed } from "./head.ts";
 
 /** The one thing taken on trust: a finalized Sepolia beacon block root
- *  (refreshed 2026-12-02), verified by sync-committee BLS signatures.
+ *  (refreshed 2026-12-17), verified by sync-committee BLS signatures.
  *  `?checkpoint=0x…` swaps in the reader's own. */
-const PINNED = "0ec497f6573ff9c4b6119f242a16dbb0a2e5e06d70a1d76009afd8231148d263";
+const PINNED = "e6ce8019d7c0027ab8bf4d925d15cfefd0373234371470cb618860c0ead65723";
 const given = (new URLSearchParams(location.search).get("checkpoint") ?? "").replace(/^0x/, "").toLowerCase();
 // Only a well-formed root is used (it is also written into the page).
 const CHECKPOINT = /^[0-9a-f]{64}$/.test(given) ? given : PINNED;
@@ -21,8 +17,6 @@ const MAX_CHECKPOINT_AGE = 14 * 86_400;
 const GENESIS = 1_655_733_600;
 /** Slots on the strip (four epochs, about 26 minutes). */
 const WINDOW = 128;
-const EMPTY_CODE = "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470";
-
 const slotOf = (t: number) => Math.floor((t - GENESIS) / 12);
 const nowSecs = () => Date.now() / 1000;
 
@@ -56,7 +50,6 @@ const MAX_UNCONFIRMED = 8;
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const fmt = (n: number | bigint) => n.toLocaleString("en-US");
 const short = (h: string) => `0x${h.slice(0, 6)}…${h.slice(-4)}`;
-const kb = (bytes: number) => (bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`);
 const gib = (bytes: number) =>
   bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(2)} GiB` : `${(bytes / 1024 ** 2).toFixed(0)} MiB`;
 const plural = (n: number, one: string, many = one + "s") => `${fmt(n)} ${n === 1 ? one : many}`;
@@ -95,6 +88,7 @@ const headers = new Map<string, Block>();
 const seen = new Map<number, Block | null>();
 
 async function block(hash: string): Promise<Block> {
+  if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error("Invalid header hash");
   let b = headers.get(hash);
   if (!b) {
     if (headers.size >= 512) {
@@ -144,7 +138,7 @@ async function follow(tipHash: string) {
           if (hitSigned || slotOf(cur.timestamp) <= top - WINDOW) break;
           cur = await block(cur.parent);
         }
-        // Linkage gate BEFORE committing `tip`, modifying `seen`, or triggering `reread()`.
+        // Linkage gate BEFORE committing `tip`, modifying `seen`, or updating the terminal.
         let accepted = candidate;
         if (!sigError && signedTip && sigBlock && aheadOfSigned(candidate) === undefined) {
           accepted = sigBlock;
@@ -166,11 +160,7 @@ async function follow(tipHash: string) {
         }
         const moved = tip?.hash !== accepted.hash;
         tip = accepted;
-        if (moved) {
-          void reread();
-          void recall();
-        }
-        if (moved && bottom) flash($("number"));
+        if (moved) showHead(accepted);
       } else if (bottom && slotOf(bottom.timestamp) > floor) {
         const parent = await block(bottom.parent);
         place(parent, bottom);
@@ -279,7 +269,7 @@ function parseLatestJson(raw: string | undefined): LatestHeadJson | undefined {
   if (!raw) return undefined;
   try {
     const parsed = JSON.parse(raw) as Partial<LatestHeadJson>;
-    if (typeof parsed?.hash === "string" && typeof parsed?.number === "number") {
+    if (typeof parsed?.hash === "string" && /^(0x)?[0-9a-f]{64}$/.test(parsed.hash) && typeof parsed?.number === "number") {
       return parsed as LatestHeadJson;
     }
   } catch {
@@ -449,13 +439,6 @@ function ago(secs: number): string {
   return secs < 90 ? plural(secs, "second") + " ago" : plural(Math.round(secs / 60), "minute") + " ago";
 }
 
-function flash(el: HTMLElement) {
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  el.classList.remove("flash");
-  void el.offsetWidth;
-  el.classList.add("flash");
-}
-
 function renderHead() {
   if (!tip) {
     const why = sigError || healthError || chainError;
@@ -463,13 +446,13 @@ function renderHead() {
     return;
   }
   const ahead = aheadOfSigned(tip);
-  $("number").textContent = fmt(tip.number);
+
   const who = sigError
     ? "is the newest Sepolia block as the node reports it"
     : ahead === 0
       ? "is the newest Sepolia block, signed by the sync committee"
       : "is the newest Sepolia block";
-  $("tip-line").innerHTML = `${who}, sealed ${ago(nowSecs() - tip.timestamp)}. <a href="/v1/h/${tip.hash}"><code>${short(tip.hash)}</code></a>`;
+  $("tip-line").innerHTML = `Block ${fmt(tip.number)} ${who}, sealed ${ago(nowSecs() - tip.timestamp)}. <a href="/v1/h/${tip.hash}"><code>${short(tip.hash)}</code></a>`;
   if (ahead && ahead > 0 && sigBlock && finBlock) {
     $("fin-line").textContent = `Sync committee signed ${fmt(sigBlock.number)} (${plural(ahead, "block")} back); finality has reached ${fmt(finBlock.number)}.`;
   } else {
@@ -583,7 +566,7 @@ function renderVitals() {
   $("vitals").innerHTML = rows.map(([k, v, bad]) => `<div><dt>${k}</dt><dd${bad ? ' class="fail"' : ""}>${v}</dd></div>`).join("");
   const total = fetched.browser + fetched.cdn + fetched.node;
   $("session").textContent = total
-    ? `Your visit so far: ${plural(total, "header and tile", "headers and tiles")} checked. ${fmt(fetched.browser)} came from this browser's cache, ${fmt(fetched.cdn)} from the CDN, and ${fmt(fetched.node)} from the node itself.`
+    ? `Header requests: ${fmt(total)}. ${fmt(fetched.browser)} came from this browser's cache, ${fmt(fetched.cdn)} from the CDN, and ${fmt(fetched.node)} from the node itself.`
     : "";
 }
 
@@ -594,282 +577,36 @@ function render() {
   renderVitals();
 }
 
-// ---- Reading an account or a storage slot ------------------------------------
-
-const PRESETS: { label: string; key: string }[] = [
-  { label: "All the ETH wrapped as WETH", key: "0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14" },
-  { label: "USDC total supply", key: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238:11" },
-  { label: "vitalik.eth", key: "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045" },
-];
-
-const client = new Client(get, false);
-let reading: string | undefined;
-let lastRaw: bigint | null | undefined;
-
-/** `address` or `address:slot` (slot in hex or decimal), as the client takes it. */
-function parseKey(input: string): string {
-  const [addr, slot, ...rest] = input.replace(/\s+/g, "").toLowerCase().split(":");
-  if (rest.length || !/^0x[0-9a-f]{40}$/.test(addr)) throw new Error("An address is 0x followed by 40 hex characters.");
-  if (slot === undefined || slot === "") return addr;
-  if (!/^(0x[0-9a-f]{1,64}|\d{1,78})$/.test(slot)) throw new Error("A storage slot is a number, in decimal or 0x hex.");
-  const n = BigInt(slot);
-  if (n >= 1n << 256n) throw new Error("A storage slot must fit in 256 bits.");
-  return `${addr}:0x${n.toString(16)}`;
-}
-
-function eth(wei: bigint): string {
-  const whole = wei / 10n ** 18n;
-  const frac = (wei % 10n ** 18n).toString().padStart(18, "0").slice(0, 4).replace(/0+$/, "");
-  return `${fmt(whole)}${frac ? "." + frac : ""} ETH`;
-}
-
-function renderWalk(b: Block, steps: Step[], storageRoot?: string) {
-  const arrow = `<span class="hop-arrow" aria-hidden="true">→</span>`;
-  const anchor = (name: string, h: string) => `<span class="hop anchor"><span class="hop-top">${name}</span><span class="hop-sub">${h.slice(0, 6)}…</span></span>`;
-  const hop = (s: Step) =>
-    `<span class="hop ${s.source}" title="${s.path}"><span class="hop-top">${s.at.length ? `depth ${s.at.length}` : "root"}</span>` +
-    `<span class="hop-sub">${s.source === "local" ? "0 B" : kb(s.bytes)}</span></span>`;
-  const done = `<span class="hop result"><span class="hop-top">hashes match ✓</span><span class="hop-sub">keccak</span></span>`;
-  const row = (kind: "a" | "s", from: string, end: string) =>
-    `<div class="walk-row">${from}${[...steps.filter((s) => s.kind === kind).map(hop), end].join(arrow)}</div>`;
-  const stor = steps.some((s) => s.kind === "s") && storageRoot;
-  $("walk").innerHTML =
-    row("a", anchor("state root", b.stateRoot) + arrow, stor ? anchor("storage root", storageRoot) : done) +
-    (stor ? row("s", `<span class="hop-arrow" aria-hidden="true">↳</span>`, done) : "");
-}
-
-async function reread() {
-  const key = reading;
-  const b = tip;
-  if (!key || !b) return;
-  if (client.nodes.size > 8192) {
-    client.nodes.clear();
-    client.tileMeta.clear();
+// Explicit reads refresh the head independently of the slower history and map.
+async function currentTip(): Promise<Block> {
+  const response = await fetch("/head/latest.json", { cache: "no-store", signal: patience() });
+  if (!response.ok) throw new Error("Latest block HTTP " + response.status);
+  const latest = parseLatestJson(await response.text());
+  if (!latest) throw new Error("Invalid latest head");
+  const candidate = await block(latest.hash.replace(/^0x/, ""));
+  if (!signedTip || !sigBlock || sigError) return candidate;
+  let parent = candidate;
+  for (let i = 0; i < MAX_UNCONFIRMED && parent.number > sigBlock.number; i++) {
+    parent = await block(parent.parent);
   }
-  const [addr, slot] = key.split(":");
-  const t = performance.now();
-  try {
-    const r = await client.key(b, key);
-    if (key !== reading || b !== tip) return;
-    const ahead = aheadOfSigned(b);
-    const blockNote =
-      sigError || !sigBlock
-        ? `block ${fmt(b.number)} (node claim — awaiting committee signature)`
-        : ahead === 0
-          ? `block ${fmt(b.number)} (signed by sync committee)`
-          : ahead !== undefined
-            ? `newest block ${fmt(b.number)} (awaiting committee signature; signed through ${fmt(sigBlock.number)})`
-            : `block ${fmt(b.number)} (node claim)`;
-    const ms = Math.round(performance.now() - t);
-    let value: string;
-    let context: string;
-    if (r.value === "absent") {
-      value = "Nothing here";
-      context = `No account exists at ${addr} as of ${blockNote}.`;
-    } else if (slot) {
-      value = r.raw! < 10n ** 30n ? fmt(r.raw!) : r.value;
-      context = `Storage slot ${fmt(BigInt(slot))} of ${addr}, at ${blockNote}. In hex: ${r.value}`;
-    } else {
-      value = eth(r.raw!);
-      context =
-        r.codeHash === EMPTY_CODE
-          ? `Balance of ${addr}, at ${blockNote}. It has sent ${plural(Number(r.nonce), "transaction")}.`
-          : `Balance of the contract at ${addr}, at ${blockNote}.`;
-    }
-    $("read-context").textContent = context;
-    const el = $("read-value");
-    el.textContent = value;
-    if (lastRaw !== undefined && lastRaw !== r.raw && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      el.classList.remove("flash");
-      void el.offsetWidth;
-      el.classList.add("flash");
-    }
-    lastRaw = r.raw;
-    const net = r.steps.filter((s) => s.source !== "local");
-    const bytes = net.reduce((a, s) => a + s.bytes, 0);
-    const explain = $("read-explain");
-    explain.className = "";
-    explain.textContent = net.length
-      ? `Checked ${plural(r.steps.length, "file")} down from this block's state root: ${fmt(net.length)} fetched (${kb(bytes)}, ${fmt(ms)} ms), ${fmt(r.steps.length - net.length)} already here. It re-reads on every new block.`
-      : `Nothing on this path changed in block ${fmt(b.number)}: all ${plural(r.steps.length, "file")} were already here, so no request was made.`;
-    renderWalk(b, r.steps, r.storageRoot);
-  } catch (e) {
-    if (key !== reading) return;
-    const explain = $("read-explain");
-    explain.className = "fail";
-    explain.textContent = `This read failed its check, so no value is shown: ${(e as Error).message}`;
-    $("read-value").textContent = "Not shown";
-    $("walk").innerHTML = "";
+  return aheadOfSigned(candidate) === undefined ? sigBlock : candidate;
+}
+
+function describeTrust(b: Block) {
+  if (sigError) return { signed: false, text: "Node claim · signature check failed" };
+  if (!committees || !signedTip) return { signed: false, text: "Node claim · checking signatures" };
+  if (nowSecs() - GENESIS - committees.checkpointSlot * 12 > MAX_CHECKPOINT_AGE)
+    return { signed: false, text: "Checkpoint older than 14 days" };
+  if (b.hash === signedFin?.hash) return { signed: true, text: "Finalized · verified here" };
+  let ancestor = sigBlock;
+  for (let i = 0; ancestor && i < WINDOW && ancestor.number >= b.number; i++) {
+    if (ancestor.hash === b.hash) return { signed: true, text: "Committee signature verified" };
+    ancestor = headers.get(ancestor.parent);
   }
-  renderVitals();
+  return { signed: false, text: aheadOfSigned(b) !== undefined ? "Awaiting committee signature" : "Unconfirmed block" };
 }
 
-function read(input: string) {
-  $("readout").hidden = false;
-  try {
-    reading = parseKey(input);
-  } catch (e) {
-    reading = undefined;
-    $("read-context").textContent = "";
-    $("read-value").textContent = "";
-    $("walk").innerHTML = "";
-    $("read-explain").className = "fail";
-    $("read-explain").textContent = (e as Error).message;
-    return;
-  }
-  lastRaw = undefined;
-  $("read-context").textContent = "";
-  $("read-value").textContent = "…";
-  $("read-explain").className = "";
-  $("read-explain").textContent = tip ? "Fetching and hashing." : "Waiting for the newest block first.";
-  $("walk").innerHTML = "";
-  void reread();
-}
-
-// ---- Wiring ---------------------------------------------------------------------
-
-const CALL_PRESETS: { label: string; to: string; expr: string }[] = [
-  {
-    label: "USDC balance of vitalik.eth",
-    to: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
-    expr: "balanceOf(address)(uint256:6 USDC) 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045",
-  },
-  {
-    label: "USDC token symbol",
-    to: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
-    expr: "symbol()(string)",
-  },
-  {
-    label: "USDC total supply",
-    to: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
-    expr: "totalSupply()(uint256:6 USDC)",
-  },
-  {
-    label: "Wrapped ETH in WETH9",
-    to: "0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14",
-    expr: "totalSupply()(uint256:18 WETH)",
-  },
-];
-
-const evmClient = new WasmEvmClient(get);
-let activeCall: ParsedCallSpec | undefined;
-let lastCallOut: string | undefined;
-
-function renderCallWalk(b: Block, steps: EvmFetchStep[], gasUsed: number, reverted: boolean) {
-  const arrow = `<span class="hop-arrow" aria-hidden="true">→</span>`;
-  const anchor = `<span class="hop anchor"><span class="hop-top">block ${fmt(b.number)}</span><span class="hop-sub">${b.stateRoot.slice(0, 6)}…</span></span>`;
-  const hops = steps.map(
-    (s) =>
-      `<span class="hop ${s.source}" title="${esc(s.path)}"><span class="hop-top">${esc(s.label)}</span>` +
-      `<span class="hop-sub">${s.source === "local" ? "0 B" : kb(s.bytes)}</span></span>`,
-  );
-  const end = `<span class="hop result"><span class="hop-top">${reverted ? "reverted" : "evm ✓"}</span><span class="hop-sub">${fmt(gasUsed)} gas</span></span>`;
-  $("call-walk").innerHTML = `<div class="walk-row">${[anchor, ...hops, end].join(arrow)}</div>`;
-}
-
-async function recall() {
-  const spec = activeCall;
-  const b = tip;
-  if (!spec || !b) return;
-  const t = performance.now();
-  try {
-    const res = await evmClient.call(b.hash, { to: spec.to, data: spec.data }, spec.returnType);
-    if (spec !== activeCall || b !== tip) return;
-    const ms = Math.round(performance.now() - t);
-    const ahead = aheadOfSigned(b);
-    const blockNote =
-      sigError || !sigBlock
-        ? `block ${fmt(b.number)} (node claim — awaiting committee signature)`
-        : ahead === 0
-          ? `block ${fmt(b.number)} (signed by sync committee)`
-          : ahead !== undefined
-            ? `newest block ${fmt(b.number)} (awaiting committee signature; signed through ${fmt(sigBlock.number)})`
-            : `block ${fmt(b.number)} (node claim)`;
-
-    const el = $("call-value");
-    const explain = $("call-explain");
-    if (res.reverted) {
-      $("call-context").textContent = `Call to ${spec.to} reverted at ${blockNote}.`;
-      el.textContent = res.revertReason ?? res.haltReason ?? "Execution reverted";
-      explain.className = "fail";
-      explain.textContent = `Spent ${fmt(res.gasUsed)} gas before reverting (${fmt(ms)} ms). Raw data: ${res.outputHex}`;
-    } else {
-      const shown = res.decoded ?? res.outputHex;
-      $("call-context").textContent =
-        `${spec.signature ? `${spec.signature} on ` : "Call to "}${spec.to}, at ${blockNote}.` +
-        (res.decoded ? ` Raw hex: ${res.outputHex}` : "");
-      el.textContent = shown;
-      if (lastCallOut !== undefined && lastCallOut !== res.outputHex && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        el.classList.remove("flash");
-        void el.offsetWidth;
-        el.classList.add("flash");
-      }
-      lastCallOut = res.outputHex;
-      const net = res.steps.filter((s) => s.source !== "local");
-      const bytes = net.reduce((a, s) => a + s.bytes, 0);
-      explain.className = "";
-      explain.textContent = res.steps.length
-        ? `Executed locally in WebAssembly (${fmt(res.gasUsed)} gas, ${fmt(ms)} ms): checked ${plural(res.steps.length, "tile or bytecode file", "tiles and bytecode files")} (${kb(bytes)} fetched).`
-        : `All state tiles and bytecodes for this call were already verified in this browser's EVM cache — executed locally in ${fmt(ms)} ms (${fmt(res.gasUsed)} gas, 0 requests).`;
-    }
-    renderCallWalk(b, res.steps, res.gasUsed, res.reverted);
-  } catch (e) {
-    if (spec !== activeCall) return;
-    $("call-explain").className = "fail";
-    $("call-explain").textContent = `Call failed verification: ${(e as Error).message}`;
-    $("call-value").textContent = "Not shown";
-    $("call-walk").innerHTML = "";
-  }
-  renderVitals();
-}
-
-function runCall(toInput: string, exprInput: string) {
-  $("call-readout").hidden = false;
-  try {
-    activeCall = parseCallInput(toInput, exprInput);
-  } catch (e) {
-    activeCall = undefined;
-    $("call-context").textContent = "";
-    $("call-value").textContent = "";
-    $("call-walk").innerHTML = "";
-    $("call-explain").className = "fail";
-    $("call-explain").textContent = (e as Error).message;
-    return;
-  }
-  lastCallOut = undefined;
-  $("call-context").textContent = "";
-  $("call-value").textContent = "…";
-  $("call-explain").className = "";
-  $("call-explain").textContent = tip ? "Loading WebAssembly EVM and verifying state tiles." : "Waiting for the newest block first.";
-  $("call-walk").innerHTML = "";
-  void recall();
-}
-
-$("read-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  read($<HTMLInputElement>("key").value);
-});
-$("presets").innerHTML = PRESETS.map((p, i) => `<button type="button" data-i="${i}">${p.label}</button>`).join("");
-$("presets").addEventListener("click", (e) => {
-  const i = (e.target as HTMLElement).dataset.i;
-  if (i === undefined) return;
-  $<HTMLInputElement>("key").value = PRESETS[+i].key;
-  read(PRESETS[+i].key);
-});
-
-$("call-form").addEventListener("submit", (e) => {
-  e.preventDefault();
-  runCall($<HTMLInputElement>("call-to").value, $<HTMLInputElement>("call-data").value);
-});
-$("call-presets").innerHTML = CALL_PRESETS.map((p, i) => `<button type="button" data-i="${i}">${p.label}</button>`).join("");
-$("call-presets").addEventListener("click", (e) => {
-  const i = (e.target as HTMLElement).dataset.i;
-  if (i === undefined) return;
-  const p = CALL_PRESETS[+i];
-  $<HTMLInputElement>("call-to").value = p.to;
-  $<HTMLInputElement>("call-data").value = p.expr;
-  runCall(p.to, p.expr);
-});
+const showHead = startTerminal({ currentTip, checkedHeader: block, describeTrust });
 
 const strip = $("strip");
 strip.addEventListener("pointermove", (e) => {

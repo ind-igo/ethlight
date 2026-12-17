@@ -46,13 +46,13 @@ export function items(b: Uint8Array): Item[] {
   return out;
 }
 
-export type Block = { number: number; hash: string; parent: string; stateRoot: string; timestamp: number };
+export type Block = { number: number; hash: string; parent: string; stateRoot: string; timestamp: number; changeHash?: string };
 
 /** A header's fields, after checking it hashes to `hash`. */
 export function header(bytes: Uint8Array, hash: string): Block {
   if (keccak(bytes) !== hash) throw new Error(`header ${hash.slice(0, 10)} does not hash to its name`);
   const f = items(bytes).map((x) => x.body);
-  return { number: Number(int(f[8])), hash, parent: hex(f[0]), stateRoot: hex(f[3]), timestamp: Number(int(f[11])) };
+  return { number: Number(int(f[8])), hash, parent: hex(f[0]), stateRoot: hex(f[3]), timestamp: Number(int(f[11])), changeHash: f[21]?.length === 32 ? hex(f[21]) : undefined };
 }
 
 export type HeadAnchor = string | { hash: string; stateRoot: string; number: number; timestamp: number };
