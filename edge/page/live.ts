@@ -5,12 +5,8 @@ import { startTerminal } from "./terminal.js";
 import { SEPOLIA, verifyCommittees, verifySigned, type Committees, type Signed } from "./head.ts";
 
 /** The one thing taken on trust: a finalized Sepolia beacon block root
- *  (refreshed 2026-12-17), verified by sync-committee BLS signatures.
- *  `?checkpoint=0x…` swaps in the reader's own. */
-const PINNED = "e6ce8019d7c0027ab8bf4d925d15cfefd0373234371470cb618860c0ead65723";
-const given = (new URLSearchParams(location.search).get("checkpoint") ?? "").replace(/^0x/, "").toLowerCase();
-// Only a well-formed root is used (it is also written into the page).
-const CHECKPOINT = /^[0-9a-f]{64}$/.test(given) ? given : PINNED;
+ *  (refreshed 2026-12-17), verified by sync-committee BLS signatures. */
+const CHECKPOINT = "e6ce8019d7c0027ab8bf4d925d15cfefd0373234371470cb618860c0ead65723";
 /** Past this age a checkpoint no longer pins the chain safely. */
 const MAX_CHECKPOINT_AGE = 14 * 86_400;
 
@@ -544,10 +540,6 @@ strip.addEventListener("pointerleave", () => {
   hoverSlot = undefined;
   renderStrip();
 });
-
-$("trust-checkpoint").innerHTML =
-  `A single finalized Sepolia block root, <code>${short(CHECKPOINT)}</code>, fixed in this page's source. Add <code>?checkpoint=0x…</code> to the address to use one you trust instead. ` +
-  `From it the browser follows the sync committee's BLS signatures, and checks that any newer tip headers chain directly onto the latest signed block.`;
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) void poll().then(() => sync());
