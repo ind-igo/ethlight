@@ -184,15 +184,17 @@ const fn lru_record_disk_bytes(payload_len: u32) -> u64 {
 #[derive(Debug, Clone, Copy)]
 struct BlobLoc {
     seg_id: u32,
-    offset: u64,
+    /// Start of the record; fits because segments roll at `LRU_MAX_SEGMENT_BYTES`.
+    offset: u32,
     len: u32,
 }
 
+/// One per cached blob, millions in a full cache: links are `u32` slot numbers to keep it small.
 struct LruNode<K> {
     key: K,
     loc: BlobLoc,
-    prev: Option<usize>,
-    next: Option<usize>,
+    prev: Option<u32>,
+    next: Option<u32>,
 }
 
 struct Segment {
@@ -219,11 +221,11 @@ pub struct DiskLru<K: LruKey> {
     next_seg_id: u32,
     active_seg_id: Option<u32>,
     segments: HashMap<u32, Segment>,
-    map: HashMap<K, usize>,
+    map: HashMap<K, u32>,
     nodes: Vec<Option<LruNode<K>>>,
-    free_slots: Vec<usize>,
-    head: Option<usize>, // MRU
-    tail: Option<usize>, // LRU
+    free_slots: Vec<u32>,
+    head: Option<u32>, // MRU
+    tail: Option<u32>, // LRU
 }
 
 impl<K: LruKey> DiskLru<K> {
@@ -304,7 +306,7 @@ impl<K: LruKey> DiskLru<K> {
         let Some(&idx) = self.map.get(key) else {
             return Ok(None);
         };
-        let loc = self.nodes[idx].as_ref().expect("live lru slot").loc;
+        let loc = self.nodes[idx as usize].as_ref().expect("live lru slot").loc;
         let Some(seg) = self.segments.get(&loc.seg_id) else {
             self.remove(key);
             return Err(NvmeError::Corrupt(format!("missing lru segment {}", loc.seg_id)));
@@ -312,7 +314,7 @@ impl<K: LruKey> DiskLru<K> {
 
         let total = RECORD_CHECKSUM_LEN + (loc.len as usize);
         let mut buf = vec![0u8; total];
-        if let Err(e) = read_exact_at_pos(&seg.file, loc.offset, &mut buf) {
+        if let Err(e) = read_exact_at_pos(&seg.file, loc.offset as u64, &mut buf) {
             self.remove(key);
             return Err(NvmeError::Io(e));
         }
@@ -423,7 +425,7 @@ impl<K: LruKey> DiskLru<K> {
         seg.live_bytes += record_bytes;
         self.total_disk_bytes += record_bytes;
 
-        Ok(BlobLoc { seg_id, offset, len })
+        Ok(BlobLoc { seg_id, offset: offset as u32, len })
     }
 
     fn append_raw_frame(&mut self, frame: &[u8], len: u32) -> Result<BlobLoc, NvmeError> {
@@ -450,7 +452,7 @@ impl<K: LruKey> DiskLru<K> {
         seg.live_bytes += record_bytes;
         self.total_disk_bytes += record_bytes;
 
-        Ok(BlobLoc { seg_id, offset, len })
+        Ok(BlobLoc { seg_id, offset: offset as u32, len })
     }
 
     fn roll_segment(&mut self) -> Result<(), NvmeError> {
@@ -519,7 +521,7 @@ impl<K: LruKey> DiskLru<K> {
         let mut live_indices = Vec::new();
         let mut cur = self.head;
         while let Some(idx) = cur {
-            let node = self.nodes[idx].as_ref().expect("live lru slot");
+            let node = self.nodes[idx as usize].as_ref().expect("live lru slot");
             if node.loc.seg_id == victim_id {
                 live_indices.push(idx);
             }
@@ -527,15 +529,15 @@ impl<K: LruKey> DiskLru<K> {
         }
 
         for idx in live_indices {
-            let old_loc = self.nodes[idx].as_ref().expect("live lru slot").loc;
+            let old_loc = self.nodes[idx as usize].as_ref().expect("live lru slot").loc;
             let frame_len = RECORD_CHECKSUM_LEN + (old_loc.len as usize);
             let mut frame = vec![0u8; frame_len];
             {
                 let seg = self.segments.get(&victim_id).expect("victim segment present");
-                read_exact_at_pos(&seg.file, old_loc.offset, &mut frame)?;
+                read_exact_at_pos(&seg.file, old_loc.offset as u64, &mut frame)?;
             }
             let new_loc = self.append_raw_frame(&frame, old_loc.len)?;
-            if let Some(node) = self.nodes[idx].as_mut() {
+            if let Some(node) = self.nodes[idx as usize].as_mut() {
                 node.loc = new_loc;
             }
             if let Some(seg) = self.segments.get_mut(&victim_id) {
@@ -552,13 +554,13 @@ impl<K: LruKey> DiskLru<K> {
             slot
         } else {
             self.nodes.push(None);
-            self.nodes.len() - 1
+            (self.nodes.len() - 1) as u32
         };
 
         let old_head = self.head;
-        self.nodes[idx] = Some(LruNode { key: key.clone(), loc, prev: None, next: old_head });
+        self.nodes[idx as usize] = Some(LruNode { key: key.clone(), loc, prev: None, next: old_head });
         if let Some(h) = old_head {
-            self.nodes[h].as_mut().expect("head slot").prev = Some(idx);
+            self.nodes[h as usize].as_mut().expect("head slot").prev = Some(idx);
         } else {
             self.tail = Some(idx);
         }
@@ -566,32 +568,32 @@ impl<K: LruKey> DiskLru<K> {
         self.map.insert(key, idx);
     }
 
-    fn move_to_front(&mut self, idx: usize) {
+    fn move_to_front(&mut self, idx: u32) {
         if self.head == Some(idx) {
             return;
         }
         let (prev, next) = {
-            let node = self.nodes[idx].as_ref().expect("live lru slot");
+            let node = self.nodes[idx as usize].as_ref().expect("live lru slot");
             (node.prev, node.next)
         };
 
         if let Some(p) = prev {
-            self.nodes[p].as_mut().expect("prev slot").next = next;
+            self.nodes[p as usize].as_mut().expect("prev slot").next = next;
         }
         if let Some(n) = next {
-            self.nodes[n].as_mut().expect("next slot").prev = prev;
+            self.nodes[n as usize].as_mut().expect("next slot").prev = prev;
         } else {
             self.tail = prev;
         }
 
         let old_head = self.head;
         {
-            let node = self.nodes[idx].as_mut().expect("live lru slot");
+            let node = self.nodes[idx as usize].as_mut().expect("live lru slot");
             node.prev = None;
             node.next = old_head;
         }
         if let Some(h) = old_head {
-            self.nodes[h].as_mut().expect("head slot").prev = Some(idx);
+            self.nodes[h as usize].as_mut().expect("head slot").prev = Some(idx);
         } else {
             self.tail = Some(idx);
         }
@@ -608,14 +610,14 @@ impl<K: LruKey> DiskLru<K> {
         true
     }
 
-    fn unlink_and_free(&mut self, idx: usize) -> LruNode<K> {
-        let node = self.nodes[idx].take().expect("live lru slot");
+    fn unlink_and_free(&mut self, idx: u32) -> LruNode<K> {
+        let node = self.nodes[idx as usize].take().expect("live lru slot");
         match node.prev {
-            Some(p) => self.nodes[p].as_mut().expect("prev slot").next = node.next,
+            Some(p) => self.nodes[p as usize].as_mut().expect("prev slot").next = node.next,
             None => self.head = node.next,
         }
         match node.next {
-            Some(n) => self.nodes[n].as_mut().expect("next slot").prev = node.prev,
+            Some(n) => self.nodes[n as usize].as_mut().expect("next slot").prev = node.prev,
             None => self.tail = node.prev,
         }
         self.free_slots.push(idx);
@@ -2241,6 +2243,12 @@ mod tests {
 
     fn ptr(pack_id: u32, offset: u32, len: u32) -> PackPtr {
         PackPtr { pack_id, offset, len }
+    }
+
+    #[test]
+    fn lru_index_entry_stays_small() {
+        // A full 4 GiB account cache holds about 3.5 million of these.
+        assert_eq!(size_of::<Option<LruNode<PackPtr>>>(), 40);
     }
 
     #[test]
