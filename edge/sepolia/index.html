@@ -750,7 +750,8 @@
     <div class="row"><small>ethlight / sepolia</small><button id="close">[esc] close</button></div>
     <p>
       This terminal follows the Sepolia node’s latest execution block. It checks the header hash and the change list
-      hash in your browser. The browser verifies sync committee signatures from a pinned checkpoint. Newer blocks may
+      hash in your browser. The browser verifies sync committee signatures, starting from a finalized block that public
+      beacon nodes confirm. Newer blocks may
       still be awaiting a signature. See Verification below for details.
     </p>
     <p>

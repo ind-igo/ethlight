@@ -2,13 +2,12 @@
 import { header, type Block } from "./client.ts";
 import { verification } from "./verification.ts";
 import { startTerminal } from "./terminal.js";
-import { SEPOLIA, verifyCommittees, verifySigned, type Committees, type Signed } from "./head.ts";
+import { SEPOLIA, agreedCheckpoint, verifyCommittees, verifySigned, type Committees, type FinalityCheckpoints, type Signed } from "./head.ts";
 
-/** The one thing taken on trust: a finalized Sepolia beacon block root
- *  (refreshed 2026-12-17), verified by sync-committee BLS signatures. */
-const CHECKPOINT = "e6ce8019d7c0027ab8bf4d925d15cfefd0373234371470cb618860c0ead65723";
-/** Past this age a checkpoint no longer pins the chain safely. */
-const MAX_CHECKPOINT_AGE = 14 * 86_400;
+/** The one thing taken on trust: which recent block is finalized, as public beacon nodes run by
+ *  others (ChainSafe, Allnodes) report it. Everything after it is checked by signatures, so our
+ *  own node cannot pass off a made-up chain. */
+const BEACON_NODES = ["https://lodestar-sepolia.chainsafe.io", "https://ethereum-sepolia-beacon-api.publicnode.com"];
 
 /** Sepolia's beacon genesis; every block's timestamp is a 12 s slot from here. */
 const GENESIS = 1_655_733_600;
@@ -56,7 +55,7 @@ const isEdgeHit = (c: string) => c === "HIT" || c === "STALE" || c === "REVALIDA
 // ---- Fetching, and where each answer came from -----------------------------
 
 /** A request that never answers must not hold up the loop that follows the chain. */
-const patience = () => AbortSignal.timeout(15_000);
+const patience = (ms = 15_000) => AbortSignal.timeout(ms);
 
 const fetched = { browser: 0, cdn: 0, node: 0 };
 performance.addEventListener?.("resourcetimingbufferfull", () => performance.clearResourceTimings());
@@ -201,8 +200,10 @@ let sigBlock: Block | undefined;
 let finBlock: Block | undefined;
 let latestHead: LatestHeadJson | undefined;
 let sigError = "";
-/** The last check failed because the node did not answer, not because a signature was bad. */
-let nodeDown = false;
+/** Who did not answer, when that is why the last check failed and not a bad signature. */
+let down = "";
+/** How many public beacon nodes confirmed the block the committees start from. */
+let confirmedBy = 0;
 let sigMs = 0;
 let lastOpt = "";
 let lastFin = "";
@@ -213,18 +214,38 @@ let syncQueued = false;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-class Unreachable extends Error {}
+class Unreachable extends Error {
+  constructor(message: string, readonly who = "Node") {
+    super(message);
+  }
+}
 
-const bytes = async (path: string) => {
-  const res = await fetch(path, { signal: patience() }).catch((e: Error) => {
+const bytes = async (path: string, ms?: number) => {
+  const res = await fetch(path, { signal: patience(ms) }).catch((e: Error) => {
     throw new Unreachable(`${path}: ${e.message}`);
   });
   if (!res.ok) throw new Unreachable(`${path}: HTTP ${res.status}`);
   return new Uint8Array(await res.arrayBuffer());
 };
 
+/** The finalized block to start from. The nodes are asked for the finalized state's own view of
+ *  finality, two epochs back, so that our node has it too even when it runs a little behind. */
+async function freshCheckpoint(): Promise<string> {
+  const asked = await Promise.allSettled(
+    BEACON_NODES.map(async (url) => {
+      const body = await bytes(`${url}/eth/v1/beacon/states/finalized/finality_checkpoints`, 5_000);
+      return (JSON.parse(dec.decode(body)) as { data: FinalityCheckpoints }).data;
+    }),
+  );
+  const answers = asked.flatMap((a) => (a.status === "fulfilled" ? [a.value] : []));
+  if (!answers.length) throw new Unreachable("no public beacon node answered", "Beacon nodes");
+  confirmedBy = answers.length;
+  return agreedCheckpoint(answers).replace(/^0x/, "");
+}
+
 async function loadCommittees(): Promise<Committees> {
-  const boot = await bytes(`/head/bootstrap/${CHECKPOINT}`);
+  const checkpoint = await freshCheckpoint();
+  const boot = await bytes(`/head/bootstrap/${checkpoint}`);
   const bootSlot = Number((JSON.parse(dec.decode(boot)) as { data: { header: { beacon: { slot: string } } } }).data.header.beacon.slot);
   const first = Math.floor(bootSlot / 8192);
   const cur = Math.floor(slotOf(nowSecs()) / 8192);
@@ -237,7 +258,7 @@ async function loadCommittees(): Promise<Committees> {
     const slot = Number((JSON.parse(text) as { data?: { attested_header?: { beacon?: { slot?: string } } } })?.data?.attested_header?.beacon?.slot ?? -1);
     if (Math.floor(slot / 8192) === cur) parts.push(text);
   }
-  return verifyCommittees(SEPOLIA, CHECKPOINT, boot, enc.encode(`[${parts.join(",")}]`));
+  return verifyCommittees(SEPOLIA, checkpoint, boot, enc.encode(`[${parts.join(",")}]`));
 }
 
 function applySignedPayloads(
@@ -281,14 +302,14 @@ async function verifyHeadStep() {
     const [opt, fin] = await Promise.all([bytes("/head/optimistic.json"), bytes("/head/finality.json")]);
     applySignedPayloads(committees, dec.decode(opt), opt, dec.decode(fin), fin);
     sigError = "";
-    nodeDown = false;
+    down = "";
   } catch (e) {
     sigError = (e as Error).message;
-    nodeDown = e instanceof Unreachable;
+    down = e instanceof Unreachable ? e.who : "";
     const newPeriod = /no sync committee/.test(sigError);
     if (newPeriod) committees = undefined;
     // A node that is down (usually restarting after a deploy) comes back within minutes.
-    retryAt = nowSecs() + (nodeDown || newPeriod ? 12 : 60);
+    retryAt = nowSecs() + (down || newPeriod ? 12 : 60);
   }
 }
 
@@ -395,14 +416,12 @@ function renderChecks() {
   const checks: Check[] = [];
   const ahead = aheadOfSigned(tip);
   if (committees) {
-    const days = Math.floor((nowSecs() - GENESIS - committees.checkpointSlot * 12) / 86_400);
-    const old = days * 86_400 > MAX_CHECKPOINT_AGE;
     checks.push({
-      state: old ? "fail" : "ok",
-      text: `Started from one trusted checkpoint, slot ${fmt(committees.checkpointSlot)}, and the 512 keys of its sync committee.` + (old ? ` It is ${days} days old, past the two weeks a checkpoint stays safe.` : ""),
+      state: "ok",
+      text: `Started from finalized slot ${fmt(committees.checkpointSlot)}, confirmed by ${plural(confirmedBy, "public beacon node")} that we do not run, and the 512 keys of its sync committee.`,
     });
-  } else if (!sigError) checks.push({ state: "wait", text: "Fetching the checkpoint and its sync committee." });
-  if (sigError && nodeDown) checks.push({ state: "wait", text: `The node did not answer, so signatures cannot be checked yet. Retrying: ${sigError}` });
+  } else if (!sigError) checks.push({ state: "wait", text: "Asking public beacon nodes for a finalized block to start from." });
+  if (down) checks.push({ state: "wait", text: `${down} unavailable, so signatures cannot be checked yet. Retrying: ${sigError}` });
   else if (sigError) checks.push({ state: "fail", text: `The signature check did not pass, so the block shown is only the node's claim: ${sigError}` });
   else if (signedTip) {
     if (ahead === 0) {
@@ -525,10 +544,8 @@ async function currentTip(): Promise<Block> {
 
 function describeTrust(b: Block) {
   let warning = "";
-  if (sigError) warning = nodeDown ? "Node unavailable · retrying" : "Node claim · signature check failed";
+  if (sigError) warning = down ? `${down} unavailable · retrying` : "Node claim · signature check failed";
   else if (!committees || !signedTip) warning = "Node claim · checking signatures";
-  else if (nowSecs() - GENESIS - committees.checkpointSlot * 12 > MAX_CHECKPOINT_AGE)
-    warning = "Checkpoint older than 14 days";
   const signed = sigBlock?.hash === signedTip?.hash ? sigBlock : undefined;
   const finalized = finBlock?.hash === signedFin?.hash ? finBlock : undefined;
   return verification(b, signed, finalized, headers, aheadOfSigned(b), warning);

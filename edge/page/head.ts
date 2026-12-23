@@ -403,6 +403,19 @@ export type Committees = { net: Network; checkpointSlot: number; first: number; 
 /** What the sync committee signed: an execution block hash at a beacon slot. */
 export type Signed = Execution & { slot: number; participants: number; signedAt: number };
 
+type Checkpoint = { epoch: string; root: string };
+/** A beacon node's `finality_checkpoints` answer. */
+export type FinalityCheckpoints = { finalized: Checkpoint; current_justified: Checkpoint };
+
+/** The finalized block root that every given beacon node agrees on. One node may be an epoch
+ *  behind another: it then still lists the newer root, as justified. */
+export function agreedCheckpoint(answers: FinalityCheckpoints[]): string {
+  const { root } = answers.reduce((a, b) => (Number(b.finalized.epoch) > Number(a.finalized.epoch) ? b : a)).finalized;
+  if (!answers.every((a) => a.finalized.root === root || a.current_justified.root === root))
+    throw new Error("public beacon nodes disagree on the finalized block");
+  return root;
+}
+
 /** Checks the bootstrap against the trusted checkpoint root, then each
  *  period update in turn, handing the committee on to the next period. */
 export function verifyCommittees(net: Network, checkpointHex: string, bootstrapBytes: Uint8Array, updatesBytes: Uint8Array): Committees {

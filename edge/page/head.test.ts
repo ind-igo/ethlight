@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { MAINNET, SEPOLIA, verifyCommittees, verifyHead, verifySigned } from "./head.ts";
+import { MAINNET, SEPOLIA, agreedCheckpoint, verifyCommittees, verifyHead, verifySigned } from "./head.ts";
 
 const checkpoint = "1d68d87a9d6cb312fd980bfc7c61491b4750145f0b2b69b051808269a2d4f7e5";
 const fixture = (p: string) => new Uint8Array(readFileSync(new URL(`../../crates/head/tests/data/${p.split("/").at(-1)}`, import.meta.url)));
@@ -127,4 +127,18 @@ test("rejects tampered Sepolia Gloas hashes, signatures, and the wrong network",
 
   // 5. A checkpoint other than the trusted one
   expect(() => verifyCommittees(SEPOLIA, "33".repeat(32), boot, gloas("updates.json"))).toThrow(/bootstrap:/);
+});
+
+test("agrees on a checkpoint only when every beacon node lists it", () => {
+  const at = (epoch: number, chain = "a") => ({
+    finalized: { epoch: `${epoch}`, root: `${chain}${epoch}` },
+    current_justified: { epoch: `${epoch + 1}`, root: `${chain}${epoch + 1}` },
+  });
+  expect(agreedCheckpoint([at(9)])).toBe("a9");
+  expect(agreedCheckpoint([at(9), at(9)])).toBe("a9");
+  // One node an epoch behind, in either order.
+  expect(agreedCheckpoint([at(9), at(10)])).toBe("a10");
+  expect(agreedCheckpoint([at(10), at(9)])).toBe("a10");
+  expect(() => agreedCheckpoint([at(9), at(9, "b")])).toThrow(/disagree/);
+  expect(() => agreedCheckpoint([at(9), at(12)])).toThrow(/disagree/);
 });
