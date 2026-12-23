@@ -30,8 +30,8 @@ use crate::store::{FinalizedBackend, FinalizedSnapshot, ImmutableKind, ObjectSto
 use crate::tiered::{RebalanceReport, TieredBackend};
 use crate::trie_upd::{apply_parsed_bal, coalesce_bal, parse_bal, TrieDelta, TrieError};
 use crate::trie_util::{
-    choose_storage_pack_depth, collect_canonical_bfs, find_subtree_root_in_upper,
-    index_subtree_by_path, nibbles_prefix_u32, prefix_to_nibbles, MAX_STORAGE_PACK_DEPTH,
+    choose_storage_pack_depth, collect_canonical_bfs, index_subtree_by_path, nibbles_prefix_u32,
+    prefix_to_nibbles, MAX_STORAGE_PACK_DEPTH,
 };
 use alloy_eip7928::AccountChanges;
 use alloy_primitives::{keccak256, Bytes, B256};
@@ -43,7 +43,7 @@ use ethlight_head::{
     HeadState, OptimisticAdvance as HeadOptimisticAdvance, VerifiedEnvelope,
 };
 use parking_lot::{Condvar, Mutex};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -2058,199 +2058,100 @@ fn materialize_bottom_subtrees<S: ObjectStore, M: UpperTrieMap>(
     Ok((leaf_delta, zstd_delta, max_blob_len, last_new_leaves))
 }
 
-/// Generic contract storage resplit for ANY `old_depth < new_depth` across
-/// `D0..=D5`: loads all live old-depth subtrees from `snap`, tombstones all
-/// old-depth keys, retains every superseded node in `overwritten_map`, applies
-/// `folded`, and emits new upper-trie nodes + new-depth bottom subtrees +
-/// updated `ContractMeta`.
+/// Move a contract's storage from `old_depth` to the deeper `new_depth` (any pair in `D0..=D5`).
+///
+/// Works one old bucket at a time: a large contract has millions of nodes, which take far more
+/// RAM decoded than the whole node may use. `upper`, `rewritten` and `final_root` are the contract
+/// as this epoch leaves it at `old_depth`; buckets the epoch did not touch are read from `snap`.
+/// Emits the new-depth subtrees, the nodes that move into the upper trie, tombstones for the old
+/// buckets, and the updated `ContractMeta`.
 #[allow(clippy::too_many_arguments)]
 fn resplit_contract_storage<S: ObjectStore>(
     owner: B256,
     old_depth: PackDepth,
     new_depth: PackDepth,
-    folded: &FoldedTrieDelta,
-    old_owner_upper: &HashMap<Nibbles, Bytes>,
+    final_root: B256,
+    upper: &HashMap<Nibbles, Bytes>,
+    rewritten: Vec<(SubtreeKey, Vec<u8>)>,
     snap: &FinalizedSnapshot,
     backend: &TieredBackend<S>,
     zstd_level: i32,
     batch: &mut EpochBatch,
-    overwritten_map: &mut HashMap<B256, Bytes>,
 ) -> Result<(), IngestError> {
     debug_assert!(old_depth < new_depth);
-    let old_depth_nibbles = old_depth.nibbles();
-
-    // 1. Reconstruct the full live trie at `F` from `old_owner_upper` + all
-    //    existing `old_depth` subtrees in `snap`, tombstoning old keys and
-    //    retaining all old nodes for 256-block safety.
-    let mut full_live_by_path: HashMap<Nibbles, (B256, Bytes)> =
-        HashMap::with_capacity(old_owner_upper.len() * 2 + folded.net_written.len());
-    for (&path, rlp) in old_owner_upper {
-        full_live_by_path.insert(path, (keccak256(rlp), rlp.clone()));
-    }
-
-    // `old_depth` is at most D4 (65,536 buckets) since MAX_STORAGE_PACK_DEPTH == D5,
-    // so probing `0..old_depth.max_buckets()` is strictly O(old_buckets) and never
-    // scans other contracts' entries.
-    let mut old_bottom_nodes: Vec<(B256, Bytes)> = Vec::new();
-    for prefix in 0..old_depth.max_buckets() {
-        let old_key = SubtreeKey::Storage { owner, depth: old_depth, prefix };
-        let Some(compressed) = fetch_subtree_from_snap(snap, backend, &old_key)? else {
-            continue;
-        };
-        let old_blob = SubtreeBlob::decode_zstd(&compressed).map_err(|e| {
-            IngestError::Store(StoreError::Backend(format!(
-                "resplit decode {old_key:?}: {e}"
-            )))
-        })?;
-
-        let mut old_by_hash: HashMap<B256, Bytes> = HashMap::with_capacity(old_blob.nodes.len());
-        for node in &old_blob.nodes {
-            let h = keccak256(node);
-            old_bottom_nodes.push((h, node.clone()));
-            old_by_hash.insert(h, node.clone());
-        }
-
-        let old_root_path = if old_depth_nibbles == 0 {
-            Nibbles::default()
-        } else {
-            find_subtree_root_in_upper(old_owner_upper, old_depth, prefix, Some(old_blob.root_hash))
-                .map(|(p, _)| p)
-                .unwrap_or_else(|| prefix_to_nibbles(prefix, old_depth_nibbles))
-        };
-
-        index_subtree_by_path(
-            old_root_path,
-            old_blob.root_hash,
-            &old_by_hash,
-            &mut full_live_by_path,
-        )
-        .map_err(|e| IngestError::Trie(TrieError::Decode(e)))?;
-
-        batch.deleted_subtrees.push(old_key);
-    }
-
-    // 2. Apply coalesced epoch delta onto the full contract trie.
-    for &del_path in folded.orig_deleted.keys() {
-        if !folded.net_written.contains_key(&del_path) {
-            full_live_by_path.remove(&del_path);
-        }
-    }
-    for (&wr_path, (h, rlp)) in &folded.net_written {
-        full_live_by_path.insert(wr_path, (*h, rlp.clone()));
-    }
-
-    // 3. Walk strictly reachable live nodes from `(Nibbles::default(), folded.final_root)`,
-    //    verifying every node hash and counting exact leaves.
-    let mut reachable_by_path: HashMap<Nibbles, (B256, Bytes)> =
-        HashMap::with_capacity(full_live_by_path.len());
     let mut leaf_count: u64 = 0;
-    let mut queue: VecDeque<(Nibbles, B256)> = VecDeque::new();
-    queue.push_back((Nibbles::default(), folded.final_root));
-    while let Some((path, expected_hash)) = queue.pop_front() {
-        if reachable_by_path.contains_key(&path) {
+    let mut total_zstd_bytes: u64 = 0;
+
+    // 1. Walk the upper trie from its root, checking every hash, to find each old bucket's root.
+    let mut old_buckets: Vec<(u32, Nibbles, B256)> = Vec::new();
+    let mut queue = vec![(Nibbles::default(), final_root)];
+    while let Some((path, hash)) = queue.pop() {
+        if let Some(prefix) = nibbles_prefix_u32(&path, old_depth.nibbles()) {
+            old_buckets.push((prefix, path, hash));
             continue;
         }
-        let (stored_hash, rlp) = full_live_by_path.get(&path).ok_or_else(|| {
-            IngestError::Trie(TrieError::MissingNode(path, expected_hash))
-        })?;
-        if *stored_hash != expected_hash || keccak256(rlp) != expected_hash {
-            return Err(IngestError::Trie(TrieError::CorruptNode {
-                path,
-                expected: expected_hash,
-                actual: keccak256(rlp),
-            }));
-        }
+        let rlp = upper
+            .get(&path)
+            .filter(|rlp| keccak256(rlp) == hash)
+            .ok_or(IngestError::Trie(TrieError::MissingNode(path, hash)))?;
         leaf_count += count_leaves_in_rlp(rlp);
-        let kids = ethlight_tile::children(&path, rlp)
-            .map_err(|e| IngestError::Trie(TrieError::Decode(format!("resplit bfs rlp: {e}"))))?;
-        reachable_by_path.insert(path, (expected_hash, rlp.clone()));
-        for kid in kids {
-            queue.push_back(kid);
-        }
+        queue.extend(
+            ethlight_tile::children(&path, rlp)
+                .map_err(|e| IngestError::Trie(TrieError::Decode(format!("resplit upper: {e}"))))?,
+        );
     }
+    old_buckets.sort_unstable();
 
-    let reachable_hashes: HashSet<B256> =
-        reachable_by_path.values().map(|(h, _)| *h).collect();
-    for (h, rlp) in old_bottom_nodes {
-        if !reachable_hashes.contains(&h) {
-            overwritten_map.insert(h, rlp);
-        }
-    }
-
-    // Allow jumping straight to the optimal depth if the contract grew across multiple bands.
-    let target_depth = choose_storage_pack_depth(leaf_count).max(new_depth);
-    let target_nibbles = target_depth.nibbles();
-
-    // 4. Emit upper-trie updates (`path.len() < target_nibbles`) by diffing against `old_owner_upper`.
-    let mut new_owner_upper: HashMap<Nibbles, Bytes> = HashMap::new();
-    let mut bottom_prefixes: HashSet<u32> = HashSet::new();
-    for (&path, (_, rlp)) in &reachable_by_path {
-        if path.len() < target_nibbles {
-            new_owner_upper.insert(path, rlp.clone());
-        } else if let Some(prefix) = nibbles_prefix_u32(&path, target_nibbles) {
-            bottom_prefixes.insert(prefix);
-        }
-    }
-
-    let mut upper_keys: Vec<Nibbles> = old_owner_upper
-        .keys()
-        .chain(new_owner_upper.keys())
-        .copied()
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    upper_keys.sort();
-
-    for path in upper_keys {
-        match (old_owner_upper.get(&path), new_owner_upper.get(&path)) {
-            (Some(old_rlp), Some(new_rlp)) if old_rlp == new_rlp => {}
-            (Some(old_rlp), Some(new_rlp)) => {
-                overwritten_map.insert(keccak256(old_rlp), old_rlp.clone());
-                batch.upper_storage_updates.push(((owner, path), Some(new_rlp.clone())));
-            }
-            (None, Some(new_rlp)) => {
-                batch.upper_storage_updates.push(((owner, path), Some(new_rlp.clone())));
-            }
-            (Some(old_rlp), None) => {
-                overwritten_map.insert(keccak256(old_rlp), old_rlp.clone());
-                batch.upper_storage_updates.push(((owner, path), None));
-            }
-            (None, None) => {}
-        }
-    }
-
-    // 5. Emit all new-depth bottom `SubtreeBlob`s in ascending prefix order.
-    let mut sorted_prefixes: Vec<u32> = bottom_prefixes.into_iter().collect();
-    sorted_prefixes.sort_unstable();
-
-    let mut total_zstd_bytes: u64 = 0;
-    for prefix in sorted_prefixes {
-        let (root_path, root_hash) =
-            find_subtree_root_in_upper(&new_owner_upper, target_depth, prefix, None)
-                .ok_or_else(|| {
-                    IngestError::Trie(TrieError::Decode(format!(
-                        "resplit missing upper root for owner {owner:#x} depth {target_depth:?} prefix {prefix}"
-                    )))
-                })?;
-        let nodes = collect_canonical_bfs(&reachable_by_path, root_path, root_hash)
-            .map_err(|e| IngestError::Trie(TrieError::Decode(e)))?;
-        let blob = SubtreeBlob::new(root_hash, nodes);
-        let encoded = blob.encode_zstd(zstd_level).map_err(|e| {
-            IngestError::Store(StoreError::Backend(format!(
-                "resplit encode owner {owner:#x} {target_depth:?}/{prefix}: {e}"
-            )))
+    // 2. Split each old bucket: nodes above `new_depth` join the upper trie, the rest become
+    //    the new buckets below it.
+    let mut rewritten: HashMap<SubtreeKey, Vec<u8>> = rewritten.into_iter().collect();
+    for (prefix, root_path, root_hash) in old_buckets {
+        let old_key = SubtreeKey::Storage { owner, depth: old_depth, prefix };
+        let compressed = match rewritten.remove(&old_key) {
+            Some(blob) => blob,
+            None => fetch_subtree_from_snap(snap, backend, &old_key)?
+                .ok_or(IngestError::Trie(TrieError::MissingNode(root_path, root_hash)))?,
+        };
+        let blob = SubtreeBlob::decode_zstd(&compressed).map_err(|e| {
+            IngestError::Store(StoreError::Backend(format!("resplit decode {old_key:?}: {e}")))
         })?;
-        total_zstd_bytes = total_zstd_bytes.saturating_add(encoded.len() as u64);
-        batch.subtrees.push((
-            SubtreeKey::Storage { owner, depth: target_depth, prefix },
-            encoded,
-        ));
+        batch.deleted_subtrees.push(old_key);
+
+        let by_hash: HashMap<B256, Bytes> =
+            blob.nodes.into_iter().map(|n| (keccak256(&n), n)).collect();
+        let mut by_path: HashMap<Nibbles, (B256, Bytes)> = HashMap::with_capacity(by_hash.len());
+        index_subtree_by_path(root_path, root_hash, &by_hash, &mut by_path)
+            .map_err(|e| IngestError::Trie(TrieError::Decode(e)))?;
+
+        // A bucket holds one subtree, so its root is its node with the shortest path.
+        let mut new_roots: BTreeMap<u32, (Nibbles, B256)> = BTreeMap::new();
+        for (&path, (hash, rlp)) in &by_path {
+            leaf_count += count_leaves_in_rlp(rlp);
+            match nibbles_prefix_u32(&path, new_depth.nibbles()) {
+                None => batch.upper_storage_updates.push(((owner, path), Some(rlp.clone()))),
+                Some(prefix) => {
+                    let root = new_roots.entry(prefix).or_insert((path, *hash));
+                    if path.len() < root.0.len() {
+                        *root = (path, *hash);
+                    }
+                }
+            }
+        }
+        for (prefix, (path, hash)) in new_roots {
+            let key = SubtreeKey::Storage { owner, depth: new_depth, prefix };
+            let nodes = collect_canonical_bfs(&by_path, path, hash)
+                .map_err(|e| IngestError::Trie(TrieError::Decode(e)))?;
+            let encoded = SubtreeBlob::new(hash, nodes).encode_zstd(zstd_level).map_err(|e| {
+                IngestError::Store(StoreError::Backend(format!("resplit encode {key:?}: {e}")))
+            })?;
+            total_zstd_bytes += encoded.len() as u64;
+            batch.subtrees.push((key, encoded));
+        }
     }
 
-    batch.contract_meta_updates.push((
-        owner,
-        Some(ContractMeta::new(target_depth, leaf_count, total_zstd_bytes)),
-    ));
+    batch
+        .contract_meta_updates
+        .push((owner, Some(ContractMeta::new(new_depth, leaf_count, total_zstd_bytes))));
     Ok(())
 }
 
@@ -2375,16 +2276,16 @@ fn materialize_contract_storage<S: ObjectStore>(
     };
     let mut target_depth = choose_storage_pack_depth(new_approx_leaves);
     if target_depth > meta.depth && meta.approx_zstd_bytes > max_resplit_zstd_bytes {
-        // shortcut: a contract over the budget skips the leaf-count re-split and grows fatter
-        // buckets instead of being loaded whole into RAM (a bucket over the size limit below
-        // still forces one); upgrade to a per-bucket split before any bucket gets that large.
+        // shortcut: a re-split's compressed output stays in RAM until the epoch is uploaded, so a
+        // contract over the budget keeps its depth and grows fatter buckets (a bucket over the
+        // size limit below still forces one); stream the output to the pack to lift the budget.
         tracing::warn!(
             %owner,
             depth = meta.depth as u8,
             wanted_depth = target_depth as u8,
             leaves = new_approx_leaves,
             zstd_bytes = meta.approx_zstd_bytes,
-            "contract storage too large to re-split in memory; keeping current depth"
+            "contract storage over the re-split budget; keeping current depth"
         );
         target_depth = meta.depth;
     }
@@ -2398,8 +2299,15 @@ fn materialize_contract_storage<S: ObjectStore>(
         }
     }
 
+    // This epoch's upper-trie changes and superseded nodes are the same at either depth.
+    for (path, val) in local_upper_ops {
+        batch.upper_storage_updates.push(((owner, path), val));
+    }
+    batch.deleted_subtrees.extend(local_deleted);
+    overwritten_map.extend(local_overwritten);
+
     if target_depth > meta.depth {
-        // A re-split loads the contract's whole storage trie into memory: always leave a trace.
+        // A re-split rewrites the contract's whole storage trie: always leave a trace.
         tracing::info!(
             %owner,
             from_depth = meta.depth as u8,
@@ -2412,24 +2320,17 @@ fn materialize_contract_storage<S: ObjectStore>(
             owner,
             meta.depth,
             target_depth,
-            folded,
-            &old_owner_upper,
+            folded.final_root,
+            &local_upper,
+            local_subtrees,
             snap,
             backend,
             zstd_level,
             batch,
-            overwritten_map,
         );
     }
 
-    // Stay at `meta.depth`: commit tentative updates into `batch` and `overwritten_map`.
-    for (path, val) in local_upper_ops {
-        batch.upper_storage_updates.push(((owner, path), val));
-    }
     batch.subtrees.extend(local_subtrees);
-    batch.deleted_subtrees.extend(local_deleted);
-    overwritten_map.extend(local_overwritten);
-
     if meta.depth != PackDepth::D0 {
         meta.approx_leaves = new_approx_leaves;
         meta.approx_zstd_bytes = add_signed_u64(meta.approx_zstd_bytes, zstd_delta);
@@ -6108,26 +6009,25 @@ mod tests {
     // Test 10: Generic contract resplit D0 -> D1 -> D2 + full tile verification
     // ------------------------------------------------------------------------
 
-    #[test]
-    fn contract_over_resplit_budget_keeps_depth_and_stays_readable() {
-        let dir = tempdir().unwrap();
-        let mut cfg = test_config(1);
-        cfg.packs.max_resplit_zstd_mib = 0; // every existing contract is over budget
+    type TestBackend = Arc<TieredBackend<MemObjectStore>>;
+
+    /// Build contract `0x55…` over one finalized, flushed block per entry of `blocks`, each a list
+    /// of `(slot, value)` writes (value `0` deletes). Returns the final state and its root.
+    fn grow_contract(
+        dir: &std::path::Path,
+        cfg: OriginConfig,
+        blocks: &[Vec<(u64, u64)>],
+    ) -> (TestBackend, Arc<NodeState<TestBackend>>, B256) {
         let mem = Arc::new(MemObjectStore::new());
-        let packs = Arc::new(PackStore::new_sparse(Arc::clone(&mem), cfg.clone()));
-        let nvme = Arc::new(
-            NvmeTier::open(dir.path(), cfg.nvme.clone(), packs.deployment_id()).unwrap(),
-        );
+        let packs = Arc::new(PackStore::new_sparse(mem, cfg.clone()));
+        let nvme =
+            Arc::new(NvmeTier::open(dir, cfg.nvme.clone(), packs.deployment_id()).unwrap());
         let backend = Arc::new(TieredBackend::new(nvme, packs));
-        let genesis_hash = B256::repeat_byte(0x01);
-        let state = Arc::new(NodeState::new(
-            Arc::clone(&backend),
-            cfg.clone(),
-            genesis_view(genesis_hash),
-        ));
-        let head = MockHeadTracker::new(genesis_hash, 700, B256::ZERO);
+        let mut parent = B256::repeat_byte(0x01);
+        let state =
+            Arc::new(NodeState::new(Arc::clone(&backend), cfg.clone(), genesis_view(parent)));
         let mut ingestor = Ingestor::new(
-            head,
+            MockHeadTracker::new(parent, 700, B256::ZERO),
             Arc::clone(&backend),
             Arc::clone(&state),
             MockBeaconSource::default(),
@@ -6135,42 +6035,54 @@ mod tests {
         );
 
         let mut ref_state = RefState::new();
-        let contract = Address::repeat_byte(0x55);
-        let owner = keccak256(contract);
-        let grown = crate::trie_util::TARGET_STORAGE_LEAVES_PER_BUCKET + 20;
-
-        // Block 1 creates the contract at D0; block 2 grows it past the D0 leaf limit.
-        let mut parent = genesis_hash;
         let mut root = B256::ZERO;
-        for (number, slots) in [(1u64, 1u64..=10), (2, 11..=grown)] {
+        for (i, writes) in blocks.iter().enumerate() {
+            let number = i as u64 + 1;
             let bal = vec![AccountChanges {
-                address: contract,
+                address: Address::repeat_byte(0x55),
                 nonce_changes: if number == 1 { vec![NonceChange::new(bai(1), 1)] } else { vec![] },
-                storage_changes: slots
-                    .map(|s| {
+                storage_changes: writes
+                    .iter()
+                    .map(|&(slot, value)| {
                         SlotChanges::new(
-                            U256::from(s),
-                            vec![StorageChange::new(bai(1), U256::from(s * 10))],
+                            U256::from(slot),
+                            vec![StorageChange::new(bai(1), U256::from(value))],
                         )
                     })
                     .collect(),
                 ..Default::default()
             }];
             root = ref_state.apply(&bal);
+            let beacon_root = |n: u64| B256::repeat_byte(0x70 + n as u8);
             let (hash, _, env) = build_gloas_envelope_json(
                 number,
                 parent,
                 root,
                 700 + number,
                 &encode_bal(&bal),
-                B256::repeat_byte(0x70 + number as u8),
-                if number == 1 { B256::ZERO } else { B256::repeat_byte(0x71) },
+                beacon_root(number),
+                if number == 1 { B256::ZERO } else { beacon_root(number - 1) },
             );
             ingestor.apply_verified_envelope(&env).unwrap();
             ingestor.mark_finalized_up_to(hash);
             ingestor.flush_pending_epoch().unwrap().unwrap();
             parent = hash;
         }
+        (backend, state, root)
+    }
+
+    #[test]
+    fn contract_over_resplit_budget_keeps_depth_and_stays_readable() {
+        let dir = tempdir().unwrap();
+        let mut cfg = test_config(1);
+        cfg.packs.max_resplit_zstd_mib = 0; // every existing contract is over budget
+        let contract = Address::repeat_byte(0x55);
+        let owner = keccak256(contract);
+        let grown = crate::trie_util::TARGET_STORAGE_LEAVES_PER_BUCKET + 20;
+
+        // Block 1 creates the contract at D0; block 2 grows it past the D0 leaf limit.
+        let writes = |slots: std::ops::RangeInclusive<u64>| slots.map(|s| (s, s * 10)).collect();
+        let (_, state, root) = grow_contract(dir.path(), cfg, &[writes(1..=10), writes(11..=grown)]);
 
         // No re-split happened: still one D0 subtree, and every slot still reads through tiles.
         assert_eq!(state.snapshot().finalized.contract_meta(&owner).unwrap().depth, PackDepth::D0);
@@ -6181,6 +6093,53 @@ mod tests {
                 verify_storage_via_tiles(&state, owner, acct.storage_root, U256::from(s)),
                 Some(U256::from(s * 10))
             );
+        }
+    }
+
+    /// Subtree layout is canonical, so a contract that grew into a depth must be stored exactly
+    /// like one created there, whichever buckets the splitting epoch touched.
+    #[test]
+    fn resplit_contract_is_stored_exactly_like_one_created_at_that_depth() {
+        let owner = keccak256(Address::repeat_byte(0x55));
+        let d1_cap = PackDepth::D1.max_buckets() as u64
+            * crate::trie_util::TARGET_STORAGE_LEAVES_PER_BUCKET;
+        let writes = |slots: std::ops::RangeInclusive<u64>| slots.map(|s| (s, s * 10));
+        let few: Vec<_> = writes(d1_cap + 1..=d1_cap + 4).chain([(7, 0), (8, 1)]).collect();
+        let grown = [
+            ("D1 -> D2, most buckets untouched", vec![writes(1..=d1_cap).collect(), few]),
+            ("D0 -> D2 in one step", vec![writes(1..=10).collect(), writes(11..=9_000).collect()]),
+        ];
+        for (case, blocks) in grown {
+            let mut last_values: std::collections::BTreeMap<u64, u64> = Default::default();
+            last_values.extend(blocks.iter().flatten().copied());
+            last_values.retain(|_, value| *value != 0);
+
+            let (dir_a, dir_b) = (tempdir().unwrap(), tempdir().unwrap());
+            let (split, split_state, root) = grow_contract(dir_a.path(), test_config(1), &blocks);
+            let (fresh, fresh_state, fresh_root) = grow_contract(
+                dir_b.path(),
+                test_config(1),
+                &[last_values.iter().map(|(&s, &v)| (s, v)).collect()],
+            );
+            assert_eq!(root, fresh_root, "{case}");
+
+            let (a, b) = (&split_state.snapshot().finalized, &fresh_state.snapshot().finalized);
+            let meta = a.contract_meta(&owner).unwrap();
+            assert_eq!(meta.depth, PackDepth::D2, "{case}");
+            assert_eq!(meta.approx_leaves, last_values.len() as u64, "{case}");
+            assert_eq!(Some(meta), b.contract_meta(&owner), "{case}");
+            assert_eq!(
+                a.upper_storage_of(&owner).unwrap(),
+                b.upper_storage_of(&owner).unwrap(),
+                "{case}"
+            );
+            for depth in [PackDepth::D0, PackDepth::D1, PackDepth::D2] {
+                for prefix in 0..depth.max_buckets() {
+                    let key = SubtreeKey::Storage { owner, depth, prefix };
+                    let blob = |b: &TestBackend| b.get_subtree_zstd(&key, None).unwrap();
+                    assert_eq!(blob(&split), blob(&fresh), "{case}: {key:?}");
+                }
+            }
         }
     }
 

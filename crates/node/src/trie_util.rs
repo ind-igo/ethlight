@@ -82,35 +82,6 @@ pub fn decode_zstd_bounded(
     Ok(out)
 }
 
-/// Locate the unique bottom-subtree root `(child_path, child_hash)` inside
-/// bucket `prefix` (of depth `depth`) referenced by an upper-trie ancestor in
-/// `upper`. Handles sparse tries where an upper `Extension` crosses `depth`.
-pub fn find_subtree_root_in_upper(
-    upper: &HashMap<Nibbles, Bytes>,
-    depth: PackDepth,
-    prefix: u32,
-    expected_hash: Option<B256>,
-) -> Option<(Nibbles, B256)> {
-    let depth_nibbles = depth.nibbles();
-    if depth_nibbles == 0 {
-        return None;
-    }
-    let prefix_nib = prefix_to_nibbles(prefix, depth_nibbles);
-    for len in 0..depth_nibbles {
-        let anc = prefix_nib.slice(..len);
-        let Some(rlp) = upper.get(&anc) else { continue };
-        let Ok(kids) = ethlight_tile::children(&anc, rlp) else { continue };
-        for (child_path, child_hash) in kids {
-            if nibbles_prefix_u32(&child_path, depth_nibbles) == Some(prefix)
-                && (expected_hash.is_none() || expected_hash == Some(child_hash))
-            {
-                return Some((child_path, child_hash));
-            }
-        }
-    }
-    None
-}
-
 /// Walk a decoded `SubtreeBlob` node map via BFS from `(root_path, root_hash)`
 /// and populate `out_by_path: HashMap<Nibbles, (B256, Bytes)>`.
 pub fn index_subtree_by_path(

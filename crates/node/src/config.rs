@@ -139,7 +139,7 @@ pub struct PacksConfig {
     /// Epochs to keep a GC-superseded pack before deleting it (in-flight `ReadView` safety).
     pub gc_delete_delay_epochs: u64,
     /// Largest contract (MiB of zstd storage) that may be re-split to a deeper `PackDepth`.
-    /// A re-split holds the contract's whole storage trie in RAM, so size this to the host.
+    /// A re-split holds the contract's compressed storage in RAM, so size this to the host.
     pub max_resplit_zstd_mib: u64,
 }
 
