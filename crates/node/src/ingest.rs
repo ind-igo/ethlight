@@ -48,6 +48,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tikv_jemallocator::Jemalloc;
 
 /// Slots per beacon sync-committee period (`32 slots/epoch * 256 epochs`).
 const SLOTS_PER_SYNC_COMMITTEE_PERIOD: u64 = 8_192;
@@ -1487,50 +1488,12 @@ pub struct MaterializedEpoch {
     pub overwritten_finalized_nodes: Vec<(B256, Bytes)>,
 }
 
-/// glibc keeps freed heap pages, so without this RSS stays at each flush's high-water mark.
-fn release_freed_memory() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        unsafe extern "C" {
-            fn malloc_trim(pad: usize) -> i32;
-        }
-        // SAFETY: `malloc_trim` takes no pointers and is safe to call at any time.
-        unsafe { malloc_trim(0) };
-    }
-}
-
-/// glibc's view of the heap, in bytes: `(in use, free but still held, in separate mappings)`.
-/// With RSS it tells live data from memory the allocator is only holding on to.
-/// It covers the main arena only; zeros on other platforms.
-fn heap_stats() -> (usize, usize, usize) {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        #[repr(C)]
-        struct MallInfo2 {
-            arena: usize,
-            ordblks: usize,
-            smblks: usize,
-            hblks: usize,
-            hblkhd: usize,
-            usmblks: usize,
-            fsmblks: usize,
-            uordblks: usize,
-            fordblks: usize,
-            keepcost: usize,
-        }
-        unsafe extern "C" {
-            fn mallinfo2() -> MallInfo2;
-        }
-        // SAFETY: `mallinfo2` takes no arguments and returns a plain struct by value.
-        let info = unsafe { mallinfo2() };
-        (info.uordblks, info.fordblks, info.hblkhd)
-    }
-    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-    (0, 0, 0)
-}
-
-/// The system allocator, counting live allocations by size so a memory report can say which
-/// sizes hold the heap. Class `k` holds sizes below `2^k` bytes. The binary installs it.
+/// jemalloc, counting live allocations by size so a memory report can say which sizes hold the
+/// heap. Class `k` holds sizes below `2^k` bytes. The binary installs it.
+///
+/// glibc's allocator kept about 600 MiB of freed memory after each flush: long-lived trie nodes
+/// scattered among short-lived ones pin its pages. jemalloc groups allocations by size and gives
+/// free pages back from a background thread.
 pub struct SizeCountingAlloc;
 
 static LIVE_BYTES: [AtomicUsize; 40] = [const { AtomicUsize::new(0) }; 40];
@@ -1550,17 +1513,17 @@ fn count_free(size: usize) {
     LIVE_COUNT[size_class(size)].fetch_sub(1, Ordering::Relaxed);
 }
 
-// SAFETY: every call is passed straight to `System`; the counters never touch the memory.
+// SAFETY: every call is passed straight to jemalloc; the counters never touch the memory.
 unsafe impl std::alloc::GlobalAlloc for SizeCountingAlloc {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        let p = unsafe { std::alloc::System.alloc(layout) };
+        let p = unsafe { Jemalloc.alloc(layout) };
         if !p.is_null() {
             count_alloc(layout.size());
         }
         p
     }
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let p = unsafe { Jemalloc.alloc_zeroed(layout) };
         if !p.is_null() {
             count_alloc(layout.size());
         }
@@ -1568,10 +1531,10 @@ unsafe impl std::alloc::GlobalAlloc for SizeCountingAlloc {
     }
     unsafe fn dealloc(&self, p: *mut u8, layout: std::alloc::Layout) {
         count_free(layout.size());
-        unsafe { std::alloc::System.dealloc(p, layout) }
+        unsafe { Jemalloc.dealloc(p, layout) }
     }
     unsafe fn realloc(&self, p: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        let q = unsafe { std::alloc::System.realloc(p, layout, new_size) };
+        let q = unsafe { Jemalloc.realloc(p, layout, new_size) };
         if !q.is_null() {
             count_free(layout.size());
             count_alloc(new_size);
@@ -3480,13 +3443,10 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
         Ok(out)
     }
 
-    /// Hand the flush's freed working memory back to the kernel, then log what the node still
-    /// holds in RAM, part by part.
+    /// Log what the node holds in RAM after a flush, part by part. RSS still counts pages the flush
+    /// freed in the last seconds; `heap_used_mib` does not.
     fn log_memory_after_flush(&self) {
-        let rss_before_trim = crate::state::current_rss_bytes();
-        release_freed_memory();
-        let rss = crate::state::current_rss_bytes();
-        let (heap_used, heap_free, heap_mmapped) = heap_stats();
+        let heap_used: usize = LIVE_BYTES.iter().map(|b| b.load(Ordering::Relaxed)).sum();
         let nvme = self.backend.nvme().stats();
         let view = self.state.snapshot();
         let finalized = &view.finalized;
@@ -3510,11 +3470,8 @@ impl<S: ObjectStore, C: BeaconSource, H: HeadTracker> Ingestor<S, C, H> {
                 })
         };
         tracing::info!(
-            rss_mib = rss >> 20,
-            trimmed_mib = rss_before_trim.saturating_sub(rss) >> 20,
+            rss_mib = crate::state::current_rss_bytes() >> 20,
             heap_used_mib = heap_used >> 20,
-            heap_free_mib = heap_free >> 20,
-            heap_mmapped_mib = heap_mmapped >> 20,
             acct_cache_entries = nvme.acct_lru_entries,
             storage_cache_entries = nvme.cold_stor_lru_entries,
             pinned_contracts = nvme.pinned_contracts,
