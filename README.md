@@ -26,3 +26,8 @@ Design: [docs/design.md](docs/design.md), [docs/origin.md](docs/origin.md), and 
 | `crates/node` | `ethlight`: execution-free state origin and tiered NVMe + S3 storage engine |
 | `crates/read` | `ethlight-read`: cold reads over HTTP, with what each one cost |
 | `edge/` | Browser light-client UIs (`ethlight-sepolia.indigo.foo` live origin + WASM `eth_call`, `merkletile.indigo.foo` explainer) + IaC |
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.
