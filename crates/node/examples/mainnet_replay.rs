@@ -90,7 +90,7 @@ const HOT_CONTRACTS_TO_EXPAND: usize = 2;
 )]
 struct Args {
     /// Path to frozen/minimal reth datadir (containing db/ and static_files/).
-    #[arg(long, default_value = "/Users/indigo/reth/data")]
+    #[arg(long)]
     datadir: PathBuf,
 
     /// Number of trailing mainnet blocks ending at reth's Finish checkpoint to replay.

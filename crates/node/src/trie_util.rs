@@ -9,7 +9,7 @@ use std::io::{Cursor, Read};
 
 /// Default target leaves per bottom storage subtree bucket.
 ///
-/// Measured across 28.9M mainnet contracts (~1.58B slots) in `/Users/indigo/reth/data`:
+/// Measured across 28.9M mainnet contracts (~1.58B slots) in a reth datadir:
 /// targeting `<= 512` slots per bucket across nibble depths `D0..=D5` cuts total
 /// mainnet storage RAM (upper trie + pointer table) from 27.3 GiB (even-only `0/2/4/6`
 /// at 150/bucket) down to ~2.71 GiB (`425 MiB` upper + `2.29 GiB` ptrs), while
