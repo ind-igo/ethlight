@@ -5,7 +5,7 @@
 //       (keeps `fafo-0` UFW 100% closed / Tailscale-only, zero public ports exposed)
 //     - Proxied CNAME record (`ethlight-sepolia.indigo.foo` -> `<tunnelId>.cfargotunnel.com`)
 //     - Cache Rules caching `/v1/*`, `/head/*` and `/healthz` respecting origin `Cache-Control`
-//     - An assets-only Worker serving the page (`/`, `/app.js`, `/evm.wasm`) from `edge/sepolia`,
+//     - An assets-only Worker serving the page (`/`, `/app.js`, `/evm.wasm`, `/og.png`) from `edge/sepolia`,
 //       so page loads never reach fafo-0
 //   Kubernetes (fafo-0 k3s via $KUBECONFIG / ~/.kube/config):
 //     - Namespace `ethlight`
@@ -129,7 +129,7 @@ export default Alchemy.Stack(
     yield* Cloudflare.Worker("SepoliaPage", {
       name: `${SEPOLIA_APP}-page`,
       assets: "./sepolia",
-      routes: ["/", "/app.js", "/evm.wasm"].map((path) => ({
+      routes: ["/", "/app.js", "/evm.wasm", "/og.png"].map((path) => ({
         pattern: `${ETHLIGHT_HOST}${path}`,
         zoneId: ZONE_ID,
       })),

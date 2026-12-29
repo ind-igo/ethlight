@@ -12,7 +12,7 @@ Alchemy, with one command run from a developer machine:
   Cloudflare dashboard or the `cf` CLI. Change the stack file and deploy. Read-only commands are
   fine. Hand-applied resources are a bug: Alchemy loses track of them.
 - The script deploys the committed `HEAD`, so commit first.
-- The page (`/`, `/app.js`, `/evm.wasm`) is served by the Worker `ethlight-sepolia-page` from the
+- The page (`/`, `/app.js`, `/evm.wasm`, `/og.png`) is served by the Worker `ethlight-sepolia-page` from the
   files in `edge/sepolia`, not by the node: rebuild them with `bun run page:sepolia` in `edge/`
   and commit them before deploying. A deploy restarts the node only when the node's own sources
   (`crates/`, `Cargo.*`, `.cargo/`, `Containerfile`) changed; a page-only deploy leaves it running.

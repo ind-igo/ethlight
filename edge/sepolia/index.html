@@ -2,7 +2,18 @@
 <html lang="en">
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>ethlight / Sepolia terminal</title>
+  <title>ethlight: read Ethereum without trusting the server</title>
+  <meta name="description" content="Your browser checks every answer itself. The node behind it follows Sepolia, an Ethereum test network, without running any transactions." />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://ethlight-sepolia.indigo.foo/" />
+  <meta property="og:title" content="ethlight: read Ethereum without trusting the server" />
+  <meta property="og:description" content="Your browser checks every answer itself. The node behind it follows Sepolia, an Ethereum test network, without running any transactions." />
+  <meta property="og:image" content="https://ethlight-sepolia.indigo.foo/og.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="ethlight: read Ethereum without trusting the server" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%22-5.5 0 27 27%22 fill=%22none%22 stroke=%22%239ee5bd%22 stroke-width=%222%22%3E%3Crect x=%22-5.5%22 width=%2227%22 height=%2227%22 rx=%225%22 fill=%22%23101314%22 stroke=%22none%22/%3E%3Cpath d=%22M8 3.7 14 13 8 16.6 2 13ZM2 13 8 10.2 14 13M2 16.6 8 24 14 16.6%22/%3E%3C/svg%3E" />
   <style>
     :root {
       color-scheme: dark;
@@ -581,6 +592,11 @@
       }
     }
 
+    #intro {
+      max-width: 76ch;
+      margin: 22px 0 0;
+      color: var(--soft);
+    }
     .logo {
       height: 1.25em;
       vertical-align: -0.25em;
@@ -666,6 +682,11 @@
     </div>
     <div id="network">○ connecting</div>
   </header>
+  <p id="intro">
+    Read Ethereum without trusting the server. Your browser checks every answer itself, and the node behind this page
+    follows Sepolia, a test network, without running any transactions.
+    <a href="https://github.com/ind-igo/ethlight#how-it-works">How it works</a>
+  </p>
   <main>
     <article>
       <small>Execution block</small>
