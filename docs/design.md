@@ -1,7 +1,8 @@
 # ethlight: current-state design
 
-Status: the tile format, the reth origin and a mainnet replay demo are
-built (see the README); the CDN edge and browser client are not. Successor to csl-eth's state side
+Status: design note for the tile format and the client, both built. The origin
+described here, inside a reth node, was an earlier version; the current one is in
+[origin-spec.md](origin-spec.md). Successor to csl-eth's state side
 (`../csl-eth`), which reads state through a learned index over sorted page
 runs. ethlight replaces that with Merkle tiles named by hash. The numbers
 marked *measured* come from a prototype on csl-eth's `tiles` branch

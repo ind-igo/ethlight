@@ -54,7 +54,7 @@ crates/
 
 ### Required Breaking Change in `crates/tile`
 
-In [crates/tile/src/lib.rs](file:///Users/indigo/projects/fafo/ethlight/crates/tile/src/lib.rs#L50-L62), distinguish missing nodes from storage/network failures so transient S3 timeouts return `503` instead of `404`:
+In [crates/tile/src/lib.rs](../crates/tile/src/lib.rs), distinguish missing nodes from storage/network failures so transient S3 timeouts return `503` instead of `404`:
 
 ```rust
 #[derive(Debug)]
@@ -82,7 +82,7 @@ Update `RethSource` in `crates/origin` to propagate provider errors as `SourceEr
 
 ### 3.1 Gloas (EIP-7732) & Multi-Network `crates/head`
 
-Replace the mainnet-only pre-Gloas assumptions in [crates/head/src/lib.rs](file:///Users/indigo/projects/fafo/ethlight/crates/head/src/lib.rs):
+Replace the mainnet-only pre-Gloas assumptions in [crates/head/src/lib.rs](../crates/head/src/lib.rs):
 
 - **Chain config:** Support `Mainnet` and `Sepolia` (genesis time, genesis validators root, fork epochs/versions including active Gloas epoch on Sepolia).
 - **Clock & weak subjectivity:** Pass real wall-clock `now_unix: u64` (keeping an explicit offline/recording mode for tests). Reject checkpoints older than the weak-subjectivity period and reject headers with `slot > current_slot + 1`.
@@ -403,4 +403,4 @@ Because S3 holds the authoritative finalized state and local NVMe is strictly a 
 | **M1 — `trie_upd` & `Source::nodes` `Result`** | Update `crates/tile` `Source` trait; implement `trie_upd.rs` (EIP-161, 6780, 7702, system indices, sibling checks) | Passes Amsterdam execution-spec BAL fixtures, fuzzes clean against `alloy_trie::HashBuilder`, and replays real Sepolia BALs with exact `state_root` match |
 | **M2 — S3 Pack Store + NVMe Tiering + `ReadView`** | `packs.rs` (write/read/manifest/checkpoint/GC), `nvme.rs` (Pareto pinner + split account/storage LRU), `state.rs` (`ArcSwap<ReadView>` + 256-block retention) | Kill-test at every commit boundary recovers cleanly from S3; concurrent finality flushes + tile reads produce zero false 404s; tiles byte-identical to `ethlight-node` |
 | **M3 — Live Sepolia on `fafo-0`** | `bootstrap.rs` export/verify for Sepolia + `ingest.rs` + `http.rs`; deploy on `fafo-0` backed by R2 (`WNAM`) or GCS | Runs 72 h continuously on live Sepolia with 0 root mismatches, auto-reorg recovery, and live CDN tile reads |
-| **M4 — Mainnet Replay & Cost Verification** | Synthesize 10,851 mainnet blocks from `/Users/indigo/reth/data` into `ethlight` on `fafo-0` + R2 (`WNAM`) at `12 GiB` and `30 GiB` NVMe budgets | Confirms real physical R2 GETs/block match trace (`~102/blk` at 30 GiB), p99 block apply lag < 2 s, and GC egress within budget |
+| **M4 — Mainnet Replay & Cost Verification** | Synthesize 10,851 mainnet blocks from a local reth datadir into `ethlight` on `fafo-0` + R2 (`WNAM`) at `12 GiB` and `30 GiB` NVMe budgets | Confirms real physical R2 GETs/block match trace (`~102/blk` at 30 GiB), p99 block apply lag < 2 s, and GC egress within budget |
